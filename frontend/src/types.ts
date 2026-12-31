@@ -1,0 +1,213 @@
+export interface HardwareInfo {
+  device: string;
+  gpu_name: string;
+  cuda_version: string | null;
+  torch_version: string;
+  vram_total_mb: number;
+  vram_free_mb: number;
+  vram_used_mb: number;
+  supports_bf16: boolean;
+  supports_fp16: boolean;
+  platform_name: string;
+  python_version: string;
+  models_dir: string;
+  outputs_dir: string;
+  heif_available: boolean;
+  kandinsky_available: boolean;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  category: string;
+  backend: string;
+  scale: number;
+  arch: string;
+  description: string;
+  best_for: string;
+  license: string;
+  supports_denoise_blend: boolean;
+  companion_id: string | null;
+  hidden_in_picker: boolean;
+  min_vram_gb: number;
+  tags: string[];
+  installed: boolean;
+  size_bytes: number;
+  size_mb: number;
+  is_custom: boolean;
+  package_installed?: boolean;
+  weights_cached?: boolean;
+}
+
+export interface ImageRecord {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  has_alpha: boolean;
+  bit_depth: number;
+  original_format: string;
+  is_sample: boolean;
+  size_bytes: number;
+}
+
+export interface FaceDetection {
+  index: number;
+  bbox: [number, number, number, number];
+  score: number;
+  detector: string;
+}
+
+export interface ImageDiagnostics {
+  width: number;
+  height: number;
+  megapixels: number;
+  jpeg_blockiness: number;
+  noise_sigma: number;
+  sharpness_score: number;
+  is_grayscale: boolean;
+  has_alpha: boolean;
+  content_type: "photo" | "web_photo" | "art_anime" | "text_ui" | "scanned_vintage";
+  faces: FaceDetection[];
+  scratch_score: number;
+  recommended_pipeline: Partial<PipelineOptions>;
+  reasons: string[];
+}
+
+export interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PipelineOptions {
+  model_id: string;
+  scale_factor: number;
+  target_width: number | null;
+  target_height: number | null;
+  dejpeg: boolean;
+  use_fbcnn: boolean;
+  fbcnn_quality: number;
+  denoise_strength: number;
+  scunet_denoise: boolean;
+  face_restore: boolean;
+  face_strength: number;
+  enabled_face_indices: number[] | null;
+  inpaint_auto: boolean;
+  scratch_sensitivity: number;
+  colorize: boolean;
+  colorize_vibrance: number;
+  creativity: number;
+  crop: CropRect | null;
+  rotate_deg: number;
+  straighten_deg: number;
+  flip_h: boolean;
+  flip_v: boolean;
+  color_lock: number;
+  sharpen_amount: number;
+  sharpen_radius: number;
+  film_grain: number;
+  exposure: number;
+  contrast: number;
+  vibrance: number;
+}
+
+export interface EnhanceMetrics {
+  sharpness_before: number;
+  sharpness_after: number;
+  sharpness_gain_pct: number;
+  mean_abs_diff: number;
+  faces_restored: number;
+}
+
+export interface EnhanceResult {
+  image_id: string;
+  input_size: [number, number];
+  output_size: [number, number];
+  total_ms: number;
+  stage_timings_ms: Record<string, number>;
+  metrics: EnhanceMetrics;
+  notes: string[];
+  result_url: string;
+  baseline_url: string;
+  heatmap_url: string;
+}
+
+export interface ArenaEntry {
+  model_id: string;
+  name: string;
+  total_ms?: number;
+  output_size?: [number, number];
+  metrics?: EnhanceMetrics;
+  image_url?: string;
+  error?: string;
+}
+
+export interface ArenaResult {
+  entries: ArenaEntry[];
+  baseline_url: string;
+  input_size: [number, number];
+}
+
+export interface JobRecord {
+  id: string;
+  kind: "enhance" | "arena" | "batch" | "download";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  progress: number;
+  message: string;
+  error: string | null;
+  result: Record<string, unknown>;
+  meta: Record<string, unknown>;
+}
+
+export interface Preset {
+  name: string;
+  builtin: boolean;
+  description: string;
+  options: Partial<PipelineOptions>;
+}
+
+export type ViewMode = "split" | "side_by_side" | "loupe" | "heatmap" | "enhanced" | "original";
+export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect";
+
+export interface SessionImageItem {
+  record: ImageRecord;
+  diagnostics: ImageDiagnostics | null;
+  result: EnhanceResult | null;
+  jobId: string | null;
+  status: "idle" | "running" | "done" | "error";
+  error?: string;
+}
+
+export const DEFAULT_OPTIONS: PipelineOptions = {
+  model_id: "general",
+  scale_factor: 4,
+  target_width: null,
+  target_height: null,
+  dejpeg: false,
+  use_fbcnn: false,
+  fbcnn_quality: 0.5,
+  denoise_strength: 0.25,
+  scunet_denoise: false,
+  face_restore: false,
+  face_strength: 0.72,
+  enabled_face_indices: null,
+  inpaint_auto: false,
+  scratch_sensitivity: 0.55,
+  colorize: false,
+  colorize_vibrance: 1.0,
+  creativity: 4,
+  crop: null,
+  rotate_deg: 0,
+  straighten_deg: 0,
+  flip_h: false,
+  flip_v: false,
+  color_lock: 0.4,
+  sharpen_amount: 0.12,
+  sharpen_radius: 1.1,
+  film_grain: 0.0,
+  exposure: 0.0,
+  contrast: 0.0,
+  vibrance: 0.0,
+};

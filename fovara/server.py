@@ -1,0 +1,630 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import logging
+import shutil
+import tempfile
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from .config import (
+    get_cache_dir,
+    get_frontend_dist_dir,
+    get_hardware_info,
+    get_outputs_dir,
+    get_samples_dir,
+    get_uploads_dir,
+)
+from .engine.diagnostics import analyze_image
+from .engine.image_io import (
+    SUPPORTED_IMAGE_EXTS,
+    array_to_pil,
+    encode_preview_jpeg,
+    load_image,
+    save_image,
+)
+from .engine.inpaint import detect_dust_and_scratches
+from .engine.pipeline import PipelineOptions, run_pipeline
+from .engine.postprocess import apply_pre_edits
+from .jobs import JobManager, JobRecord
+from .models_registry import (
+    MODEL_SPECS,
+    download_model,
+    import_custom_model,
+    is_model_installed,
+    list_models,
+    remove_model,
+)
+from .presets import delete_user_preset, list_presets, save_user_preset
+
+
+class _QuietSystemFilter(logging.Filter):
+    """Suppress noisy uvicorn access logs for polling routes (SSD hygiene)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return '"/api/system' not in msg and '"/ws' not in msg
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuietSystemFilter())
+
+JOBS = JobManager()
+
+# Lightweight in-memory index of uploaded images and job artifacts
+IMAGES: dict[str, dict[str, Any]] = {}
+ARTIFACTS: dict[str, dict[str, Any]] = {}
+
+
+def _decode_mask_data_url(data_url: str | None) -> np.ndarray | None:
+    if not data_url:
+        return None
+    if "," in data_url:
+        _, b64 = data_url.split(",", 1)
+    else:
+        b64 = data_url
+    raw = base64.b64decode(b64)
+    img = Image.open(io.BytesIO(raw)).convert("L")
+    return np.array(img, dtype=np.uint8)
+
+
+def _register_image_file(path: Path, display_name: str, *, is_sample: bool = False) -> dict[str, Any]:
+    loaded = load_image(path)
+    img_id = f"sample_{path.stem}" if is_sample else uuid.uuid4().hex[:12]
+    info = {
+        "id": img_id,
+        "name": display_name,
+        "path": str(path),
+        "width": loaded.width,
+        "height": loaded.height,
+        "has_alpha": loaded.alpha is not None,
+        "bit_depth": loaded.bit_depth,
+        "original_format": loaded.original_format or path.suffix.lstrip(".").upper(),
+        "original_mtime": loaded.original_mtime,
+        "is_sample": is_sample,
+        "size_bytes": path.stat().st_size,
+    }
+    IMAGES[img_id] = info
+    return info
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    JOBS.set_loop(asyncio.get_running_loop())
+    # Index built-in sample images on boot
+    sdir = get_samples_dir()
+    for p in sorted(sdir.iterdir()):
+        if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
+            try:
+                _register_image_file(p, p.name, is_sample=True)
+            except Exception:
+                pass
+    yield
+    JOBS.shutdown()
+
+
+app = FastAPI(title="Fovara", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class EnhanceRequest(BaseModel):
+    image_id: str
+    options: dict[str, Any] = Field(default_factory=dict)
+    inpaint_mask_data_url: str | None = None
+    protect_mask_data_url: str | None = None
+
+
+class ArenaRequest(BaseModel):
+    image_id: str
+    model_ids: list[str]
+    scale_factor: float = 4.0
+    crop: dict[str, float] | None = None
+    dejpeg: bool = False
+    color_lock: float = 0.0
+
+
+class BatchRequest(BaseModel):
+    image_ids: list[str]
+    options: dict[str, Any] = Field(default_factory=dict)
+    export_dir: str | None = None
+    fmt: str = "png"
+    quality: int = 92
+    preserve_exif: bool = True
+    preserve_mtime: bool = False
+    filename_template: str = "{name}_{model}_{scale}x"
+
+
+class ExportRequest(BaseModel):
+    fmt: str = "png"
+    quality: int = 92
+    preserve_exif: bool = True
+    preserve_mtime: bool = False
+    output_dir: str | None = None
+    filename: str | None = None
+
+
+class PresetSaveRequest(BaseModel):
+    name: str
+    description: str = ""
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class AutoScratchRequest(BaseModel):
+    sensitivity: float = 0.55
+    crop: dict[str, float] | None = None
+    rotate_deg: int = 0
+    straighten_deg: float = 0.0
+    flip_h: bool = False
+    flip_v: bool = False
+
+
+@app.get("/api/system")
+def api_system() -> dict[str, Any]:
+    return get_hardware_info().to_dict()
+
+
+@app.get("/api/models")
+def api_models() -> dict[str, Any]:
+    return {"models": list_models(include_hidden=True)}
+
+
+@app.post("/api/models/{model_id}/download")
+def api_download_model(model_id: str) -> dict[str, Any]:
+    if model_id not in MODEL_SPECS:
+        raise HTTPException(status_code=404, detail=f"Unknown model id: {model_id}")
+
+    def _run(job: JobRecord, progress_cb):
+        def _cb(frac: float, done: int, total: int, msg: str) -> None:
+            mb_d = done / (1024 * 1024)
+            mb_t = max(1, total) / (1024 * 1024)
+            progress_cb(frac, f"{msg} ({mb_d:.1f} / {mb_t:.1f} MB)")
+
+        saved = download_model(model_id, progress_cb=_cb, cancel_event=job.cancel_event)
+        JOBS.broadcast({"type": "models_changed"})
+        return {"model_id": model_id, "files": [str(p) for p in saved]}
+
+    job = JOBS.submit("download", _run, meta={"model_id": model_id}, lane="download")
+    return {"job": job.to_dict()}
+
+
+@app.delete("/api/models/{model_id}")
+def api_delete_model(model_id: str) -> dict[str, Any]:
+    ok = remove_model(model_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Model weights not found on disk")
+    JOBS.broadcast({"type": "models_changed"})
+    return {"removed": True, "model_id": model_id}
+
+
+@app.post("/api/models/import")
+async def api_import_model(file: UploadFile = File(...)) -> dict[str, Any]:
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename")
+    with tempfile.NamedTemporaryFile(suffix=Path(file.filename).suffix, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        shutil.copyfileobj(file.file, tmp)
+    try:
+        meta = import_custom_model(file.filename, tmp_path)
+        JOBS.broadcast({"type": "models_changed"})
+        return {"model": meta}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+@app.get("/api/samples")
+def api_samples() -> dict[str, Any]:
+    items = [v for v in IMAGES.values() if v.get("is_sample")]
+    items.sort(key=lambda x: x["name"])
+    return {"samples": items}
+
+
+@app.post("/api/images/upload")
+async def api_upload_image(file: UploadFile = File(...)) -> dict[str, Any]:
+    orig_name = Path(file.filename or "upload.png").name
+    ext = Path(orig_name).suffix.lower()
+    if ext not in SUPPORTED_IMAGE_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported image type: {ext}")
+    dest = get_uploads_dir() / f"{uuid.uuid4().hex[:12]}{ext}"
+    with open(dest, "wb") as out:
+        shutil.copyfileobj(file.file, out)
+    try:
+        info = _register_image_file(dest, orig_name, is_sample=False)
+        return {"image": info}
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Failed to decode image: {exc}") from exc
+
+
+@app.get("/api/images/{image_id}")
+def api_get_image(image_id: str, thumb: bool = False):
+    info = IMAGES.get(image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    path = Path(info["path"])
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Image file missing")
+    if thumb:
+        loaded = load_image(path)
+        data = encode_preview_jpeg(loaded.rgb, max_dim=320, quality=82)
+        return Response(content=data, media_type="image/jpeg")
+    return FileResponse(path)
+
+
+@app.get("/api/images/{image_id}/analyze")
+def api_analyze_image(image_id: str) -> dict[str, Any]:
+    info = IMAGES.get(image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    loaded = load_image(info["path"])
+    diag = analyze_image(loaded.rgb, has_alpha=loaded.alpha is not None)
+    return {"image_id": image_id, "diagnostics": diag.to_dict()}
+
+
+@app.post("/api/images/{image_id}/auto-scratch-mask")
+def api_auto_scratch_mask(image_id: str, req: AutoScratchRequest) -> dict[str, Any]:
+    info = IMAGES.get(image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    loaded = load_image(info["path"])
+    work, _ = apply_pre_edits(
+        loaded.rgb,
+        None,
+        crop=req.crop,
+        rotate_deg=req.rotate_deg,
+        straighten_deg=req.straighten_deg,
+        flip_h=req.flip_h,
+        flip_v=req.flip_v,
+    )
+    mask = detect_dust_and_scratches(work, sensitivity=req.sensitivity)
+    coverage = float(np.mean(mask > 127) * 100.0)
+    # Encode as transparent-white RGBA PNG so frontend draws cleanly onto mask canvas
+    buf = io.BytesIO()
+    Image.fromarray(mask, mode="L").save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {
+        "mask_data_url": f"data:image/png;base64,{b64}",
+        "coverage_pct": round(coverage, 2),
+        "width": int(mask.shape[1]),
+        "height": int(mask.shape[0]),
+    }
+
+
+@app.post("/api/enhance")
+def api_enhance(req: EnhanceRequest) -> dict[str, Any]:
+    info = IMAGES.get(req.image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    inpaint_mask = _decode_mask_data_url(req.inpaint_mask_data_url)
+    protect_mask = _decode_mask_data_url(req.protect_mask_data_url)
+    opts = PipelineOptions.from_dict(req.options)
+
+    def _run(job: JobRecord, progress_cb):
+        loaded = load_image(info["path"])
+        res = run_pipeline(
+            loaded.rgb,
+            opts,
+            alpha=loaded.alpha,
+            inpaint_mask_u8=inpaint_mask,
+            protect_mask_u8=protect_mask,
+            progress_cb=progress_cb,
+            cancel_event=job.cancel_event,
+        )
+        cdir = get_cache_dir()
+        res_path = cdir / f"{job.id}_result.png"
+        base_path = cdir / f"{job.id}_baseline.png"
+        heat_path = cdir / f"{job.id}_heatmap.jpg"
+
+        save_image(res.rgb, res_path, alpha=res.alpha, fmt="png", allow_overwrite=True)
+        save_image(res.baseline_rgb, base_path, alpha=None, fmt="png", allow_overwrite=True)
+        heat_pil = array_to_pil(res.heatmap_rgb, None)
+        heat_pil.save(heat_path, format="JPEG", quality=88)
+
+        ARTIFACTS[job.id] = {
+            "image_id": req.image_id,
+            "result_path": str(res_path),
+            "baseline_path": str(base_path),
+            "heatmap_path": str(heat_path),
+            "rgb_exif": loaded.exif_bytes,
+            "icc_profile": loaded.icc_profile,
+            "orig_mtime": loaded.original_mtime,
+            "orig_name": info["name"],
+            "model_id": opts.model_id,
+            "scale_factor": opts.scale_factor,
+            "output_size": list(res.output_size),
+        }
+        return {
+            "image_id": req.image_id,
+            "input_size": list(res.input_size),
+            "output_size": list(res.output_size),
+            "total_ms": res.total_ms,
+            "stage_timings_ms": res.stage_timings_ms,
+            "metrics": res.metrics,
+            "notes": res.notes,
+            "result_url": f"/api/jobs/{job.id}/result",
+            "baseline_url": f"/api/jobs/{job.id}/baseline",
+            "heatmap_url": f"/api/jobs/{job.id}/heatmap",
+        }
+
+    job = JOBS.submit("enhance", _run, meta={"image_id": req.image_id, "model_id": opts.model_id})
+    return {"job": job.to_dict()}
+
+
+@app.post("/api/arena")
+def api_arena(req: ArenaRequest) -> dict[str, Any]:
+    info = IMAGES.get(req.image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    model_ids = [m for m in req.model_ids if m in MODEL_SPECS or m.startswith("custom:")][:4]
+    if not model_ids:
+        raise HTTPException(status_code=400, detail="Select at least one valid model for Arena comparison")
+
+    def _run(job: JobRecord, progress_cb):
+        loaded = load_image(info["path"])
+        work, _ = apply_pre_edits(loaded.rgb, None, crop=req.crop)
+        # Keep Arena snappy on huge images by capping ROI input side to 768px
+        h, w = work.shape[:2]
+        if max(h, w) > 768:
+            sc = 768.0 / max(h, w)
+            work = cv2.resize(work, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
+
+        cdir = get_cache_dir()
+        entries: list[dict[str, Any]] = []
+        for idx, mid in enumerate(model_ids):
+            if job.cancel_event.is_set():
+                raise InterruptedError("Arena cancelled")
+            spec = MODEL_SPECS.get(mid)
+            name = spec.name if spec else mid
+            if not is_model_installed(mid):
+                entries.append({"model_id": mid, "name": name, "error": "Model not installed"})
+                continue
+            progress_cb(idx / len(model_ids), f"Arena running {name} ({idx + 1}/{len(model_ids)})...")
+            opts = PipelineOptions(
+                model_id=mid,
+                scale_factor=req.scale_factor,
+                dejpeg=req.dejpeg,
+                color_lock=req.color_lock,
+            )
+            res = run_pipeline(work, opts, cancel_event=job.cancel_event)
+            out_path = cdir / f"{job.id}_arena_{idx}.jpg"
+            array_to_pil(res.rgb, None).save(out_path, format="JPEG", quality=92)
+            entries.append(
+                {
+                    "model_id": mid,
+                    "name": name,
+                    "total_ms": res.total_ms,
+                    "output_size": list(res.output_size),
+                    "metrics": res.metrics,
+                    "image_url": f"/api/jobs/{job.id}/arena/{idx}",
+                }
+            )
+        # Also store bicubic reference
+        base_path = cdir / f"{job.id}_arena_base.jpg"
+        tw = max((e["output_size"][0] for e in entries if "output_size" in e), default=work.shape[1] * 2)
+        th = max((e["output_size"][1] for e in entries if "output_size" in e), default=work.shape[0] * 2)
+        base = cv2.resize(work, (tw, th), interpolation=cv2.INTER_CUBIC)
+        array_to_pil(np.clip(base, 0.0, 1.0), None).save(base_path, format="JPEG", quality=92)
+
+        progress_cb(1.0, "Arena comparison complete")
+        return {
+            "entries": entries,
+            "baseline_url": f"/api/jobs/{job.id}/arena/base",
+            "input_size": [int(work.shape[1]), int(work.shape[0])],
+        }
+
+    job = JOBS.submit("arena", _run, meta={"image_id": req.image_id, "models": model_ids})
+    return {"job": job.to_dict()}
+
+
+@app.post("/api/batch")
+def api_batch(req: BatchRequest) -> dict[str, Any]:
+    if not req.image_ids:
+        raise HTTPException(status_code=400, detail="No images provided for batch")
+    opts = PipelineOptions.from_dict(req.options)
+    out_dir = Path(req.export_dir).expanduser().resolve() if req.export_dir else get_outputs_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _run(job: JobRecord, progress_cb):
+        outputs: list[dict[str, Any]] = []
+        total = len(req.image_ids)
+        for i, iid in enumerate(req.image_ids):
+            if job.cancel_event.is_set():
+                raise InterruptedError("Batch cancelled")
+            info = IMAGES.get(iid)
+            if not info:
+                outputs.append({"image_id": iid, "error": "Image not found"})
+                continue
+            progress_cb(i / total, f"Batch {i + 1}/{total}: {info['name']}")
+            loaded = load_image(info["path"])
+            res = run_pipeline(loaded.rgb, opts, alpha=loaded.alpha, cancel_event=job.cancel_event)
+            stem = Path(info["name"]).stem
+            safe_model = opts.model_id.replace(":", "_").replace("/", "_")
+            fname = req.filename_template.format(
+                name=stem,
+                model=safe_model,
+                scale=str(opts.scale_factor).rstrip("0").rstrip("."),
+            )
+            saved = save_image(
+                res.rgb,
+                out_dir / fname,
+                alpha=res.alpha,
+                fmt=req.fmt,
+                quality=req.quality,
+                exif_bytes=loaded.exif_bytes,
+                icc_profile=loaded.icc_profile,
+                preserve_exif=req.preserve_exif,
+                preserve_mtime=loaded.original_mtime if req.preserve_mtime else None,
+            )
+            outputs.append(
+                {
+                    "image_id": iid,
+                    "name": info["name"],
+                    "saved_path": str(saved),
+                    "total_ms": res.total_ms,
+                    "output_size": list(res.output_size),
+                    "metrics": res.metrics,
+                }
+            )
+        progress_cb(1.0, f"Batch complete ({len(outputs)} images saved to {out_dir})")
+        return {"output_dir": str(out_dir), "items": outputs}
+
+    job = JOBS.submit("batch", _run, meta={"count": len(req.image_ids), "model_id": opts.model_id})
+    return {"job": job.to_dict()}
+
+
+@app.get("/api/jobs")
+def api_list_jobs() -> dict[str, Any]:
+    return {"jobs": JOBS.list_jobs()}
+
+
+@app.get("/api/jobs/{job_id}")
+def api_get_job(job_id: str) -> dict[str, Any]:
+    job = JOBS.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"job": job.to_dict()}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job(job_id: str) -> dict[str, Any]:
+    ok = JOBS.cancel_job(job_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"cancelled": True, "job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}/result")
+def api_job_result(job_id: str):
+    art = ARTIFACTS.get(job_id)
+    if not art or not Path(art["result_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Result not found")
+    return FileResponse(art["result_path"], media_type="image/png")
+
+
+@app.get("/api/jobs/{job_id}/baseline")
+def api_job_baseline(job_id: str):
+    art = ARTIFACTS.get(job_id)
+    if not art or not Path(art["baseline_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Baseline not found")
+    return FileResponse(art["baseline_path"], media_type="image/png")
+
+
+@app.get("/api/jobs/{job_id}/heatmap")
+def api_job_heatmap(job_id: str):
+    art = ARTIFACTS.get(job_id)
+    if not art or not Path(art["heatmap_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Heatmap not found")
+    return FileResponse(art["heatmap_path"], media_type="image/jpeg")
+
+
+@app.get("/api/jobs/{job_id}/arena/{slot}")
+def api_job_arena_image(job_id: str, slot: str):
+    fname = f"{job_id}_arena_base.jpg" if slot == "base" else f"{job_id}_arena_{slot}.jpg"
+    p = get_cache_dir() / fname
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="Arena image not found")
+    return FileResponse(p, media_type="image/jpeg")
+
+
+@app.post("/api/jobs/{job_id}/export")
+def api_job_export(job_id: str, req: ExportRequest):
+    art = ARTIFACTS.get(job_id)
+    if not art or not Path(art["result_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Result not found")
+    loaded = load_image(art["result_path"])
+    out_dir = Path(req.output_dir).expanduser().resolve() if req.output_dir else get_outputs_dir()
+    stem = Path(req.filename).stem if req.filename else f"{Path(art['orig_name']).stem}_{art['model_id'].replace(':', '_')}"
+    saved = save_image(
+        loaded.rgb,
+        out_dir / stem,
+        alpha=loaded.alpha,
+        fmt=req.fmt,
+        quality=req.quality,
+        exif_bytes=art["rgb_exif"],
+        icc_profile=art["icc_profile"],
+        preserve_exif=req.preserve_exif,
+        preserve_mtime=art["orig_mtime"] if req.preserve_mtime else None,
+    )
+    if req.output_dir:
+        return {"saved_path": str(saved), "filename": saved.name}
+    return FileResponse(saved, filename=saved.name, headers={"X-Saved-Path": str(saved)})
+
+
+@app.get("/api/presets")
+def api_get_presets() -> dict[str, Any]:
+    return {"presets": list_presets()}
+
+
+@app.post("/api/presets")
+def api_save_preset(req: PresetSaveRequest) -> dict[str, Any]:
+    try:
+        entry = save_user_preset(req.name, req.options, req.description)
+        return {"preset": entry}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/presets/{name}")
+def api_delete_preset(name: str) -> dict[str, Any]:
+    ok = delete_user_preset(name)
+    if not ok:
+        raise HTTPException(status_code=404, detail="User preset not found")
+    return {"deleted": True, "name": name}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    q = JOBS.register_ws()
+    try:
+        await ws.send_json({"type": "hello", "system": get_hardware_info().to_dict()})
+        while True:
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=20.0)
+                await ws.send_json(msg)
+            except asyncio.TimeoutError:
+                await ws.send_json({"type": "ping"})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        JOBS.unregister_ws(q)
+
+
+# Serve built React frontend at /
+_DIST = get_frontend_dist_dir()
+if (_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_DIST / "assets")), name="assets")
+
+
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API route not found")
+    if _DIST.is_dir():
+        candidate = (_DIST / full_path).resolve()
+        if full_path and candidate.is_file() and str(candidate).startswith(str(_DIST.resolve())):
+            return FileResponse(candidate)
+        index_html = _DIST / "index.html"
+        if index_html.is_file():
+            return FileResponse(index_html)
+    return {"status": "Fovara API running", "docs": "/docs", "frontend_built": False}

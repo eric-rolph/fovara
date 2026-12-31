@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+
+from ..models_registry import MODEL_SPECS, is_model_installed
+from .colorize import colorize_image
+from .face_restore import restore_faces
+from .generative import run_generative_imagesr
+from .inpaint import detect_dust_and_scratches, inpaint_lama
+from .postprocess import (
+    apply_color_lock,
+    apply_detail_protect_mask,
+    apply_polish,
+    apply_pre_edits,
+    compute_sharpness,
+    compute_target_dimensions,
+    make_difference_heatmap,
+    resize_to_target,
+)
+from .spandrel_runner import get_spandrel_runner
+
+
+@dataclass
+class PipelineOptions:
+    model_id: str = "general"
+    scale_factor: float = 4.0
+    target_width: int | None = None
+    target_height: int | None = None
+    # Restoration toggles
+    dejpeg: bool = False
+    use_fbcnn: bool = False
+    fbcnn_quality: float = 0.5
+    denoise_strength: float = 0.0  # Continuous WDN blend for general v3 (0..1)
+    scunet_denoise: bool = False
+    face_restore: bool = False
+    face_strength: float = 0.72
+    enabled_face_indices: list[int] | None = None
+    inpaint_auto: bool = False
+    scratch_sensitivity: float = 0.55
+    colorize: bool = False
+    colorize_vibrance: float = 1.0
+    # Generative options
+    creativity: int = 4
+    # Pre-edit
+    crop: dict[str, float] | None = None
+    rotate_deg: int = 0
+    straighten_deg: float = 0.0
+    flip_h: bool = False
+    flip_v: bool = False
+    # Post-processing polish
+    color_lock: float = 0.0
+    sharpen_amount: float = 0.0
+    sharpen_radius: float = 1.1
+    film_grain: float = 0.0
+    exposure: float = 0.0
+    contrast: float = 0.0
+    vibrance: float = 0.0
+    # Runtime
+    tile_size: int | None = None
+    overlap: int = 48
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PipelineOptions":
+        allowed = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in data.items() if k in allowed}
+        return cls(**filtered)
+
+
+@dataclass
+class PipelineResult:
+    rgb: np.ndarray
+    alpha: np.ndarray | None
+    baseline_rgb: np.ndarray
+    heatmap_rgb: np.ndarray
+    input_size: tuple[int, int]
+    output_size: tuple[int, int]
+    total_ms: float
+    stage_timings_ms: dict[str, float]
+    metrics: dict[str, Any]
+    notes: list[str] = field(default_factory=list)
+
+
+def _emit(cb: Callable[[float, str], None] | None, progress: float, message: str) -> None:
+    if cb:
+        cb(float(np.clip(progress, 0.0, 1.0)), message)
+
+
+def run_pipeline(
+    rgb: np.ndarray,
+    options: PipelineOptions,
+    *,
+    alpha: np.ndarray | None = None,
+    inpaint_mask_u8: np.ndarray | None = None,
+    protect_mask_u8: np.ndarray | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> PipelineResult:
+    t_total_start = time.perf_counter()
+    timings: dict[str, float] = {}
+    notes: list[str] = []
+
+    def check_cancel() -> None:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Enhancement cancelled")
+
+    # 1. Pre-edits (crop / rotate / straighten / flip)
+    t0 = time.perf_counter()
+    work, work_alpha = apply_pre_edits(
+        rgb,
+        alpha,
+        crop=options.crop,
+        rotate_deg=options.rotate_deg,
+        straighten_deg=options.straighten_deg,
+        flip_h=options.flip_h,
+        flip_v=options.flip_v,
+    )
+    in_h, in_w = work.shape[:2]
+    target_w, target_h = compute_target_dimensions(
+        in_w,
+        in_h,
+        scale_factor=options.scale_factor,
+        target_width=options.target_width,
+        target_height=options.target_height,
+    )
+    # Guard against accidental gigantic output (>16384px side)
+    if max(target_w, target_h) > 16384:
+        cap = 16384.0 / max(target_w, target_h)
+        target_w = max(1, int(round(target_w * cap)))
+        target_h = max(1, int(round(target_h * cap)))
+        notes.append(f"Clamped output dimensions to {target_w}x{target_h} (16K max side)")
+
+    baseline_rgb = cv2.resize(work, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
+    baseline_rgb = np.ascontiguousarray(np.clip(baseline_rgb, 0.0, 1.0), dtype=np.float32)
+    timings["pre_edit"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    runner = get_spandrel_runner()
+    check_cancel()
+
+    # 2. Dust & scratch / custom mask inpainting (best before upscaling so seams stay clean)
+    effective_mask = inpaint_mask_u8
+    if options.inpaint_auto:
+        t0 = time.perf_counter()
+        _emit(progress_cb, 0.05, "Detecting dust and scratches...")
+        auto_mask = detect_dust_and_scratches(work, sensitivity=options.scratch_sensitivity)
+        if effective_mask is not None:
+            em = cv2.resize(effective_mask, (in_w, in_h), interpolation=cv2.INTER_NEAREST)
+            effective_mask = np.maximum(em, auto_mask)
+        else:
+            effective_mask = auto_mask
+        timings["scratch_detect"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    if effective_mask is not None and np.any(effective_mask > 127):
+        t0 = time.perf_counter()
+        _emit(progress_cb, 0.12, "Inpainting scratches with LaMa...")
+        work = inpaint_lama(work, effective_mask)
+        timings["inpaint_lama"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        notes.append("LaMa dust/scratch inpainting applied")
+
+    check_cancel()
+
+    # 3. De-JPEG pre-pass
+    if options.dejpeg:
+        t0 = time.perf_counter()
+        model_dj = "fbcnn" if (options.use_fbcnn and is_model_installed("fbcnn")) else "dejpeg"
+        if is_model_installed(model_dj):
+            _emit(progress_cb, 0.22, f"Repairing JPEG compression ({model_dj})...")
+            work, _ = runner.run(
+                work,
+                model_dj,
+                fbcnn_quality=options.fbcnn_quality if model_dj == "fbcnn" else None,
+                tile_size=options.tile_size,
+                overlap=options.overlap,
+                cancel_event=cancel_event,
+            )
+            timings["dejpeg"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        else:
+            notes.append(f"Skipped De-JPEG ({model_dj} not installed)")
+
+    check_cancel()
+
+    # 4. Blind SCUNet denoise pre-pass (when requested separately from General v3 WDN)
+    if options.scunet_denoise and is_model_installed("denoise"):
+        t0 = time.perf_counter()
+        _emit(progress_cb, 0.30, "Denoising with SCUNet...")
+        work, _ = runner.run(
+            work,
+            "denoise",
+            tile_size=options.tile_size,
+            overlap=options.overlap,
+            cancel_event=cancel_event,
+        )
+        timings["scunet_denoise"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    check_cancel()
+
+    # 5. Primary super-resolution / enhancement pass
+    req_scale = max(target_w / max(1, in_w), target_h / max(1, in_h))
+    skip_upscale = options.model_id == "none" or (req_scale <= 1.01 and options.model_id not in ("fine_detail", "fine_detail_flash"))
+    spec = MODEL_SPECS.get(options.model_id)
+
+    if not skip_upscale:
+        t0 = time.perf_counter()
+        if spec and spec.backend == "kandinsky":
+            _emit(progress_cb, 0.42, f"Generating fine detail ({spec.name})...")
+            gen_scale = 4 if req_scale > 2.2 else (2 if req_scale > 1.2 else 1)
+            work = run_generative_imagesr(
+                work,
+                options.model_id,
+                upscale_factor=gen_scale,
+                creativity=options.creativity,
+            )
+            timings["upscale"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        else:
+            def _tile_prog(done: int, total: int, _bbox: tuple[int, int, int, int]) -> None:
+                frac = 0.35 + 0.40 * (done / max(1, total))
+                _emit(progress_cb, frac, f"Upscaling tile {done}/{total} ({options.model_id})...")
+
+            _emit(progress_cb, 0.35, f"Running {spec.name if spec else options.model_id}...")
+            work, native_scale = runner.run(
+                work,
+                options.model_id,
+                denoise_strength=options.denoise_strength,
+                tile_size=options.tile_size,
+                overlap=options.overlap,
+                progress_cb=_tile_prog,
+                cancel_event=cancel_event,
+            )
+            # Chain a second pass cleanly if user requested > native_scale * 1.35 (e.g., 8x via 4x model or 4x via 2x model)
+            if native_scale >= 2 and req_scale > native_scale * 1.35:
+                _emit(progress_cb, 0.72, "Running second pass for requested scale...")
+                work, _ = runner.run(
+                    work,
+                    options.model_id,
+                    denoise_strength=options.denoise_strength,
+                    tile_size=options.tile_size,
+                    overlap=options.overlap,
+                    cancel_event=cancel_event,
+                )
+                notes.append("Chained 2nd AI upscale pass for high target resolution")
+            timings["upscale"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    check_cancel()
+
+    # 6. Resize to exact target dimensions (preserving alpha cleanly)
+    t0 = time.perf_counter()
+    work, work_alpha = resize_to_target(work, work_alpha, target_w=target_w, target_h=target_h)
+    timings["resize"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    # 7. Face restoration (post-upscale for maximum facial fidelity)
+    restored_faces = 0
+    if options.face_restore and options.face_strength > 0.01:
+        t0 = time.perf_counter()
+        if is_model_installed("face_restore"):
+            _emit(progress_cb, 0.80, "Restoring detected faces (GFPGAN v1.4)...")
+            work, restored_faces = restore_faces(
+                work,
+                strength=options.face_strength,
+                enabled_indices=options.enabled_face_indices,
+            )
+            timings["face_restore"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            if restored_faces:
+                notes.append(f"Restored {restored_faces} face{'s' if restored_faces != 1 else ''}")
+        else:
+            notes.append("Skipped face restoration (GFPGAN v1.4 not installed)")
+
+    check_cancel()
+
+    # 8. Optional B&W colorization (preserves crisp upscaled L channel)
+    if options.colorize:
+        t0 = time.perf_counter()
+        if is_model_installed("colorize"):
+            _emit(progress_cb, 0.88, "Colorizing with SIGGRAPH17...")
+            work = colorize_image(work, vibrance=options.colorize_vibrance)
+            timings["colorize"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        else:
+            notes.append("Skipped colorization (SIGGRAPH17 not installed)")
+
+    # 9. Detail protection mask blend (protects logos/text/signatures)
+    if protect_mask_u8 is not None and np.any(protect_mask_u8 > 0):
+        t0 = time.perf_counter()
+        work = apply_detail_protect_mask(work, baseline_rgb, protect_mask_u8)
+        timings["detail_protect"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    # 10. Color-shift lock & polish
+    t0 = time.perf_counter()
+    _emit(progress_cb, 0.94, "Applying color lock and polish...")
+    if options.color_lock > 0.01 and not options.colorize:
+        work = apply_color_lock(work, baseline_rgb, strength=options.color_lock)
+    work = apply_polish(
+        work,
+        sharpen_amount=options.sharpen_amount,
+        sharpen_radius=options.sharpen_radius,
+        film_grain=options.film_grain,
+        exposure=options.exposure,
+        contrast=options.contrast,
+        vibrance=options.vibrance,
+    )
+    timings["polish"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    # 11. Metrics & difference heatmap
+    sharp_before = compute_sharpness(baseline_rgb)
+    sharp_after = compute_sharpness(work)
+    gain_pct = ((sharp_after - sharp_before) / max(sharp_before, 1e-4)) * 100.0
+    mad = float(np.mean(np.abs(work - baseline_rgb)))
+    heatmap = make_difference_heatmap(work, baseline_rgb)
+
+    total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 1)
+    _emit(progress_cb, 1.0, f"Done in {total_ms / 1000.0:.2f}s")
+
+    return PipelineResult(
+        rgb=np.ascontiguousarray(work, dtype=np.float32),
+        alpha=work_alpha,
+        baseline_rgb=baseline_rgb,
+        heatmap_rgb=heatmap,
+        input_size=(in_w, in_h),
+        output_size=(target_w, target_h),
+        total_ms=total_ms,
+        stage_timings_ms=timings,
+        metrics={
+            "sharpness_before": round(sharp_before, 2),
+            "sharpness_after": round(sharp_after, 2),
+            "sharpness_gain_pct": round(gain_pct, 1),
+            "mean_abs_diff": round(mad, 4),
+            "faces_restored": restored_faces,
+        },
+        notes=notes,
+    )

@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+
+from ..models_registry import is_model_installed
+from .face_restore import detect_faces
+
+
+@dataclass
+class ImageDiagnostics:
+    width: int
+    height: int
+    megapixels: float
+    jpeg_blockiness: float  # 0..100
+    noise_sigma: float  # 0..50
+    sharpness_score: float  # 0..100
+    is_grayscale: bool
+    has_alpha: bool
+    content_type: str  # "photo" | "web_photo" | "art_anime" | "text_ui" | "scanned_vintage"
+    faces: list[dict[str, Any]]
+    scratch_score: float  # 0..100
+    recommended_pipeline: dict[str, Any]
+    reasons: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _estimate_jpeg_blockiness(gray: np.ndarray) -> float:
+    h, w = gray.shape
+    if h < 32 or w < 32:
+        return 0.0
+    dx = np.abs(np.diff(gray, axis=1))
+    dy = np.abs(np.diff(gray, axis=0))
+
+    # 8x8 block boundaries are indices 7, 15, 23...
+    bx_mask = np.zeros(dx.shape[1], dtype=bool)
+    bx_mask[7::8] = True
+    by_mask = np.zeros(dy.shape[0], dtype=bool)
+    by_mask[7::8] = True
+
+    if not bx_mask.any() or not by_mask.any():
+        return 0.0
+
+    b_mean = 0.5 * (float(dx[:, bx_mask].mean()) + float(dy[by_mask, :].mean()))
+    i_mean = 0.5 * (float(dx[:, ~bx_mask].mean()) + float(dy[~by_mask, :].mean()))
+    ratio = b_mean / max(i_mean, 1e-5)
+    # ratio ~1.0 means no blocking; 1.25+ is noticeable JPEG blocking
+    score = (ratio - 1.0) * 180.0
+    return float(np.clip(score, 0.0, 100.0))
+
+
+def _estimate_noise_sigma(gray: np.ndarray) -> float:
+    # Immerkaer fast noise variance estimation kernel
+    kernel = np.array(
+        [[1, -2, 1], [-2, 4, -2], [1, -2, 1]],
+        dtype=np.float32,
+    )
+    h, w = gray.shape
+    if h < 16 or w < 16:
+        return 0.0
+    conv = cv2.filter2D(gray * 255.0, cv2.CV_32F, kernel)
+    sigma = float(np.median(np.abs(conv)) * 1.4826 / 6.0)
+    return float(np.clip(sigma, 0.0, 50.0))
+
+
+def _estimate_sharpness(gray: np.ndarray) -> float:
+    lap = cv2.Laplacian(gray * 255.0, cv2.CV_32F)
+    var = float(np.var(lap))
+    # Log-mapped to a friendly 0..100 scale
+    score = (np.log1p(var) / np.log1p(2500.0)) * 100.0
+    return float(np.clip(score, 0.0, 100.0))
+
+
+def _estimate_scratch_score(gray: np.ndarray) -> float:
+    u8 = np.clip(gray * 255.0, 0, 255).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    wth = cv2.morphologyEx(u8, cv2.MORPH_TOPHAT, kernel)
+    bth = cv2.morphologyEx(u8, cv2.MORPH_BLACKHAT, kernel)
+    combined = np.maximum(wth, bth)
+    extreme = float(np.mean(combined > 48) * 100.0)
+    return float(np.clip(extreme * 12.0, 0.0, 100.0))
+
+
+def _detect_grayscale(rgb: np.ndarray) -> bool:
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    max_chroma = np.maximum(np.maximum(np.abs(r - g), np.abs(g - b)), np.abs(r - b))
+    return bool(float(np.percentile(max_chroma, 98)) < 0.035)
+
+
+def _classify_content(
+    rgb: np.ndarray,
+    gray: np.ndarray,
+    is_gray: bool,
+    blockiness: float,
+    sharpness: float,
+    scratch_score: float,
+) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    # Quantize to 6-bit per channel to measure color sparsity
+    q = (np.clip(rgb, 0.0, 1.0) * 15.0).astype(np.uint8)
+    # Sample up to 65k pixels for speed
+    flat_q = q.reshape(-1, 3)
+    if flat_q.shape[0] > 65536:
+        step = max(1, flat_q.shape[0] // 65536)
+        flat_q = flat_q[::step]
+    codes = (flat_q[:, 0].astype(np.int32) << 8) | (flat_q[:, 1].astype(np.int32) << 4) | flat_q[:, 2].astype(np.int32)
+    unique_ratio = len(np.unique(codes)) / max(1, len(codes))
+
+    # Flat-region ratio (very low local gradient)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.hypot(gx, gy)
+    flat_ratio = float(np.mean(grad < 0.04))
+    hard_edge_ratio = float(np.mean(grad > 0.65))
+
+    # Check if light/dark UI background dominates
+    bg_dominant = float(np.mean(gray > 0.90)) > 0.45 or float(np.mean(gray < 0.12)) > 0.45
+
+    if is_gray and scratch_score > 14.0:
+        reasons.append("Monochrome scan with visible dust/scratch spikes detected")
+        return "scanned_vintage", reasons
+
+    if is_gray and bg_dominant and flat_ratio > 0.65 and hard_edge_ratio > 0.015:
+        reasons.append("High-contrast monochrome document or text scan detected")
+        return "text_ui", reasons
+
+    if bg_dominant and flat_ratio > 0.62 and unique_ratio < 0.14 and hard_edge_ratio > 0.012:
+        reasons.append("Flat UI background with crisp typography edges detected")
+        return "text_ui", reasons
+
+    if (not is_gray) and flat_ratio > 0.56 and unique_ratio < 0.22 and sharpness > 18.0:
+        reasons.append("Large flat color regions and sparse palette suggest illustration or anime")
+        return "art_anime", reasons
+
+    if is_gray:
+        reasons.append("Grayscale photography detected — colorization available")
+        return "scanned_vintage", reasons
+
+    if blockiness >= 18.0:
+        reasons.append(f"Significant 8x8 JPEG macroblocking detected (score {blockiness:.0f}/100)")
+        return "web_photo", reasons
+
+    if max(rgb.shape[0], rgb.shape[1]) <= 1280 and blockiness >= 10.0:
+        reasons.append("Low-resolution compressed web image detected")
+        return "web_photo", reasons
+
+    reasons.append("Natural photographic texture distribution detected")
+    return "photo", reasons
+
+
+def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
+    h, w = rgb.shape[:2]
+    # Work on a downscaled proxy for very large images (>1600px) so diagnostics stays <100ms
+    scale = min(1.0, 1400.0 / max(h, w))
+    if scale < 1.0:
+        proxy = cv2.resize(rgb, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    else:
+        proxy = rgb
+
+    gray = cv2.cvtColor(proxy, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    blockiness = _estimate_jpeg_blockiness(gray)
+    noise_sigma = _estimate_noise_sigma(gray)
+    sharpness = _estimate_sharpness(gray)
+    scratch_score = _estimate_scratch_score(gray)
+    is_gray = _detect_grayscale(proxy)
+    content_type, reasons = _classify_content(proxy, gray, is_gray, blockiness, sharpness, scratch_score)
+
+    # Detect faces on original proxy (RGB uint8)
+    raw_faces = detect_faces(proxy)
+    inv_scale = 1.0 / scale
+    faces = []
+    for i, f in enumerate(raw_faces):
+        x, y, fw, fh = f["bbox"]
+        faces.append(
+            {
+                "index": i,
+                "bbox": [round(x * inv_scale, 1), round(y * inv_scale, 1), round(fw * inv_scale, 1), round(fh * inv_scale, 1)],
+                "score": round(float(f["score"]), 3),
+                "detector": f["detector"],
+            }
+        )
+
+    # Build intelligent recommendation grounded in installed models
+    def pick(preferred: list[str], fallback: str = "general") -> str:
+        for mid in preferred:
+            if is_model_installed(mid):
+                return mid
+        return fallback
+
+    if content_type == "text_ui":
+        rec_model = pick(["text", "balanced_2x", "general"])
+        rec_scale = 2
+    elif content_type == "art_anime":
+        rec_model = pick(["art", "general"])
+        rec_scale = 4
+    elif content_type == "web_photo":
+        rec_model = pick(["web_photo", "web_photo_dat2", "general"])
+        rec_scale = 4
+    elif content_type == "scanned_vintage":
+        rec_model = pick(["photo_pro", "photo_fast", "web_photo", "general"])
+        rec_scale = 4 if max(h, w) <= 1200 else 2
+    else:
+        rec_model = pick(["photo_pro", "web_photo", "photo_fast", "general"])
+        rec_scale = 4 if max(h, w) <= 1200 else 2
+
+    dejpeg = blockiness >= 14.0 and is_model_installed("dejpeg")
+    denoise_strength = float(np.clip((noise_sigma - 3.5) / 14.0, 0.0, 0.85)) if rec_model == "general" else 0.0
+    scunet_denoise = noise_sigma >= 8.5 and rec_model != "general" and is_model_installed("denoise")
+    face_restore = len(faces) > 0 and content_type in ("photo", "web_photo", "scanned_vintage") and is_model_installed("face_restore")
+    inpaint_auto = scratch_score >= 16.0 and is_model_installed("inpaint_lama")
+    colorize = is_gray and content_type == "scanned_vintage" and is_model_installed("colorize")
+
+    if len(faces) > 0:
+        reasons.append(f"Detected {len(faces)} face{'s' if len(faces) != 1 else ''} — face restoration recommended")
+    if noise_sigma >= 8.5:
+        reasons.append(f"Elevated sensor/film noise detected (sigma {noise_sigma:.1f})")
+    if dejpeg:
+        reasons.append("Pre-pass De-JPEG enabled to suppress block artifacts")
+    if inpaint_auto:
+        reasons.append("High-contrast dust/scratch spikes detected — auto LaMa repair recommended")
+    if colorize:
+        reasons.append("Optional B&W colorization available")
+
+    rec = {
+        "model_id": rec_model,
+        "scale_factor": rec_scale,
+        "dejpeg": dejpeg,
+        "denoise_strength": round(denoise_strength, 2),
+        "scunet_denoise": scunet_denoise,
+        "face_restore": face_restore,
+        "face_strength": 0.72 if face_restore else 0.0,
+        "inpaint_auto": inpaint_auto,
+        "scratch_sensitivity": 0.55,
+        "colorize": colorize,
+        "colorize_vibrance": 1.0,
+        "color_lock": 0.45 if not is_gray and content_type in ("photo", "web_photo") else 0.0,
+        "sharpen_amount": 0.18 if sharpness < 35.0 else 0.08,
+    }
+
+    return ImageDiagnostics(
+        width=w,
+        height=h,
+        megapixels=round((w * h) / 1_000_000.0, 2),
+        jpeg_blockiness=round(blockiness, 1),
+        noise_sigma=round(noise_sigma, 2),
+        sharpness_score=round(sharpness, 1),
+        is_grayscale=is_gray,
+        has_alpha=has_alpha,
+        content_type=content_type,
+        faces=faces,
+        scratch_score=round(scratch_score, 1),
+        recommended_pipeline=rec,
+        reasons=reasons,
+    )
