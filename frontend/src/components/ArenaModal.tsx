@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { X, Play, Check } from "lucide-react";
-import { api } from "../api";
+import { api, isEdgeMode } from "../api";
 import type { ArenaResult, CropRect, JobRecord, ModelInfo } from "../types";
 
 interface ArenaModalProps {
@@ -24,7 +24,9 @@ export const ArenaModal: React.FC<ArenaModalProps> = ({
   onUseWinner,
   onClose,
 }) => {
-  const candidates = models.filter((m) => !m.hidden_in_picker && m.installed && m.backend === "spandrel");
+  const candidates = models.filter(
+    (m) => !m.hidden_in_picker && m.installed && (m.backend === "spandrel" || m.backend === "onnx-web")
+  );
   const [selected, setSelected] = useState<string[]>(() => candidates.slice(0, 4).map((m) => m.id));
   const [running, setRunning] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
@@ -59,6 +61,11 @@ export const ArenaModal: React.FC<ArenaModalProps> = ({
     setResult(null);
     setStatusMsg("Starting Arena comparison...");
     try {
+      if (isEdgeMode()) {
+        const edgeRes = await api.runEdgeArena(imageId, selected, scaleFactor, crop, (msg) => setStatusMsg(msg));
+        setResult(edgeRes);
+        return;
+      }
       const { job } = await api.startArena({
         image_id: imageId,
         model_ids: selected,
@@ -88,7 +95,7 @@ export const ArenaModal: React.FC<ArenaModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" role="dialog" aria-modal="true" aria-label="Multi-model arena" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>Multi-model arena</h2>
           <button className="tool-btn tool-btn-quiet" aria-label="Close" onClick={onClose}>

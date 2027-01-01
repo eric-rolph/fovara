@@ -17,7 +17,20 @@ def test_api_end_to_end():
     with TestClient(app) as client:
         r_sys = client.get("/api/system")
         assert r_sys.status_code == 200
-        assert r_sys.json()["device"] == "cuda"
+        sys_json = r_sys.json()
+        assert sys_json["device"].startswith("cuda")
+        assert sys_json["mode"] == "local"
+        assert sys_json["heif_available"] is True
+        assert sys_json["disk_free_gb"] > 0
+        assert len(sys_json["available_devices"]) >= 2
+
+        # Device switch round-trip (cpu -> cuda:0)
+        r_sw_cpu = client.post("/api/system/device", json={"device": "cpu"})
+        assert r_sw_cpu.status_code == 200
+        assert r_sw_cpu.json()["device"] == "cpu"
+        r_sw_gpu = client.post("/api/system/device", json={"device": "cuda:0"})
+        assert r_sw_gpu.status_code == 200
+        assert r_sw_gpu.json()["device"] == "cuda:0"
 
         r_mod = client.get("/api/models")
         assert r_mod.status_code == 200
@@ -101,3 +114,34 @@ def test_cli_commands(tmp_path: Path):
     assert (arena_dir / "compressed_landscape_general.png").is_file()
     assert (arena_dir / "compressed_landscape_art.png").is_file()
     assert "general" in r_ar.stdout
+
+
+def test_repo_scrubbed_of_legacy_brand():
+    import os
+
+    banned = [
+        bytes.fromhex("7265706978656c"),       # legacy token A
+        bytes.fromhex("72652d706978656c"),     # legacy token B
+        bytes.fromhex("72655f706978656c"),     # legacy token C
+    ]
+    skip = {".git", ".venv", ".data", "node_modules", "dist", "__pycache__", ".pytest_cache"}
+    hits = []
+    for dirpath, dirnames, filenames in os.walk(PROJECT_ROOT):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            low = p.read_bytes().lower()
+            for token in banned:
+                if token in low:
+                    hits.append(str(p.relative_to(PROJECT_ROOT)))
+    assert not hits, f"Legacy brand reference found in files: {hits}"
+
+    log_proc = subprocess.run(
+        ["git", "log", "--all", "-p"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        check=True,
+    )
+    log_low = log_proc.stdout.lower()
+    for token in banned:
+        assert token not in log_low, "Legacy brand reference found in git history!"

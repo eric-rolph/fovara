@@ -12,10 +12,11 @@ import {
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
-import { api } from "./api";
+import { api, getThumbSrc, isEdgeMode } from "./api";
 import { ArenaModal } from "./components/ArenaModal";
 import { ModelManagerModal } from "./components/ModelManagerModal";
 import { ViewportCanvas } from "./components/ViewportCanvas";
+import { t, type Lang } from "./i18n";
 import {
   DEFAULT_OPTIONS,
   type EnhanceResult,
@@ -126,6 +127,9 @@ export default function App() {
   const [preserveExif, setPreserveExif] = useState(true);
   const [preserveMtime, setPreserveMtime] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lang, setLang] = useState<Lang>("en");
+  const [livePreviewUrl, setLivePreviewUrl] = useState<string | null>(null);
+  const [edgeReady, setEdgeReady] = useState<boolean>(false);
 
   const activeItem = useMemo(
     () => items.find((it) => it.record.id === activeId) ?? null,
@@ -165,16 +169,35 @@ export default function App() {
     }
   }, []);
 
-  // Boot load
+  // Boot load: probe /api/system first so edgeMode is known before models/presets/samples load
   useEffect(() => {
-    api.getSystem().then(setHardware).catch(() => {});
-    refreshModels();
-    refreshPresets();
-    api.getSamples().then(({ samples: s }) => setSamples(s)).catch(() => {});
+    let mounted = true;
+    (async () => {
+      try {
+        const hw = await api.getSystem();
+        if (!mounted) return;
+        setHardware(hw);
+        setEdgeReady(hw.mode === "edge-webgpu");
+      } catch {
+        // ignore
+      }
+      await refreshModels();
+      await refreshPresets();
+      try {
+        const { samples: s } = await api.getSamples();
+        if (mounted) setSamples(s);
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
   }, [refreshModels, refreshPresets]);
 
-  // WebSocket live updates
+  // WebSocket live updates (local FastAPI mode only)
   useEffect(() => {
+    if (!hardware || hardware.mode === "edge-webgpu") return;
     let ws: WebSocket | null = null;
     let alive = true;
     const connect = () => {
@@ -186,6 +209,8 @@ export default function App() {
           const msg = JSON.parse(ev.data);
           if (msg.type === "hello" && msg.system) {
             setHardware(msg.system);
+          } else if (msg.type === "live_preview" && msg.url) {
+            setLivePreviewUrl(String(msg.url));
           } else if (msg.type === "models_changed") {
             refreshModels();
           } else if (msg.type === "job_update" && msg.job) {
@@ -210,6 +235,7 @@ export default function App() {
               if (job.kind === "enhance") {
                 const imgId = String(job.meta?.image_id || "");
                 if (job.status === "done") {
+                  setLivePreviewUrl(null);
                   const res = job.result as unknown as EnhanceResult;
                   setItems((prev) =>
                     prev.map((it) =>
@@ -218,15 +244,18 @@ export default function App() {
                         : it
                     )
                   );
-                } else if (job.status === "error") {
-                  setItems((prev) =>
-                    prev.map((it) =>
-                      it.record.id === imgId
-                        ? { ...it, status: "error", error: job.error || job.message }
-                        : it
-                    )
-                  );
-                  setErrorMsg(job.error || job.message);
+                } else if (job.status === "error" || job.status === "cancelled") {
+                  setLivePreviewUrl(null);
+                  if (job.status === "error") {
+                    setItems((prev) =>
+                      prev.map((it) =>
+                        it.record.id === imgId
+                          ? { ...it, status: "error", error: job.error || job.message }
+                          : it
+                      )
+                    );
+                    setErrorMsg(job.error || job.message);
+                  }
                 }
               }
             }
@@ -244,7 +273,7 @@ export default function App() {
       alive = false;
       ws?.close();
     };
-  }, [refreshModels]);
+  }, [hardware?.mode, refreshModels]);
 
   // Run diagnostics automatically when selecting an unanalyzed image
   useEffect(() => {
@@ -360,11 +389,46 @@ export default function App() {
   const handleEnhance = async () => {
     if (!activeItem) return;
     setErrorMsg(null);
-    const inpaintUrl = exportMaskDataUrl(inpaintCanvasRef.current);
-    const protectUrl = exportMaskDataUrl(protectCanvasRef.current);
+    setLivePreviewUrl(null);
     setItems((prev) =>
       prev.map((it) => (it.record.id === activeItem.record.id ? { ...it, status: "running", error: undefined } : it))
     );
+
+    if (isEdgeMode()) {
+      const localId = `edge_run_${Date.now()}`;
+      setActiveJob({ id: localId, kind: "enhance", status: "running", progress: 0.05, message: "Preparing WebGPU...", error: null, result: {}, meta: { image_id: activeItem.record.id } });
+      try {
+        const { jobId, result } = await api.runEdgeEnhance(
+          activeItem.record.id,
+          options,
+          (frac, msg) => {
+            setActiveJob((prev) => (prev ? { ...prev, progress: frac, message: msg } : prev));
+          },
+          (url) => setLivePreviewUrl(url)
+        );
+        setLivePreviewUrl(null);
+        setActiveJob({ id: jobId, kind: "enhance", status: "done", progress: 1, message: "Done", error: null, result: result as unknown as Record<string, unknown>, meta: { image_id: activeItem.record.id } });
+        setItems((prev) =>
+          prev.map((it) =>
+            it.record.id === activeItem.record.id
+              ? { ...it, result, jobId, status: "done", error: undefined }
+              : it
+          )
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setLivePreviewUrl(null);
+        setErrorMsg(msg);
+        setActiveJob(null);
+        setItems((prev) =>
+          prev.map((it) => (it.record.id === activeItem.record.id ? { ...it, status: "error", error: msg } : it))
+        );
+      }
+      return;
+    }
+
+    const inpaintUrl = exportMaskDataUrl(inpaintCanvasRef.current);
+    const protectUrl = exportMaskDataUrl(protectCanvasRef.current);
     try {
       const { job } = await api.startEnhance({
         image_id: activeItem.record.id,
@@ -381,6 +445,7 @@ export default function App() {
           if (cur.status === "queued" || cur.status === "running") {
             setTimeout(poll, 400);
           } else if (cur.status === "done") {
+            setLivePreviewUrl(null);
             const res = cur.result as unknown as EnhanceResult;
             setItems((prev) =>
               prev.map((it) =>
@@ -390,6 +455,7 @@ export default function App() {
               )
             );
           } else if (cur.status === "error") {
+            setLivePreviewUrl(null);
             setItems((prev) =>
               prev.map((it) =>
                 it.record.id === activeItem.record.id
@@ -462,12 +528,12 @@ export default function App() {
     : "Detecting GPU";
 
   const viewModes: { id: ViewMode; label: string }[] = [
-    { id: "split", label: "Split" },
-    { id: "side_by_side", label: "Side by side" },
-    { id: "loupe", label: "Loupe" },
-    { id: "heatmap", label: "Heatmap" },
-    { id: "enhanced", label: "Enhanced" },
-    { id: "original", label: "Original" },
+    { id: "split", label: t(lang, "split") },
+    { id: "side_by_side", label: t(lang, "sideBySide") },
+    { id: "loupe", label: t(lang, "loupe") },
+    { id: "heatmap", label: t(lang, "heatmap") },
+    { id: "enhanced", label: t(lang, "enhanced") },
+    { id: "original", label: t(lang, "original") },
   ];
 
   const diag = activeItem?.diagnostics;
@@ -497,7 +563,7 @@ export default function App() {
             Fovara
           </div>
           <button className="tool-btn" onClick={() => fileInputRef.current?.click()}>
-            <FolderOpen size={14} /> Open
+            <FolderOpen size={14} /> {t(lang, "open")}
           </button>
         </div>
 
@@ -536,15 +602,44 @@ export default function App() {
             ))}
           </div>
           <button className="tool-btn" onClick={() => setShowArena(true)} disabled={!activeItem}>
-            <LayoutGrid size={14} /> Arena
+            <LayoutGrid size={14} /> {t(lang, "arena")}
           </button>
           <button className="tool-btn" onClick={() => setShowModels(true)}>
-            <Layers size={14} /> Models
+            <Layers size={14} /> {t(lang, "models")}
+          </button>
+          <button
+            className="tool-btn tool-btn-quiet"
+            onClick={() => setLang((l) => (l === "en" ? "zh" : "en"))}
+            title="Switch language"
+          >
+            {lang === "en" ? "中文" : "EN"}
           </button>
           <div className="gpu-readout tabular" title="Active compute device">
             <span className="gpu-dot" />
             <Cpu size={13} />
-            <span>{vramText}</span>
+            {!edgeReady && hardware?.available_devices && hardware.available_devices.length > 1 ? (
+              <select
+                aria-label="Compute device"
+                className="device-select"
+                value={hardware.device}
+                onChange={async (e) => {
+                  try {
+                    const updated = await api.setDevice(e.target.value);
+                    setHardware(updated);
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+              >
+                {hardware.available_devices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.label.replace(/^NVIDIA GeForce\s+/i, "")}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span>{vramText}</span>
+            )}
           </div>
         </div>
       </header>
@@ -555,6 +650,8 @@ export default function App() {
           <ViewportCanvas
             image={activeItem?.record ?? null}
             result={res ?? null}
+            livePreviewUrl={livePreviewUrl}
+            edgeMode={edgeReady}
             samples={samples}
             viewMode={viewMode}
             toolMode={toolMode}
@@ -612,7 +709,7 @@ export default function App() {
                   )}
                 </>
               ) : (
-                <span>Ready for local GPU processing</span>
+                <span>{edgeReady ? t(lang, "readyEdge") : t(lang, "readyLocal")}</span>
               )}
             </div>
             <div>
@@ -644,34 +741,34 @@ export default function App() {
             {diag && (
               <section className="section">
                 <div className="section-header">
-                  <h2 className="section-title">Diagnostics</h2>
+                  <h2 className="section-title">{t(lang, "diagnostics")}</h2>
                   <button className="link-btn" onClick={applyRecommended}>
-                    Apply recommended
+                    {t(lang, "applyRecommended")}
                   </button>
                 </div>
                 <div className="diag-grid tabular">
                   <div className="diag-cell">
-                    <span>Type</span>
+                    <span>{t(lang, "type")}</span>
                     <strong>{diag.content_type.replace("_", " ")}</strong>
                   </div>
                   <div className="diag-cell">
-                    <span>Blockiness</span>
+                    <span>{t(lang, "blockiness")}</span>
                     <strong>{Math.round(diag.jpeg_blockiness)}/100</strong>
                   </div>
                   <div className="diag-cell">
-                    <span>Noise</span>
+                    <span>{t(lang, "noise")}</span>
                     <strong>{diag.noise_sigma.toFixed(1)} σ</strong>
                   </div>
                   <div className="diag-cell">
-                    <span>Sharpness</span>
+                    <span>{t(lang, "sharpness")}</span>
                     <strong>{Math.round(diag.sharpness_score)}/100</strong>
                   </div>
                   <div className="diag-cell">
-                    <span>Faces</span>
+                    <span>{t(lang, "faces")}</span>
                     <strong>{diag.faces.length}</strong>
                   </div>
                   <div className="diag-cell">
-                    <span>Scratches</span>
+                    <span>{t(lang, "scratches")}</span>
                     <strong>{Math.round(diag.scratch_score)}/100</strong>
                   </div>
                 </div>
@@ -682,10 +779,10 @@ export default function App() {
             {/* Presets */}
             <section className="section">
               <div className="section-header">
-                <h2 className="section-title">Preset</h2>
+                <h2 className="section-title">{t(lang, "preset")}</h2>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button className="link-btn" onClick={saveCurrentPreset} title="Save current settings as preset">
-                    <Save size={13} /> Save
+                    <Save size={13} /> {t(lang, "save")}
                   </button>
                   {selectedPreset && !presets.find((p) => p.name === selectedPreset)?.builtin && (
                     <button
@@ -705,7 +802,7 @@ export default function App() {
                 value={selectedPreset}
                 onChange={(e) => applyPreset(e.target.value)}
               >
-                <option value="">Custom settings</option>
+                <option value="">{t(lang, "customSettings")}</option>
                 {presets.map((p) => (
                   <option key={p.name} value={p.name}>
                     {p.name}
@@ -717,7 +814,7 @@ export default function App() {
             {/* Upscale & Sizing */}
             <section className="section">
               <div className="section-header">
-                <h2 className="section-title">Upscale model</h2>
+                <h2 className="section-title">{t(lang, "upscaleModel")}</h2>
               </div>
               <div className="field">
                 <select
@@ -746,7 +843,7 @@ export default function App() {
 
               <div className="field">
                 <div className="field-label">
-                  <span>Scale factor</span>
+                  <span>{t(lang, "scaleFactor")}</span>
                   <span className="field-value tabular">
                     {options.target_width || options.target_height
                       ? `${options.target_width || "auto"} × ${options.target_height || "auto"}`
@@ -778,7 +875,7 @@ export default function App() {
 
               <div className="two-col field">
                 <div>
-                  <div className="field-label"><span>Exact width</span></div>
+                  <div className="field-label"><span>{t(lang, "exactWidth")}</span></div>
                   <input
                     id="target-width"
                     name="target_width"
@@ -792,7 +889,7 @@ export default function App() {
                   />
                 </div>
                 <div>
-                  <div className="field-label"><span>Exact height</span></div>
+                  <div className="field-label"><span>{t(lang, "exactHeight")}</span></div>
                   <input
                     id="target-height"
                     name="target_height"
@@ -847,19 +944,21 @@ export default function App() {
             {/* Restoration Pipeline */}
             <section className="section">
               <div className="section-header">
-                <h2 className="section-title">Restoration</h2>
+                <h2 className="section-title">{t(lang, "restoration")}</h2>
               </div>
 
               <Toggle
-                title="Compression repair"
-                desc={isInstalled("dejpeg") ? "Remove JPEG blocks before upscaling" : "Install De-JPEG in Model Manager"}
+                title={t(lang, "compressionRepair")}
+                desc={edgeReady ? "Run 1x De-JPEG ONNX before upscaling" : isInstalled("dejpeg") ? "Remove JPEG blocks before upscaling" : "Install De-JPEG in Model Manager"}
                 checked={options.dejpeg}
-                disabled={!isInstalled("dejpeg") && !isInstalled("fbcnn")}
+                disabled={!edgeReady && !isInstalled("dejpeg") && !isInstalled("fbcnn")}
                 onChange={(v) => updateOpt("dejpeg", v)}
               />
 
+              {!edgeReady && (
+                <>
               <Toggle
-                title="Blind denoise (SCUNet)"
+                title={t(lang, "blindDenoise")}
                 desc={isInstalled("denoise") ? "Strip high-ISO chroma and luma noise" : "Optional download in Model Manager"}
                 checked={options.scunet_denoise}
                 disabled={!isInstalled("denoise")}
@@ -965,19 +1064,21 @@ export default function App() {
                   />
                 </div>
               )}
+                </>
+              )}
             </section>
 
             {/* Polish & Color */}
             <section className="section">
               <div className="section-header" style={{ cursor: "pointer" }} onClick={() => setShowPolish((v) => !v)}>
-                <h2 className="section-title">Color & polish</h2>
+                <h2 className="section-title">{t(lang, "colorPolish")}</h2>
                 {showPolish ? <ChevronUp size={15} color="var(--ink-secondary)" /> : <ChevronDown size={15} color="var(--ink-secondary)" />}
               </div>
               {showPolish && (
                 <>
                   <div className="field">
                     <div className="field-label">
-                      <span>Color-shift lock</span>
+                      <span>{t(lang, "colorLock")}</span>
                       <span className="field-value tabular">{Math.round(options.color_lock * 100)}%</span>
                     </div>
                     <input
@@ -992,7 +1093,7 @@ export default function App() {
                   </div>
                   <div className="field">
                     <div className="field-label">
-                      <span>Adaptive sharpen</span>
+                      <span>{t(lang, "adaptiveSharpen")}</span>
                       <span className="field-value tabular">{Math.round(options.sharpen_amount * 100)}%</span>
                     </div>
                     <input
@@ -1007,7 +1108,7 @@ export default function App() {
                   </div>
                   <div className="field">
                     <div className="field-label">
-                      <span>Film grain</span>
+                      <span>{t(lang, "filmGrain")}</span>
                       <span className="field-value tabular">{Math.round(options.film_grain * 100)}%</span>
                     </div>
                     <input
@@ -1022,7 +1123,7 @@ export default function App() {
                   </div>
                   <div className="field">
                     <div className="field-label">
-                      <span>Exposure</span>
+                      <span>{t(lang, "exposure")}</span>
                       <span className="field-value tabular">{options.exposure >= 0 ? "+" : ""}{options.exposure.toFixed(2)} EV</span>
                     </div>
                     <input
@@ -1037,7 +1138,7 @@ export default function App() {
                   </div>
                   <div className="field">
                     <div className="field-label">
-                      <span>Contrast</span>
+                      <span>{t(lang, "contrast")}</span>
                       <span className="field-value tabular">{Math.round(options.contrast * 100)}%</span>
                     </div>
                     <input
@@ -1059,7 +1160,7 @@ export default function App() {
             {errorMsg && <div className="error-banner">{errorMsg}</div>}
             {isRunning ? (
               <button className="primary-btn danger-btn" onClick={() => activeJob && api.cancelJob(activeJob.id)}>
-                Cancel processing
+                {t(lang, "cancelProcessing")}
               </button>
             ) : (
               <button
@@ -1067,7 +1168,7 @@ export default function App() {
                 disabled={!activeItem}
                 onClick={handleEnhance}
               >
-                <Play size={15} /> Enhance image
+                <Play size={15} /> {t(lang, "enhanceImage")}
               </button>
             )}
 
@@ -1075,14 +1176,14 @@ export default function App() {
               <div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <button className="tool-btn" style={{ flex: 1, justifyContent: "center" }} onClick={handleExport}>
-                    <Download size={14} /> Export {exportFmt.toUpperCase()}
+                    <Download size={14} /> {t(lang, "exportLabel")} {exportFmt.toUpperCase()}
                   </button>
                   <button
                     className="tool-btn"
                     onClick={() => setShowExport((v) => !v)}
                     title="Export options"
                   >
-                    Options
+                    {t(lang, "options")}
                   </button>
                 </div>
                 {showExport && (
@@ -1124,7 +1225,7 @@ export default function App() {
         <footer className="filmstrip">
           <div className="filmstrip-controls">
             <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-              Queue ({items.length})
+              {t(lang, "queue")} ({items.length})
             </span>
             <button
               className="link-btn"
@@ -1132,7 +1233,7 @@ export default function App() {
               style={{ opacity: items.length < 2 ? 0.4 : 1 }}
               onClick={handleBatchAll}
             >
-              Export all
+              {t(lang, "exportAll")}
             </button>
           </div>
           {items.map((it) => (
@@ -1145,7 +1246,7 @@ export default function App() {
               }}
               title={it.record.name}
             >
-              <img src={`/api/images/${encodeURIComponent(it.record.id)}?thumb=true`} alt={it.record.name} />
+              <img src={getThumbSrc(it.record)} alt={it.record.name} />
               {it.status !== "idle" && <span className={`film-dot ${it.status}`} />}
             </button>
           ))}
@@ -1170,6 +1271,7 @@ export default function App() {
       {showModels && (
         <ModelManagerModal
           models={models}
+          diskFreeGb={hardware?.disk_free_gb}
           onRefresh={refreshModels}
           onClose={() => setShowModels(false)}
           activeDownloads={activeDownloads}

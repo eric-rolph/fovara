@@ -1,4 +1,5 @@
 export interface HardwareInfo {
+  mode?: "local" | "edge-webgpu";
   device: string;
   gpu_name: string;
   cuda_version: string | null;
@@ -12,6 +13,8 @@ export interface HardwareInfo {
   python_version: string;
   models_dir: string;
   outputs_dir: string;
+  disk_free_gb?: number;
+  available_devices?: { id: string; label: string }[];
   heif_available: boolean;
   kandinsky_available: boolean;
 }
@@ -37,11 +40,16 @@ export interface ModelInfo {
   is_custom: boolean;
   package_installed?: boolean;
   weights_cached?: boolean;
+  sha256_pinned?: boolean;
+  requires_terms_acceptance?: boolean;
+  terms_notice?: string;
 }
 
 export interface ImageRecord {
   id: string;
   name: string;
+  url?: string;
+  thumb_url?: string;
   width: number;
   height: number;
   has_alpha: boolean;

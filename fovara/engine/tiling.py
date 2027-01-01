@@ -55,6 +55,7 @@ def tiled_inference(
     tile_size: int | None = None,
     overlap: int = 48,
     progress_cb: Callable[[int, int, tuple[int, int, int, int]], None] | None = None,
+    preview_cb: Callable[[np.ndarray], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> np.ndarray:
     """Run a model over an RGB float32 [H, W, 3] image using seamless Hann-blended tiles with OOM recovery."""
@@ -132,6 +133,9 @@ def tiled_inference(
                     idx += 1
                     if progress_cb:
                         progress_cb(idx, total, (x0, y0, x1 - x0, y1 - y0))
+                    if preview_cb and total > 1 and (idx == 1 or idx % 2 == 0 or idx == total):
+                        partial = accum / np.maximum(weight_sum, 1e-6)
+                        preview_cb(np.clip(partial, 0.0, 1.0))
 
             result = accum / np.maximum(weight_sum, 1e-6)
             return np.ascontiguousarray(np.clip(result, 0.0, 1.0), dtype=np.float32)

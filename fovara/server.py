@@ -27,7 +27,9 @@ from .config import (
     get_outputs_dir,
     get_samples_dir,
     get_uploads_dir,
+    set_active_device,
 )
+from .engine.spandrel_runner import get_spandrel_runner
 from .engine.diagnostics import analyze_image
 from .engine.image_io import (
     SUPPORTED_IMAGE_EXTS,
@@ -63,9 +65,10 @@ logging.getLogger("uvicorn.access").addFilter(_QuietSystemFilter())
 
 JOBS = JobManager()
 
-# Lightweight in-memory index of uploaded images and job artifacts
+# Lightweight in-memory index of uploaded images, job artifacts, and live tile previews
 IMAGES: dict[str, dict[str, Any]] = {}
 ARTIFACTS: dict[str, dict[str, Any]] = {}
+LIVE_PREVIEWS: dict[str, bytes] = {}
 
 
 def _decode_mask_data_url(data_url: str | None) -> np.ndarray | None:
@@ -177,9 +180,25 @@ class AutoScratchRequest(BaseModel):
     flip_v: bool = False
 
 
+class DeviceSwitchRequest(BaseModel):
+    device: str
+
+
 @app.get("/api/system")
 def api_system() -> dict[str, Any]:
     return get_hardware_info().to_dict()
+
+
+@app.post("/api/system/device")
+def api_set_device(req: DeviceSwitchRequest) -> dict[str, Any]:
+    try:
+        set_active_device(req.device)
+        get_spandrel_runner().unload_all()
+        hw = get_hardware_info().to_dict()
+        JOBS.broadcast({"type": "hello", "system": hw})
+        return hw
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/models")
@@ -321,6 +340,21 @@ def api_enhance(req: EnhanceRequest) -> dict[str, Any]:
 
     def _run(job: JobRecord, progress_cb):
         loaded = load_image(info["path"])
+        seq = [0]
+
+        def _live_preview(partial_rgb: np.ndarray) -> None:
+            seq[0] += 1
+            LIVE_PREVIEWS[job.id] = encode_preview_jpeg(partial_rgb, max_dim=960, quality=72)
+            JOBS.broadcast(
+                {
+                    "type": "live_preview",
+                    "job_id": job.id,
+                    "image_id": req.image_id,
+                    "seq": seq[0],
+                    "url": f"/api/jobs/{job.id}/live-preview?seq={seq[0]}",
+                }
+            )
+
         res = run_pipeline(
             loaded.rgb,
             opts,
@@ -328,8 +362,10 @@ def api_enhance(req: EnhanceRequest) -> dict[str, Any]:
             inpaint_mask_u8=inpaint_mask,
             protect_mask_u8=protect_mask,
             progress_cb=progress_cb,
+            live_preview_cb=_live_preview,
             cancel_event=job.cancel_event,
         )
+        LIVE_PREVIEWS.pop(job.id, None)
         cdir = get_cache_dir()
         res_path = cdir / f"{job.id}_result.png"
         base_path = cdir / f"{job.id}_baseline.png"
@@ -527,6 +563,14 @@ def api_job_baseline(job_id: str):
     if not art or not Path(art["baseline_path"]).is_file():
         raise HTTPException(status_code=404, detail="Baseline not found")
     return FileResponse(art["baseline_path"], media_type="image/png")
+
+
+@app.get("/api/jobs/{job_id}/live-preview")
+def api_job_live_preview(job_id: str):
+    data = LIVE_PREVIEWS.get(job_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="No live preview available")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/jobs/{job_id}/heatmap")

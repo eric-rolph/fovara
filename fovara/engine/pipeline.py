@@ -99,6 +99,7 @@ def run_pipeline(
     inpaint_mask_u8: np.ndarray | None = None,
     protect_mask_u8: np.ndarray | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
+    live_preview_cb: Callable[[np.ndarray], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> PipelineResult:
     t_total_start = time.perf_counter()
@@ -229,6 +230,7 @@ def run_pipeline(
                 tile_size=options.tile_size,
                 overlap=options.overlap,
                 progress_cb=_tile_prog,
+                preview_cb=live_preview_cb,
                 cancel_event=cancel_event,
             )
             # Chain a second pass cleanly if user requested > native_scale * 1.35 (e.g., 8x via 4x model or 4x via 2x model)

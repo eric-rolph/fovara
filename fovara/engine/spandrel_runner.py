@@ -115,6 +115,7 @@ class SpandrelRunner:
         overlap: int = 48,
         device: torch.device | None = None,
         progress_cb: Callable[[int, int, tuple[int, int, int, int]], None] | None = None,
+        preview_cb: Callable[[np.ndarray], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[np.ndarray, int]:
         dev = device or get_device()
@@ -145,6 +146,7 @@ class SpandrelRunner:
             tile_size=tile_size,
             overlap=overlap,
             progress_cb=progress_cb,
+            preview_cb=preview_cb,
             cancel_event=cancel_event,
         )
         return result, scale

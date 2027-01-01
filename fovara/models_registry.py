@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import threading
@@ -18,6 +19,7 @@ class ModelFile:
     filename: str
     url: str
     approx_bytes: int = 0
+    sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,8 @@ class ModelSpec:
     hidden_in_picker: bool = False
     min_vram_gb: float = 2.0
     tags: tuple[str, ...] = field(default_factory=tuple)
+    requires_terms_acceptance: bool = False
+    terms_notice: str = ""
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
@@ -55,7 +59,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="realesr-general-x4v3.pth",
                 url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth",
-                approx_bytes=4_910_000,
+                approx_bytes=4_885_111,
+                sha256="8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292",
             ),
         ),
         supports_denoise_blend=True,
@@ -76,7 +81,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="realesr-general-wdn-x4v3.pth",
                 url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth",
-                approx_bytes=4_910_000,
+                approx_bytes=4_885_111,
+                sha256="1641f8c4464b9f097c9fdda5589273713f67cf59f3d909e0bd688f0cee269dca",
             ),
         ),
         hidden_in_picker=True,
@@ -153,7 +159,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="4xNomosWebPhoto_RealPLKSR.safetensors",
                 url="https://huggingface.co/Phips/4xNomosWebPhoto_RealPLKSR/resolve/main/4xNomosWebPhoto_RealPLKSR.safetensors",
-                approx_bytes=30_000_000,
+                approx_bytes=29_590_440,
+                sha256="9be0228f98156a100d6636d99b373ed2785b999723f9adc4cca504329ab157f2",
             ),
         ),
         tags=("recommended", "decompress"),
@@ -192,7 +199,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="realesr-animevideov3.pth",
                 url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth",
-                approx_bytes=2_500_000,
+                approx_bytes=2_504_012,
+                sha256="b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d",
             ),
         ),
         tags=("fast", "lines"),
@@ -211,7 +219,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="2x_Text2HD_v.1-RealPLKSR.pth",
                 url="https://github.com/starinspace/StarinspaceUpscale/releases/download/Models/2x_Text2HD_v.1-RealPLKSR.pth",
-                approx_bytes=30_000_000,
+                approx_bytes=29_580_290,
+                sha256="1aeb4f5816fa2fd302a2c8aef49c3252cc14a5e22c4d9359f5c266a823ceb269",
             ),
         ),
         tags=("2x", "crisp-text"),
@@ -268,7 +277,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="1xDeJPG_realplksr_otf.safetensors",
                 url="https://github.com/Phhofm/models/releases/download/1xDeJPG_realplksr_otf/1xDeJPG_realplksr_otf.safetensors",
-                approx_bytes=29_000_000,
+                approx_bytes=29_486_580,
+                sha256="bfc0b9a1163bf20eb18479e1f4faa0ece1b4d5ce59759be8b843d6ef32d1890f",
             ),
         ),
         hidden_in_picker=True,
@@ -325,15 +335,19 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="GFPGANv1.4.pth",
                 url="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
-                approx_bytes=348_632_000,
+                approx_bytes=348_632_874,
+                sha256="e2cd4703ab14f4d01fd1383a8a8b266f9a5833dacee8e6a79d3bf21a1b6be5ad",
             ),
             ModelFile(
                 filename="face_detection_yunet_2023mar.onnx",
                 url="https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
                 approx_bytes=232_589,
+                sha256="8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
             ),
         ),
         hidden_in_picker=True,
+        requires_terms_acceptance=True,
+        terms_notice="GFPGAN v1.4 was trained on the FFHQ dataset, which is licensed for non-commercial research/personal use only. By downloading, you acknowledge you will verify licensing for your intended use.",
     ),
     "inpaint_lama": ModelSpec(
         id="inpaint_lama",
@@ -349,7 +363,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="big-lama.pt",
                 url="https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt",
-                approx_bytes=205_700_000,
+                approx_bytes=205_669_692,
+                sha256="344c77bbcb158f17dd143070d1e789f38a66c04202311ae3a258ef66667a9ea9",
             ),
         ),
         hidden_in_picker=True,
@@ -368,7 +383,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ModelFile(
                 filename="siggraph17-df00044c.pth",
                 url="https://colorizers.s3.us-east-2.amazonaws.com/siggraph17-df00044c.pth",
-                approx_bytes=136_000_000,
+                approx_bytes=136_787_426,
+                sha256="df00044c0a4d7c3edcecf6f75437ce346a66e7a42612d9b968e1a7e17dbc6f66",
             ),
         ),
         hidden_in_picker=True,
@@ -521,6 +537,36 @@ def inspect_custom_model_file(path: Path) -> dict[str, Any]:
     return meta
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_model_sha256(model_id: str) -> tuple[bool, list[str]]:
+    """Verify pinned SHA-256 digests for all files belonging to a built-in model."""
+    spec = MODEL_SPECS.get(model_id)
+    if spec is None:
+        return False, [f"Unknown model id: {model_id}"]
+    base = get_models_dir()
+    errors: list[str] = []
+    for mf in spec.files:
+        p = base / mf.filename
+        if not p.is_file():
+            errors.append(f"Missing file: {mf.filename}")
+            continue
+        if mf.sha256:
+            actual = _sha256_file(p)
+            if actual != mf.sha256.lower():
+                errors.append(f"SHA-256 mismatch for {mf.filename}: expected {mf.sha256[:12]}..., got {actual[:12]}...")
+    return len(errors) == 0, errors
+
+
 def list_models(include_hidden: bool = True) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for spec in MODEL_SPECS.values():
@@ -540,6 +586,7 @@ def list_models(include_hidden: bool = True) -> list[dict[str, Any]]:
             extra["weights_cached"] = hf_ok
             if hf_bytes:
                 size_bytes = hf_bytes
+        sha_pinned = bool(spec.files) and all(bool(f.sha256) for f in spec.files)
         row = asdict(spec)
         row.update(
             {
@@ -547,6 +594,7 @@ def list_models(include_hidden: bool = True) -> list[dict[str, Any]]:
                 "size_bytes": size_bytes,
                 "size_mb": round(size_bytes / (1024 * 1024), 1),
                 "is_custom": False,
+                "sha256_pinned": sha_pinned,
                 **extra,
             }
         )
@@ -608,12 +656,32 @@ def download_model(
 
     models_dir = get_models_dir()
     total_expected = sum(max(1, f.approx_bytes) for f in spec.files)
+    missing_bytes = sum(
+        max(1, f.approx_bytes)
+        for f in spec.files
+        if not ((models_dir / f.filename).is_file() and (models_dir / f.filename).stat().st_size > 1024)
+    )
+    if missing_bytes > 0:
+        free_bytes = shutil.disk_usage(models_dir).free
+        required = max(50 * 1024 * 1024, int(missing_bytes * 1.5))
+        if free_bytes < required:
+            raise RuntimeError(
+                f"Insufficient disk space in {models_dir}: need {required / (1024 * 1024):.0f} MB free, "
+                f"have {free_bytes / (1024 * 1024):.0f} MB free."
+            )
     done_before = 0
     saved: list[Path] = []
 
     for mf in spec.files:
         dest = models_dir / mf.filename
         if dest.is_file() and dest.stat().st_size > 1024:
+            if mf.sha256:
+                actual = _sha256_file(dest)
+                if actual != mf.sha256.lower():
+                    raise RuntimeError(
+                        f"Existing file {mf.filename} failed SHA-256 verification "
+                        f"(expected {mf.sha256[:12]}..., got {actual[:12]}...)."
+                    )
             done_before += dest.stat().st_size
             saved.append(dest)
             if progress_cb:
@@ -625,6 +693,7 @@ def download_model(
             mf.url,
             headers={"User-Agent": "Fovara/1.0 (+local-desktop)"},
         )
+        hasher = hashlib.sha256()
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 if resp.status >= 400:
@@ -640,6 +709,7 @@ def download_model(
                         if not chunk:
                             break
                         out.write(chunk)
+                        hasher.update(chunk)
                         file_done += len(chunk)
                         if progress_cb:
                             est_total = max(total_expected, done_before + file_total)
@@ -648,6 +718,13 @@ def download_model(
                             progress_cb(frac, cur, est_total, f"Downloading {mf.filename}")
             if not tmp.is_file() or tmp.stat().st_size < 1024:
                 raise RuntimeError(f"Downloaded file {mf.filename} is empty or truncated")
+            if mf.sha256:
+                digest = hasher.hexdigest().lower()
+                if digest != mf.sha256.lower():
+                    raise RuntimeError(
+                        f"SHA-256 verification failed for {mf.filename}: "
+                        f"expected {mf.sha256[:12]}..., got {digest[:12]}..."
+                    )
             os.replace(tmp, dest)
             done_before += dest.stat().st_size
             saved.append(dest)

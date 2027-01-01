@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import tempfile
 import threading
 from dataclasses import asdict, dataclass
@@ -93,12 +94,42 @@ def configure_torch_fast_paths() -> None:
         torch.backends.cudnn.benchmark = False
 
 
+_ACTIVE_DEVICE_OVERRIDE: str | None = None
+
+
+def list_available_devices() -> list[dict[str, str]]:
+    devices: list[dict[str, str]] = []
+    if torch.cuda.is_available():
+        for idx in range(torch.cuda.device_count()):
+            name = torch.cuda.get_device_name(idx)
+            devices.append({"id": f"cuda:{idx}", "label": f"{name} (CUDA {idx})"})
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        devices.append({"id": "mps", "label": "Apple Silicon (MPS)"})
+    devices.append({"id": "cpu", "label": "CPU"})
+    return devices
+
+
+def set_active_device(dev_str: str) -> torch.device:
+    global _ACTIVE_DEVICE_OVERRIDE
+    raw = dev_str.strip().lower()
+    if raw == "cuda" and torch.cuda.is_available():
+        raw = "cuda:0"
+    allowed = {d["id"] for d in list_available_devices()}
+    if raw not in allowed:
+        raise ValueError(f"Unsupported or unavailable device '{dev_str}'. Available: {', '.join(sorted(allowed))}")
+    _ACTIVE_DEVICE_OVERRIDE = raw
+    return torch.device(raw)
+
+
 def get_device() -> torch.device:
+    if _ACTIVE_DEVICE_OVERRIDE:
+        return torch.device(_ACTIVE_DEVICE_OVERRIDE)
     forced = os.environ.get("FOVARA_DEVICE")
     if forced:
-        return torch.device(forced)
+        raw = forced.strip().lower()
+        return torch.device("cuda:0" if raw == "cuda" and torch.cuda.is_available() else raw)
     if torch.cuda.is_available():
-        return torch.device("cuda")
+        return torch.device("cuda:0")
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
@@ -106,6 +137,7 @@ def get_device() -> torch.device:
 
 @dataclass
 class HardwareInfo:
+    mode: str
     device: str
     gpu_name: str
     cuda_version: str | None
@@ -119,6 +151,8 @@ class HardwareInfo:
     python_version: str
     models_dir: str
     outputs_dir: str
+    disk_free_gb: float
+    available_devices: list[dict[str, str]]
     heif_available: bool
     kandinsky_available: bool
 
@@ -151,6 +185,11 @@ def get_hardware_info() -> HardwareInfo:
         supports_fp16 = True
 
     try:
+        disk_free_gb = round(shutil.disk_usage(get_models_dir()).free / (1024 ** 3), 2)
+    except OSError:
+        disk_free_gb = 0.0
+
+    try:
         import pillow_heif  # noqa: F401
         heif_ok = True
     except Exception:
@@ -163,6 +202,7 @@ def get_hardware_info() -> HardwareInfo:
         kand_ok = False
 
     return HardwareInfo(
+        mode="local",
         device=str(dev),
         gpu_name=gpu_name,
         cuda_version=cuda_ver,
@@ -176,6 +216,8 @@ def get_hardware_info() -> HardwareInfo:
         python_version=platform.python_version(),
         models_dir=str(get_models_dir()),
         outputs_dir=str(get_outputs_dir()),
+        disk_free_gb=disk_free_gb,
+        available_devices=list_available_devices(),
         heif_available=heif_ok,
         kandinsky_available=kand_ok,
     )

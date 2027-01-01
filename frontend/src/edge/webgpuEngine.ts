@@ -1,0 +1,1020 @@
+import * as ort from "onnxruntime-web";
+import type {
+  ArenaResult,
+  CropRect,
+  EnhanceResult,
+  HardwareInfo,
+  ImageDiagnostics,
+  ImageRecord,
+  ModelInfo,
+  PipelineOptions,
+  Preset,
+} from "../types";
+
+// Keep WASM runtime binaries off the Worker asset bundle; match installed onnxruntime-web version
+ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+ort.env.wasm.numThreads = 1;
+
+const CACHE_NAME = "fovara-onnx-v1";
+const PRESETS_KEY = "fovara-edge-presets-v1";
+
+interface EdgeModelSpec {
+  id: string;
+  name: string;
+  category: string;
+  scale: number;
+  arch: string;
+  description: string;
+  best_for: string;
+  license: string;
+  url: string;
+  approxBytes: number;
+  padMultiple: number;
+  fixedSize?: number;
+  preferWasm?: boolean;
+  tileSize: number;
+  overlap: number;
+  hidden_in_picker?: boolean;
+}
+
+export const EDGE_MODELS: EdgeModelSpec[] = [
+  {
+    id: "general",
+    name: "General v3 (WebGPU)",
+    category: "photo",
+    scale: 4,
+    arch: "Compact (SRVGGNet ONNX)",
+    description: "Fast 4x photo & web upscaler running directly inside your browser via WebGPU / WASM.",
+    best_for: "Everyday photos, quick 4x enlargements, zero server upload",
+    license: "BSD-3-Clause (code)",
+    url: "/api/edge-model/general",
+    approxBytes: 4_866_420,
+    padMultiple: 1,
+    tileSize: 160,
+    overlap: 20,
+  },
+  {
+    id: "web_photo",
+    name: "Swin2SR Compressed 4x",
+    category: "web",
+    scale: 4,
+    arch: "Swin2SR (INT8 ONNX)",
+    description: "Transformer super-resolution tuned for compressed JPEGs and resized web photos.",
+    best_for: "Social media downloads, heavily compressed web images",
+    license: "Apache-2.0",
+    url: "/api/edge-model/web_photo",
+    approxBytes: 21_639_405,
+    padMultiple: 8,
+    preferWasm: true,
+    tileSize: 128,
+    overlap: 16,
+  },
+  {
+    id: "balanced_2x",
+    name: "Swin2SR Classical 2x",
+    category: "photo",
+    scale: 2,
+    arch: "Swin2SR (INT8 ONNX)",
+    description: "Crisp 2x classical super-resolution when 4x would overshoot your target size.",
+    best_for: "Subtle 2x enlargement and clean originals",
+    license: "Apache-2.0",
+    url: "/api/edge-model/balanced_2x",
+    approxBytes: 21_471_413,
+    padMultiple: 8,
+    preferWasm: true,
+    tileSize: 128,
+    overlap: 16,
+  },
+  {
+    id: "text",
+    name: "Text & UI 2x",
+    category: "text",
+    scale: 2,
+    arch: "RealPLKSR (ONNX)",
+    description: "Sharpens screenshots, UI text, and scanned documents via Cloudflare streaming CORS proxy.",
+    best_for: "Screenshots, slides, typography",
+    license: "CC-BY-SA-4.0",
+    url: "/api/edge-model/text",
+    approxBytes: 29_722_757,
+    padMultiple: 4,
+    preferWasm: true,
+    tileSize: 128,
+    overlap: 16,
+  },
+  {
+    id: "dejpeg",
+    name: "De-JPEG (RealPLKSR)",
+    category: "restore",
+    scale: 1,
+    arch: "RealPLKSR (ONNX 256px)",
+    description: "Removes 8x8 JPEG macroblocking before upscaling.",
+    best_for: "Pre-pass for compressed JPEGs",
+    license: "CC-BY-4.0",
+    url: "/api/edge-model/dejpeg",
+    approxBytes: 29_620_809,
+    padMultiple: 1,
+    fixedSize: 256,
+    preferWasm: true,
+    tileSize: 256,
+    overlap: 32,
+    hidden_in_picker: true,
+  },
+];
+
+const BUILTIN_EDGE_PRESETS: Preset[] = [
+  {
+    name: "Natural Photo 4x",
+    builtin: true,
+    description: "Fast WebGPU 4x enlargement with subtle color lock.",
+    options: { model_id: "general", scale_factor: 4, dejpeg: false, color_lock: 0.4, sharpen_amount: 0.12 },
+  },
+  {
+    name: "Web / Compressed Rescue",
+    builtin: true,
+    description: "Swin2SR compressed 4x rescue with color lock and mild sharpen.",
+    options: { model_id: "web_photo", scale_factor: 4, dejpeg: false, color_lock: 0.45, sharpen_amount: 0.14 },
+  },
+  {
+    name: "Crisp Text & UI 2x",
+    builtin: true,
+    description: "Purpose-built 2x sharpening for screenshots and UI mockups.",
+    options: { model_id: "text", scale_factor: 2, dejpeg: false, color_lock: 0.6, sharpen_amount: 0.12 },
+  },
+  {
+    name: "Subtle Photo 2x",
+    builtin: true,
+    description: "Gentle 2x enlargement with Swin2SR Classical.",
+    options: { model_id: "balanced_2x", scale_factor: 2, dejpeg: false, color_lock: 0.4, sharpen_amount: 0.1 },
+  },
+];
+
+const EDGE_IMAGES = new Map<string, { record: ImageRecord; url: string }>();
+const SESSION_CACHE = new Map<string, ort.InferenceSession>();
+let detectedEp: "webgpu" | "wasm" | null = null;
+let edgeArtifacts = new Map<string, { blob: Blob; filename: string }>();
+
+async function detectExecutionProvider(): Promise<"webgpu" | "wasm"> {
+  if (detectedEp) return detectedEp;
+  try {
+    const nav = navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown | null> } };
+    if (nav.gpu) {
+      const adapter = await nav.gpu.requestAdapter();
+      if (adapter) {
+        detectedEp = "webgpu";
+        return "webgpu";
+      }
+    }
+  } catch {
+    // fallback to wasm
+  }
+  detectedEp = "wasm";
+  return "wasm";
+}
+
+export async function getEdgeHardwareInfo(): Promise<HardwareInfo> {
+  const ep = await detectExecutionProvider();
+  return {
+    mode: "edge-webgpu",
+    device: ep,
+    gpu_name: ep === "webgpu" ? "Browser WebGPU" : "Browser WASM (CPU)",
+    cuda_version: null,
+    torch_version: "onnxruntime-web 1.31",
+    vram_total_mb: 0,
+    vram_free_mb: 0,
+    vram_used_mb: 0,
+    supports_bf16: false,
+    supports_fp16: ep === "webgpu",
+    platform_name: "Cloudflare Workers + Browser",
+    python_version: ep.toUpperCase(),
+    models_dir: "Browser Cache API",
+    outputs_dir: "Browser Download",
+    disk_free_gb: 0,
+    available_devices: [{ id: ep, label: ep === "webgpu" ? "Browser WebGPU" : "Browser WASM (CPU)" }],
+    heif_available: false,
+    kandinsky_available: false,
+  };
+}
+
+export async function isEdgeModelCached(url: string): Promise<boolean> {
+  if (!("caches" in window)) return false;
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const match = await cache.match(url);
+    return Boolean(match);
+  } catch {
+    return false;
+  }
+}
+
+export async function listEdgeModels(): Promise<ModelInfo[]> {
+  const out: ModelInfo[] = [];
+  for (const m of EDGE_MODELS) {
+    const cached = await isEdgeModelCached(m.url);
+    out.push({
+      id: m.id,
+      name: m.name,
+      category: m.category,
+      backend: "onnx-web",
+      scale: m.scale,
+      arch: m.arch,
+      description: m.description,
+      best_for: m.best_for,
+      license: m.license,
+      supports_denoise_blend: false,
+      companion_id: null,
+      hidden_in_picker: Boolean(m.hidden_in_picker),
+      min_vram_gb: 0.5,
+      tags: cached ? ["cached"] : ["edge"],
+      installed: true, // downloadable lazily on demand in browser
+      size_bytes: m.approxBytes,
+      size_mb: Math.round((m.approxBytes / (1024 * 1024)) * 10) / 10,
+      is_custom: false,
+      sha256_pinned: false,
+    });
+  }
+  return out;
+}
+
+export async function fetchModelBytes(
+  modelId: string,
+  onProgress?: (frac: number, msg: string) => void
+): Promise<ArrayBuffer> {
+  const spec = EDGE_MODELS.find((m) => m.id === modelId);
+  if (!spec) throw new Error(`Unknown edge model: ${modelId}`);
+
+  if ("caches" in window) {
+    const cache = await caches.open(CACHE_NAME);
+    const hit = await cache.match(spec.url);
+    if (hit) {
+      onProgress?.(0.15, `Loaded ${spec.name} from browser cache`);
+      return hit.arrayBuffer();
+    }
+  }
+
+  onProgress?.(0.04, `Downloading ${spec.name} (${(spec.approxBytes / 1e6).toFixed(1)} MB)...`);
+  const resp = await fetch(spec.url);
+  if (!resp.ok) throw new Error(`Failed to fetch ${spec.name} (HTTP ${resp.status})`);
+  const total = Number(resp.headers.get("Content-Length") || spec.approxBytes || 1);
+
+  let buffer: ArrayBuffer;
+  if (resp.body) {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      const frac = Math.min(0.24, 0.04 + 0.2 * (received / Math.max(total, received)));
+      onProgress?.(frac, `Caching ${spec.name} (${(received / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB)...`);
+    }
+    const merged = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    buffer = merged.buffer;
+  } else {
+    buffer = await resp.arrayBuffer();
+  }
+
+  if ("caches" in window) {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.put(spec.url, new Response(buffer.slice(0), { headers: { "Content-Type": "application/octet-stream" } }));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  return buffer;
+}
+
+export async function removeEdgeModel(modelId: string): Promise<boolean> {
+  SESSION_CACHE.delete(modelId);
+  const spec = EDGE_MODELS.find((m) => m.id === modelId);
+  if (!spec || !("caches" in window)) return false;
+  const cache = await caches.open(CACHE_NAME);
+  return cache.delete(spec.url);
+}
+
+async function getSession(
+  modelId: string,
+  onProgress?: (frac: number, msg: string) => void,
+  forceWasm = false
+): Promise<{ session: ort.InferenceSession; ep: "webgpu" | "wasm" }> {
+  const spec = EDGE_MODELS.find((m) => m.id === modelId) || EDGE_MODELS[0];
+  const useWasm = forceWasm || Boolean(spec.preferWasm);
+  const cacheKey = `${spec.id}|${useWasm ? "wasm" : "webgpu"}`;
+  const existing = SESSION_CACHE.get(cacheKey);
+  if (existing) return { session: existing, ep: useWasm ? "wasm" : "webgpu" };
+
+  const bytes = await fetchModelBytes(spec.id, onProgress);
+  const ep = useWasm ? "wasm" : await detectExecutionProvider();
+  const providers: ort.InferenceSession.ExecutionProviderConfig[] =
+    ep === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
+
+  try {
+    onProgress?.(0.26, `Initializing ${ep.toUpperCase()} session...`);
+    const sess = await ort.InferenceSession.create(bytes.slice(0), {
+      executionProviders: providers,
+      graphOptimizationLevel: "all",
+    });
+    SESSION_CACHE.set(cacheKey, sess);
+    return { session: sess, ep };
+  } catch {
+    if (ep === "webgpu") {
+      onProgress?.(0.26, "WebGPU fallback: initializing WASM...");
+      const sess = await ort.InferenceSession.create(bytes.slice(0), {
+        executionProviders: ["wasm"],
+        graphOptimizationLevel: "all",
+      });
+      SESSION_CACHE.set(`${spec.id}|wasm`, sess);
+      return { session: sess, ep: "wasm" };
+    }
+    throw new Error(`Could not initialize ONNX runtime for ${spec.id}`);
+  }
+}
+
+export function registerEdgeSamples(samples: ImageRecord[]): void {
+  for (const s of samples) {
+    const url = s.url || `/samples/${s.name}`;
+    EDGE_IMAGES.set(s.id, { record: { ...s, url, thumb_url: url }, url });
+  }
+}
+
+export async function uploadEdgeImage(file: File): Promise<ImageRecord> {
+  const url = URL.createObjectURL(file);
+  const img = await loadHtmlImage(url);
+  const id = `edge_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const rec: ImageRecord = {
+    id,
+    name: file.name || "image.png",
+    url,
+    thumb_url: url,
+    width: img.naturalWidth,
+    height: img.naturalHeight,
+    has_alpha: file.type === "image/png" || file.type === "image/webp",
+    bit_depth: 8,
+    original_format: (file.type.split("/")[1] || "PNG").toUpperCase(),
+    is_sample: false,
+    size_bytes: file.size,
+  };
+  EDGE_IMAGES.set(id, { record: rec, url });
+  return rec;
+}
+
+export function getEdgeImageUrl(imageId: string): string {
+  return EDGE_IMAGES.get(imageId)?.url || "";
+}
+
+function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Failed to decode image: ${src}`));
+    img.src = src;
+  });
+}
+
+function imageToCanvas(img: HTMLImageElement, maxDim = 4096): HTMLCanvasElement {
+  let w = img.naturalWidth;
+  let h = img.naturalHeight;
+  if (Math.max(w, h) > maxDim) {
+    const sc = maxDim / Math.max(w, h);
+    w = Math.max(1, Math.round(w * sc));
+    h = Math.max(1, Math.round(h * sc));
+  }
+  const cv = document.createElement("canvas");
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext("2d")!;
+  ctx.drawImage(img, 0, 0, w, h);
+  return cv;
+}
+
+function computeSharpness(rgba: Uint8ClampedArray, w: number, h: number): number {
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = (y * w + x) * 4;
+      const c = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+      const l = 0.299 * rgba[i - 4] + 0.587 * rgba[i - 3] + 0.114 * rgba[i - 2];
+      const r = 0.299 * rgba[i + 4] + 0.587 * rgba[i + 5] + 0.114 * rgba[i + 6];
+      const u = 0.299 * rgba[i - w * 4] + 0.587 * rgba[i - w * 4 + 1] + 0.114 * rgba[i - w * 4 + 2];
+      const d = 0.299 * rgba[i + w * 4] + 0.587 * rgba[i + w * 4 + 1] + 0.114 * rgba[i + w * 4 + 2];
+      const lap = l + r + u + d - 4 * c;
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (count === 0) return 0;
+  const mean = sum / count;
+  return Math.max(0, sumSq / count - mean * mean);
+}
+
+export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostics> {
+  const entry = EDGE_IMAGES.get(imageId);
+  if (!entry) throw new Error("Image not found");
+  const img = await loadHtmlImage(entry.url);
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  const scale = Math.min(1, 640 / Math.max(w, h));
+  const pw = Math.max(16, Math.round(w * scale));
+  const ph = Math.max(16, Math.round(h * scale));
+  const cv = document.createElement("canvas");
+  cv.width = pw;
+  cv.height = ph;
+  const ctx = cv.getContext("2d")!;
+  ctx.drawImage(img, 0, 0, pw, ph);
+  const rgba = ctx.getImageData(0, 0, pw, ph).data;
+
+  const gray = new Float32Array(pw * ph);
+  let chromaHigh = 0;
+  for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
+    const r = rgba[i] / 255;
+    const g = rgba[i + 1] / 255;
+    const b = rgba[i + 2] / 255;
+    gray[p] = 0.299 * r + 0.587 * g + 0.114 * b;
+    const ch = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
+    if (ch > 0.035) chromaHigh++;
+  }
+  const isGrayscale = chromaHigh / Math.max(1, pw * ph) < 0.02;
+
+  // 8x8 JPEG blockiness
+  let bSum = 0, bCnt = 0, iSum = 0, iCnt = 0;
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw - 1; x++) {
+      const diff = Math.abs(gray[y * pw + x + 1] - gray[y * pw + x]);
+      if (x % 8 === 7) {
+        bSum += diff;
+        bCnt++;
+      } else {
+        iSum += diff;
+        iCnt++;
+      }
+    }
+  }
+  const ratio = (bSum / Math.max(1, bCnt)) / Math.max(1e-5, iSum / Math.max(1, iCnt));
+  const blockiness = Math.max(0, Math.min(100, (ratio - 1.0) * 180));
+
+  // Noise estimate (median absolute Laplacian approx)
+  const samples: number[] = [];
+  for (let y = 1; y < ph - 1; y += 2) {
+    for (let x = 1; x < pw - 1; x += 2) {
+      const idx = y * pw + x;
+      const v =
+        Math.abs(
+          gray[idx - pw - 1] - 2 * gray[idx - pw] + gray[idx - pw + 1] -
+          2 * gray[idx - 1] + 4 * gray[idx] - 2 * gray[idx + 1] +
+          gray[idx + pw - 1] - 2 * gray[idx + pw] + gray[idx + pw + 1]
+        ) * 255;
+      samples.push(v);
+    }
+  }
+  samples.sort((a, b) => a - b);
+  const med = samples[Math.floor(samples.length / 2)] || 0;
+  const noiseSigma = Math.max(0, Math.min(50, (med * 1.4826) / 6));
+
+  const lapVar = computeSharpness(rgba, pw, ph);
+  const sharpnessScore = Math.max(0, Math.min(100, (Math.log1p(lapVar) / Math.log1p(2500)) * 100));
+
+  let contentType: ImageDiagnostics["content_type"] = "photo";
+  const reasons: string[] = [];
+  if (isGrayscale) {
+    contentType = "scanned_vintage";
+    reasons.push("Monochrome image detected in browser diagnostics.");
+  } else if (blockiness >= 18) {
+    contentType = "web_photo";
+    reasons.push(`Significant 8x8 JPEG macroblocking detected (score ${Math.round(blockiness)}/100).`);
+  } else if (sharpnessScore > 30 && noiseSigma < 2.2) {
+    contentType = "photo";
+    reasons.push("Clean photographic detail detected.");
+  } else {
+    contentType = "web_photo";
+    reasons.push("Ready for client-side WebGPU super-resolution.");
+  }
+
+  const recModel = contentType === "web_photo" && blockiness >= 25 ? "web_photo" : "general";
+  return {
+    width: w,
+    height: h,
+    megapixels: Math.round((w * h) / 10_000) / 100,
+    jpeg_blockiness: Math.round(blockiness * 10) / 10,
+    noise_sigma: Math.round(noiseSigma * 100) / 100,
+    sharpness_score: Math.round(sharpnessScore * 10) / 10,
+    is_grayscale: isGrayscale,
+    has_alpha: entry.record.has_alpha,
+    content_type: contentType,
+    faces: [],
+    scratch_score: 0,
+    recommended_pipeline: {
+      model_id: recModel,
+      scale_factor: maxSideScale(w, h),
+      dejpeg: false,
+      color_lock: isGrayscale ? 0 : 0.4,
+      sharpen_amount: sharpnessScore < 35 ? 0.16 : 0.08,
+    },
+    reasons,
+  };
+}
+
+function maxSideScale(w: number, h: number): number {
+  return Math.max(w, h) <= 640 ? 4 : 2;
+}
+
+function applyPreEditsCanvas(
+  src: HTMLCanvasElement,
+  crop: CropRect | null,
+  rotateDeg: number,
+  straightenDeg: number,
+  flipH: boolean,
+  flipV: boolean
+): HTMLCanvasElement {
+  let sx = 0, sy = 0, sw = src.width, sh = src.height;
+  if (crop) {
+    sx = Math.round(Math.max(0, Math.min(0.99, crop.x)) * src.width);
+    sy = Math.round(Math.max(0, Math.min(0.99, crop.y)) * src.height);
+    sw = Math.max(1, Math.min(src.width - sx, Math.round(crop.w * src.width)));
+    sh = Math.max(1, Math.min(src.height - sy, Math.round(crop.h * src.height)));
+  }
+  const rot90 = ((Math.round(rotateDeg) % 360) + 360) % 360;
+  const swap = rot90 === 90 || rot90 === 270;
+  const out = document.createElement("canvas");
+  out.width = swap ? sh : sw;
+  out.height = swap ? sw : sh;
+  const ctx = out.getContext("2d")!;
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate(((rot90 + straightenDeg) * Math.PI) / 180);
+  ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
+  ctx.drawImage(src, sx, sy, sw, sh, -sw / 2, -sh / 2, sw, sh);
+  return out;
+}
+
+function computeTileStarts(size: number, tileSize: number, overlap: number): number[] {
+  if (size <= tileSize) return [0];
+  const step = Math.max(32, tileSize - overlap);
+  const starts: number[] = [];
+  for (let p = 0; p < size - tileSize; p += step) starts.push(p);
+  const last = size - tileSize;
+  if (!starts.length || starts[starts.length - 1] !== last) starts.push(last);
+  return starts;
+}
+
+function hann1d(length: number, padStart: number, padEnd: number): Float32Array {
+  const w = new Float32Array(length);
+  w.fill(1);
+  for (let i = 0; i < padStart; i++) {
+    w[i] = Math.max(1e-4, 0.5 * (1 - Math.cos((Math.PI * i) / padStart)));
+  }
+  for (let i = 0; i < padEnd; i++) {
+    const idx = length - padEnd + i;
+    w[idx] = Math.max(1e-4, 0.5 * (1 + Math.cos((Math.PI * i) / padEnd)));
+  }
+  return w;
+}
+
+async function runOnnxTiled(
+  srcCanvas: HTMLCanvasElement,
+  modelId: string,
+  onProgress?: (frac: number, msg: string) => void,
+  onLivePreview?: (dataUrl: string) => void
+): Promise<{ canvas: HTMLCanvasElement; scale: number }> {
+  const spec = EDGE_MODELS.find((m) => m.id === modelId) || EDGE_MODELS[0];
+  let { session: sess, ep } = await getSession(spec.id, onProgress);
+  let inName = sess.inputNames[0];
+  let outName = sess.outputNames[0];
+  const scale = spec.scale;
+
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const srcData = srcCanvas.getContext("2d")!.getImageData(0, 0, w, h).data;
+
+  const tile = spec.fixedSize || spec.tileSize;
+  const ov = spec.overlap;
+  const ys = computeTileStarts(h, tile, ov);
+  const xs = computeTileStarts(w, tile, ov);
+  const total = ys.length * xs.length;
+
+  const outW = w * scale;
+  const outH = h * scale;
+  const accum = new Float32Array(outW * outH * 3);
+  const wSum = new Float32Array(outW * outH);
+
+  let done = 0;
+  for (let yi = 0; yi < ys.length; yi++) {
+    const y0 = ys[yi];
+    const y1 = Math.min(h, y0 + tile);
+    const th = y1 - y0;
+    for (let xi = 0; xi < xs.length; xi++) {
+      const x0 = xs[xi];
+      const x1 = Math.min(w, x0 + tile);
+      const tw = x1 - x0;
+
+      const padM = spec.padMultiple;
+      const pH = spec.fixedSize ? spec.fixedSize : padM > 1 ? Math.ceil(th / padM) * padM : th;
+      const pW = spec.fixedSize ? spec.fixedSize : padM > 1 ? Math.ceil(tw / padM) * padM : tw;
+
+      const chw = new Float32Array(3 * pH * pW);
+      for (let py = 0; py < pH; py++) {
+        const sy = y0 + Math.min(th - 1, py);
+        for (let px = 0; px < pW; px++) {
+          const sx = x0 + Math.min(tw - 1, px);
+          const si = (sy * w + sx) * 4;
+          const di = py * pW + px;
+          chw[di] = srcData[si] / 255;
+          chw[pH * pW + di] = srcData[si + 1] / 255;
+          chw[2 * pH * pW + di] = srcData[si + 2] / 255;
+        }
+      }
+
+      const tensor = new ort.Tensor("float32", chw, [1, 3, pH, pW]);
+      let results: ort.InferenceSession.OnnxValueMapType;
+      try {
+        results = await sess.run({ [inName]: tensor });
+      } catch (err) {
+        if (ep === "webgpu") {
+          onProgress?.(0.3, `WebGPU kernel unsupported on ${spec.name}; retrying in WASM...`);
+          const fallback = await getSession(spec.id, onProgress, true);
+          sess = fallback.session;
+          ep = fallback.ep;
+          inName = sess.inputNames[0];
+          outName = sess.outputNames[0];
+          results = await sess.run({ [inName]: tensor });
+        } else {
+          throw err;
+        }
+      }
+      const outTensor = results[outName];
+      const outArr = outTensor.data as Float32Array;
+      const [, , resH, resW] = outTensor.dims;
+
+      const thOut = th * scale;
+      const twOut = tw * scale;
+      const padTop = yi > 0 ? Math.min(ov * scale, Math.floor(thOut / 2)) : 0;
+      const padBot = yi < ys.length - 1 ? Math.min(ov * scale, Math.floor(thOut / 2)) : 0;
+      const padLeft = xi > 0 ? Math.min(ov * scale, Math.floor(twOut / 2)) : 0;
+      const padRight = xi < xs.length - 1 ? Math.min(ov * scale, Math.floor(twOut / 2)) : 0;
+      const wy = hann1d(thOut, padTop, padBot);
+      const wx = hann1d(twOut, padLeft, padRight);
+
+      for (let oy = 0; oy < thOut; oy++) {
+        const gy = y0 * scale + oy;
+        const rY = Math.min(resH - 1, oy);
+        for (let ox = 0; ox < twOut; ox++) {
+          const gx = x0 * scale + ox;
+          const rX = Math.min(resW - 1, ox);
+          const wgt = wy[oy] * wx[ox];
+          const si = rY * resW + rX;
+          const gi = gy * outW + gx;
+          const gi3 = gi * 3;
+          accum[gi3] += Math.max(0, Math.min(1, outArr[si])) * wgt;
+          accum[gi3 + 1] += Math.max(0, Math.min(1, outArr[resH * resW + si])) * wgt;
+          accum[gi3 + 2] += Math.max(0, Math.min(1, outArr[2 * resH * resW + si])) * wgt;
+          wSum[gi] += wgt;
+        }
+      }
+
+      done++;
+      const frac = 0.28 + 0.62 * (done / Math.max(1, total));
+      onProgress?.(frac, `WebGPU tile ${done}/${total} (${spec.name})...`);
+
+      if (onLivePreview && total > 1 && (done === 1 || done % 2 === 0 || done === total)) {
+        const pCv = bufferToCanvas(accum, wSum, outW, outH);
+        onLivePreview(pCv.toDataURL("image/jpeg", 0.72));
+      }
+      // Yield to UI thread so progress & progressive tiles paint smoothly
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  return { canvas: bufferToCanvas(accum, wSum, outW, outH), scale };
+}
+
+function bufferToCanvas(accum: Float32Array, wSum: Float32Array, w: number, h: number): HTMLCanvasElement {
+  const cv = document.createElement("canvas");
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext("2d")!;
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  for (let i = 0; i < w * h; i++) {
+    const inv = 1 / Math.max(1e-6, wSum[i]);
+    const i3 = i * 3;
+    const i4 = i * 4;
+    d[i4] = Math.round(Math.max(0, Math.min(1, accum[i3] * inv)) * 255);
+    d[i4 + 1] = Math.round(Math.max(0, Math.min(1, accum[i3 + 1] * inv)) * 255);
+    d[i4 + 2] = Math.round(Math.max(0, Math.min(1, accum[i3 + 2] * inv)) * 255);
+    d[i4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+}
+
+function infernoColor(v: number): [number, number, number] {
+  const t = Math.max(0, Math.min(1, v));
+  if (t < 0.25) {
+    const k = t / 0.25;
+    return [Math.round(k * 80), Math.round(k * 18), Math.round(k * 110)];
+  }
+  if (t < 0.5) {
+    const k = (t - 0.25) / 0.25;
+    return [Math.round(80 + k * 115), Math.round(18 + k * 34), Math.round(110 - k * 10)];
+  }
+  if (t < 0.78) {
+    const k = (t - 0.5) / 0.28;
+    return [Math.round(195 + k * 52), Math.round(52 + k * 120), Math.round(100 - k * 78)];
+  }
+  const k = (t - 0.78) / 0.22;
+  return [Math.round(247 + k * 5), Math.round(172 + k * 82), Math.round(22 + k * 170)];
+}
+
+function makeHeatmapDataUrl(enhanced: HTMLCanvasElement, baseline: HTMLCanvasElement): { url: string; mad: number } {
+  const w = enhanced.width;
+  const h = enhanced.height;
+  const eData = enhanced.getContext("2d")!.getImageData(0, 0, w, h).data;
+  const bData = baseline.getContext("2d")!.getImageData(0, 0, w, h).data;
+  const cv = document.createElement("canvas");
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext("2d")!;
+  const out = ctx.createImageData(w, h);
+  let sumDiff = 0;
+  for (let i = 0; i < eData.length; i += 4) {
+    const d = (Math.abs(eData[i] - bData[i]) + Math.abs(eData[i + 1] - bData[i + 1]) + Math.abs(eData[i + 2] - bData[i + 2])) / (3 * 255);
+    sumDiff += d;
+    const [r, g, b] = infernoColor(d * 5.5);
+    out.data[i] = r;
+    out.data[i + 1] = g;
+    out.data[i + 2] = b;
+    out.data[i + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
+  return { url: cv.toDataURL("image/jpeg", 0.88), mad: sumDiff / Math.max(1, w * h) };
+}
+
+function applyPolishCanvas(
+  enhanced: HTMLCanvasElement,
+  baseline: HTMLCanvasElement,
+  opts: PipelineOptions
+): void {
+  const w = enhanced.width;
+  const h = enhanced.height;
+  const ctx = enhanced.getContext("2d")!;
+  const id = ctx.getImageData(0, 0, w, h);
+  const d = id.data;
+  const bData = opts.color_lock > 0.01 ? baseline.getContext("2d")!.getImageData(0, 0, w, h).data : null;
+
+  const gain = Math.abs(opts.exposure) > 0.005 ? Math.pow(2, opts.exposure) : 1;
+  const cFactor = 1 + opts.contrast * 0.75;
+
+  // Color lock mean matching per channel
+  let shiftR = 0, shiftG = 0, shiftB = 0;
+  if (bData) {
+    const n = w * h;
+    let er = 0, eg = 0, eb = 0, br = 0, bg = 0, bb = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      er += d[i]; eg += d[i + 1]; eb += d[i + 2];
+      br += bData[i]; bg += bData[i + 1]; bb += bData[i + 2];
+    }
+    shiftR = ((br - er) / n) * opts.color_lock;
+    shiftG = ((bg - eg) / n) * opts.color_lock;
+    shiftB = ((bb - eb) / n) * opts.color_lock;
+  }
+
+  for (let i = 0; i < d.length; i += 4) {
+    let r = (d[i] + shiftR) / 255;
+    let g = (d[i + 1] + shiftG) / 255;
+    let b = (d[i + 2] + shiftB) / 255;
+    r = ((r * gain) - 0.5) * cFactor + 0.5;
+    g = ((g * gain) - 0.5) * cFactor + 0.5;
+    b = ((b * gain) - 0.5) * cFactor + 0.5;
+    if (opts.film_grain > 0.005) {
+      const n = (Math.random() - 0.5) * opts.film_grain * 0.04;
+      r += n; g += n; b += n;
+    }
+    d[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
+    d[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
+    d[i + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
+  }
+  ctx.putImageData(id, 0, 0);
+}
+
+function canvasToBlob(cv: HTMLCanvasElement, mime = "image/png", quality = 0.92): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    cv.toBlob((b) => (b ? resolve(b) : reject(new Error("Canvas encode failed"))), mime, quality);
+  });
+}
+
+export async function runEdgeEnhance(
+  imageId: string,
+  options: PipelineOptions,
+  onProgress?: (frac: number, msg: string) => void,
+  onLivePreview?: (url: string) => void
+): Promise<{ jobId: string; result: EnhanceResult }> {
+  const entry = EDGE_IMAGES.get(imageId);
+  if (!entry) throw new Error("Image not found");
+
+  const t0 = performance.now();
+  const img = await loadHtmlImage(entry.url);
+  const rawCanvas = imageToCanvas(img, 1024);
+  let work = applyPreEditsCanvas(
+    rawCanvas,
+    options.crop,
+    options.rotate_deg,
+    options.straighten_deg,
+    options.flip_h,
+    options.flip_v
+  );
+
+  // Target dimensions
+  let targetW = options.target_width || Math.round(work.width * options.scale_factor);
+  let targetH = options.target_height || Math.round(work.height * options.scale_factor);
+  if (options.target_width && !options.target_height) {
+    targetH = Math.round((work.height * options.target_width) / work.width);
+  } else if (!options.target_width && options.target_height) {
+    targetW = Math.round((work.width * options.target_height) / work.height);
+  }
+  // Browser memory safety clamp
+  if (Math.max(targetW, targetH) > 4096) {
+    const cap = 4096 / Math.max(targetW, targetH);
+    targetW = Math.max(1, Math.round(targetW * cap));
+    targetH = Math.max(1, Math.round(targetH * cap));
+  }
+
+  const baseCv = document.createElement("canvas");
+  baseCv.width = targetW;
+  baseCv.height = targetH;
+  const bCtx = baseCv.getContext("2d")!;
+  bCtx.imageSmoothingEnabled = true;
+  bCtx.imageSmoothingQuality = "high";
+  bCtx.drawImage(work, 0, 0, targetW, targetH);
+
+  if (options.dejpeg) {
+    const dj = await runOnnxTiled(work, "dejpeg", onProgress);
+    work = dj.canvas;
+  }
+
+  let enhCv = work;
+  if (options.model_id !== "none") {
+    const sr = await runOnnxTiled(work, options.model_id, onProgress, onLivePreview);
+    enhCv = sr.canvas;
+  }
+
+  // Exact resize if target differs from model output
+  if (enhCv.width !== targetW || enhCv.height !== targetH) {
+    const rCv = document.createElement("canvas");
+    rCv.width = targetW;
+    rCv.height = targetH;
+    const rCtx = rCv.getContext("2d")!;
+    rCtx.imageSmoothingEnabled = true;
+    rCtx.imageSmoothingQuality = "high";
+    rCtx.drawImage(enhCv, 0, 0, targetW, targetH);
+    enhCv = rCv;
+  }
+
+  onProgress?.(0.94, "Computing heatmap and polish...");
+  applyPolishCanvas(enhCv, baseCv, options);
+
+  const sharpBefore = computeSharpness(baseCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
+  const sharpAfter = computeSharpness(enhCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
+  const gainPct = ((sharpAfter - sharpBefore) / Math.max(1e-4, sharpBefore)) * 100;
+  const { url: heatmapUrl, mad } = makeHeatmapDataUrl(enhCv, baseCv);
+
+  const resBlob = await canvasToBlob(enhCv, "image/png");
+  const baseBlob = await canvasToBlob(baseCv, "image/png");
+  const resUrl = URL.createObjectURL(resBlob);
+  const baseUrl = URL.createObjectURL(baseBlob);
+  const jobId = `edgejob_${Date.now().toString(36)}`;
+  edgeArtifacts.set(jobId, { blob: resBlob, filename: `${entry.record.name.replace(/\.[^.]+$/, "")}_${options.model_id}.png` });
+
+  const totalMs = Math.round(performance.now() - t0);
+  onProgress?.(1, `Done in ${(totalMs / 1000).toFixed(2)}s`);
+
+  return {
+    jobId,
+    result: {
+      image_id: imageId,
+      input_size: [rawCanvas.width, rawCanvas.height],
+      output_size: [targetW, targetH],
+      total_ms: totalMs,
+      stage_timings_ms: { webgpu_total: totalMs },
+      metrics: {
+        sharpness_before: Math.round(sharpBefore * 100) / 100,
+        sharpness_after: Math.round(sharpAfter * 100) / 100,
+        sharpness_gain_pct: Math.round(gainPct * 10) / 10,
+        mean_abs_diff: Math.round(mad * 10000) / 10000,
+        faces_restored: 0,
+      },
+      notes: [`Executed locally in browser via ${detectedEp?.toUpperCase() || "WebGPU/WASM"}`],
+      result_url: resUrl,
+      baseline_url: baseUrl,
+      heatmap_url: heatmapUrl,
+    },
+  };
+}
+
+export async function runEdgeArena(
+  imageId: string,
+  modelIds: string[],
+  scaleFactor: number,
+  crop: CropRect | null,
+  onProgress?: (msg: string) => void
+): Promise<ArenaResult> {
+  const entries = [];
+  for (let i = 0; i < modelIds.length; i++) {
+    const mid = modelIds[i];
+    const spec = EDGE_MODELS.find((m) => m.id === mid);
+    if (!spec) continue;
+    onProgress?.(`Comparing ${spec.name} (${i + 1}/${modelIds.length})...`);
+    try {
+      const { result } = await runEdgeEnhance(imageId, {
+        model_id: mid,
+        scale_factor: scaleFactor,
+        target_width: null,
+        target_height: null,
+        dejpeg: false,
+        use_fbcnn: false,
+        fbcnn_quality: 0.5,
+        denoise_strength: 0,
+        scunet_denoise: false,
+        face_restore: false,
+        face_strength: 0,
+        enabled_face_indices: null,
+        inpaint_auto: false,
+        scratch_sensitivity: 0.5,
+        colorize: false,
+        colorize_vibrance: 1,
+        creativity: 4,
+        crop,
+        rotate_deg: 0,
+        straighten_deg: 0,
+        flip_h: false,
+        flip_v: false,
+        color_lock: 0.35,
+        sharpen_amount: 0.1,
+        sharpen_radius: 1.1,
+        film_grain: 0,
+        exposure: 0,
+        contrast: 0,
+        vibrance: 0,
+      });
+      entries.push({
+        model_id: mid,
+        name: spec.name,
+        total_ms: result.total_ms,
+        output_size: result.output_size,
+        metrics: result.metrics,
+        image_url: result.result_url,
+      });
+    } catch (err) {
+      entries.push({ model_id: mid, name: spec.name, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { entries, baseline_url: "", input_size: [0, 0] };
+}
+
+export async function exportEdgeJob(jobId: string, fmt: string, quality: number): Promise<{ blob: Blob; filename: string }> {
+  const art = edgeArtifacts.get(jobId);
+  if (!art) throw new Error("Enhanced image not found in memory");
+  const mime = fmt === "jpg" || fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
+  const ext = fmt === "jpg" || fmt === "jpeg" ? "jpg" : fmt === "webp" ? "webp" : "png";
+  const stem = art.filename.replace(/\.[^.]+$/, "");
+  if (mime === "image/png") return { blob: art.blob, filename: `${stem}.png` };
+  const url = URL.createObjectURL(art.blob);
+  const img = await loadHtmlImage(url);
+  const cv = imageToCanvas(img, 4096);
+  URL.revokeObjectURL(url);
+  const blob = await canvasToBlob(cv, mime, Math.max(0.1, Math.min(1, quality / 100)));
+  return { blob, filename: `${stem}.${ext}` };
+}
+
+export function listEdgePresets(): Preset[] {
+  let user: Preset[] = [];
+  try {
+    const raw = localStorage.getItem(PRESETS_KEY);
+    if (raw) user = JSON.parse(raw) as Preset[];
+  } catch {
+    user = [];
+  }
+  return [...BUILTIN_EDGE_PRESETS, ...user];
+}
+
+export function saveEdgePreset(name: string, options: Partial<PipelineOptions>, description = ""): Preset {
+  const entry: Preset = { name: name.trim(), builtin: false, description, options };
+  const existing = listEdgePresets().filter((p) => !p.builtin && p.name.toLowerCase() !== entry.name.toLowerCase());
+  localStorage.setItem(PRESETS_KEY, JSON.stringify([...existing, entry]));
+  return entry;
+}
+
+export function deleteEdgePreset(name: string): boolean {
+  const existing = listEdgePresets().filter((p) => !p.builtin);
+  const kept = existing.filter((p) => p.name.toLowerCase() !== name.toLowerCase());
+  localStorage.setItem(PRESETS_KEY, JSON.stringify(kept));
+  return kept.length !== existing.length;
+}

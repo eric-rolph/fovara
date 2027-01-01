@@ -572,13 +572,64 @@ textarea {
   z-index: 9;
 }
 
-/* Crop Overlay */
+/* Crop Overlay + 8 resize handles */
 .crop-box {
   position: absolute;
   border: 2px solid var(--accent);
   box-shadow: 0 0 0 9999px rgba(8, 9, 12, 0.62);
   z-index: 10;
   cursor: move;
+}
+
+.crop-thirds {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(to right, transparent 33.3%, rgba(255, 255, 255, 0.22) 33.3%, rgba(255, 255, 255, 0.22) calc(33.3% + 1px), transparent calc(33.3% + 1px), transparent 66.6%, rgba(255, 255, 255, 0.22) 66.6%, rgba(255, 255, 255, 0.22) calc(66.6% + 1px), transparent calc(66.6% + 1px)),
+    linear-gradient(to bottom, transparent 33.3%, rgba(255, 255, 255, 0.22) 33.3%, rgba(255, 255, 255, 0.22) calc(33.3% + 1px), transparent calc(33.3% + 1px), transparent 66.6%, rgba(255, 255, 255, 0.22) 66.6%, rgba(255, 255, 255, 0.22) calc(66.6% + 1px), transparent calc(66.6% + 1px));
+}
+
+.crop-handle {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  background: var(--accent);
+  border: 1.5px solid #0d0e11;
+  border-radius: 2px;
+  z-index: 11;
+}
+
+.crop-handle-nw { top: -6px; left: -6px; cursor: nwse-resize; }
+.crop-handle-n  { top: -6px; left: calc(50% - 5.5px); cursor: ns-resize; }
+.crop-handle-ne { top: -6px; right: -6px; cursor: nesw-resize; }
+.crop-handle-e  { top: calc(50% - 5.5px); right: -6px; cursor: ew-resize; }
+.crop-handle-se { bottom: -6px; right: -6px; cursor: nwse-resize; }
+.crop-handle-s  { bottom: -6px; left: calc(50% - 5.5px); cursor: ns-resize; }
+.crop-handle-sw { bottom: -6px; left: -6px; cursor: nesw-resize; }
+.crop-handle-w  { top: calc(50% - 5.5px); left: -6px; cursor: ew-resize; }
+
+.terms-banner {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: rgba(229, 169, 60, 0.12);
+  border: 1px solid rgba(229, 169, 60, 0.55);
+  color: var(--ink-primary);
+}
+
+.device-select {
+  background: transparent;
+  border: 0;
+  color: var(--ink-secondary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  outline: none;
+}
+
+.device-select option {
+  background: var(--bg-panel);
+  color: var(--ink-primary);
 }
 
 /* Job Progress Banner */

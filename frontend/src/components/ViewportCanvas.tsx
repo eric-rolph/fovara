@@ -14,11 +14,13 @@ import {
   MousePointer2,
   X,
 } from "lucide-react";
+import { getImageSrc, getThumbSrc } from "../api";
 import type { CropRect, EnhanceResult, ImageRecord, JobRecord, ToolMode, ViewMode } from "../types";
 
 interface ViewportCanvasProps {
   image: ImageRecord | null;
   result: EnhanceResult | null;
+  livePreviewUrl?: string | null;
   samples: ImageRecord[];
   viewMode: ViewMode;
   toolMode: ToolMode;
@@ -45,15 +47,19 @@ interface ViewportCanvasProps {
   straightenDeg: number;
   onStraightenChange: (d: number) => void;
   onAutoScratchMask: () => Promise<string | null>;
+  edgeMode?: boolean;
   inpaintCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   protectCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   maskTick: number;
   onMaskChanged: () => void;
 }
 
+type CropHandle = "move" | "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   image,
   result,
+  livePreviewUrl,
   samples,
   viewMode,
   toolMode,
@@ -80,6 +86,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   straightenDeg,
   onStraightenChange,
   onAutoScratchMask,
+  edgeMode,
   inpaintCanvasRef,
   protectCanvasRef,
   onMaskChanged,
@@ -96,10 +103,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [cursorStage, setCursorStage] = useState<{ x: number; y: number; rx: number; ry: number } | null>(null);
   const [planeSize, setPlaneSize] = useState({ w: 800, h: 600 });
   const [busyScratch, setBusyScratch] = useState(false);
+  const [cropAspect, setCropAspect] = useState<string>("free");
 
   const lastMouse = useRef({ x: 0, y: 0 });
   const isDrawing = useRef(false);
-  const cropDrag = useRef<{ startX: number; startY: number; orig: CropRect } | null>(null);
+  const cropDrag = useRef<{ handle: CropHandle; startX: number; startY: number; orig: CropRect } | null>(null);
 
   // Recompute fitted display plane when image or container changes
   const computeFitSize = useCallback(() => {
@@ -123,7 +131,32 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     setPan({ x: 0, y: 0 });
     const ro = new ResizeObserver(computeFitSize);
     if (stageRef.current) ro.observe(stageRef.current);
-    return () => ro.disconnect();
+    const applyAspectPreset = (aspect: string) => {
+    setCropAspect(aspect);
+    if (!image || aspect === "free") return;
+    const imgRatio = image.width / Math.max(1, image.height);
+    const targetRatio =
+      aspect === "orig"
+        ? imgRatio
+        : aspect === "1:1"
+        ? 1
+        : aspect === "4:3"
+        ? 4 / 3
+        : aspect === "3:2"
+        ? 3 / 2
+        : 16 / 9;
+    let w = 0.84;
+    let h = (w * imgRatio) / targetRatio;
+    if (h > 0.88) {
+      h = 0.88;
+      w = (h * targetRatio) / imgRatio;
+    }
+    w = Math.max(0.1, Math.min(1, w));
+    h = Math.max(0.1, Math.min(1, h));
+    onCropChange({ x: (1 - w) / 2, y: (1 - h) / 2, w, h });
+  };
+
+  return () => ro.disconnect();
   }, [computeFitSize]);
 
   // Space to peek original & [ / ] for brush size
@@ -146,7 +179,32 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
-    return () => {
+    const applyAspectPreset = (aspect: string) => {
+    setCropAspect(aspect);
+    if (!image || aspect === "free") return;
+    const imgRatio = image.width / Math.max(1, image.height);
+    const targetRatio =
+      aspect === "orig"
+        ? imgRatio
+        : aspect === "1:1"
+        ? 1
+        : aspect === "4:3"
+        ? 4 / 3
+        : aspect === "3:2"
+        ? 3 / 2
+        : 16 / 9;
+    let w = 0.84;
+    let h = (w * imgRatio) / targetRatio;
+    if (h > 0.88) {
+      h = 0.88;
+      w = (h * targetRatio) / imgRatio;
+    }
+    w = Math.max(0.1, Math.min(1, w));
+    h = Math.max(0.1, Math.min(1, h));
+    onCropChange({ x: (1 - w) / 2, y: (1 - h) / 2, w, h });
+  };
+
+  return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
     };
@@ -163,10 +221,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     });
   }, [image, inpaintCanvasRef, protectCanvasRef]);
 
-  const origSrc = image ? `/api/images/${encodeURIComponent(image.id)}` : "";
-  const enhancedSrc = result ? result.result_url : origSrc;
+  const origSrc = image ? getImageSrc(image) : "";
+  const isRunning = activeJob?.status === "queued" || activeJob?.status === "running";
+  const enhancedSrc = isRunning && livePreviewUrl ? livePreviewUrl : result ? result.result_url : origSrc;
   const baselineSrc = result ? result.baseline_url : origSrc;
-  const effectiveView: ViewMode = spacePeek ? "original" : result ? viewMode : "original";
+  const effectiveView: ViewMode = spacePeek ? "original" : isRunning && livePreviewUrl ? "enhanced" : result ? viewMode : "original";
 
   const handleWheel = (e: React.WheelEvent) => {
     if (!image) return;
@@ -184,6 +243,31 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   };
 
   const handleStageMouseMove = (e: React.MouseEvent) => {
+    if (cropDrag.current && image) {
+      const { handle, startX, startY, orig } = cropDrag.current;
+      const dx = (e.clientX - startX) / Math.max(1, planeSize.w * zoom);
+      const dy = (e.clientY - startY) / Math.max(1, planeSize.h * zoom);
+      const minSize = 0.06;
+      if (handle === "move") {
+        onCropChange({
+          x: Math.max(0, Math.min(1 - orig.w, orig.x + dx)),
+          y: Math.max(0, Math.min(1 - orig.h, orig.y + dy)),
+          w: orig.w,
+          h: orig.h,
+        });
+      } else {
+        let x0 = orig.x;
+        let y0 = orig.y;
+        let x1 = orig.x + orig.w;
+        let y1 = orig.y + orig.h;
+        if (handle.includes("w")) x0 = Math.max(0, Math.min(x1 - minSize, orig.x + dx));
+        if (handle.includes("e")) x1 = Math.min(1, Math.max(x0 + minSize, orig.x + orig.w + dx));
+        if (handle.includes("n")) y0 = Math.max(0, Math.min(y1 - minSize, orig.y + dy));
+        if (handle.includes("s")) y1 = Math.min(1, Math.max(y0 + minSize, orig.y + orig.h + dy));
+        onCropChange({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+      }
+      return;
+    }
     if (isDraggingSplit && stageRef.current) {
       const planeEl = stageRef.current.querySelector(".stage-plane") as HTMLElement | null;
       if (planeEl) {
@@ -300,6 +384,31 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
   };
 
+  const applyAspectPreset = (aspect: string) => {
+    setCropAspect(aspect);
+    if (!image || aspect === "free") return;
+    const imgRatio = image.width / Math.max(1, image.height);
+    const targetRatio =
+      aspect === "orig"
+        ? imgRatio
+        : aspect === "1:1"
+        ? 1
+        : aspect === "4:3"
+        ? 4 / 3
+        : aspect === "3:2"
+        ? 3 / 2
+        : 16 / 9;
+    let w = 0.84;
+    let h = (w * imgRatio) / targetRatio;
+    if (h > 0.88) {
+      h = 0.88;
+      w = (h * targetRatio) / imgRatio;
+    }
+    w = Math.max(0.1, Math.min(1, w));
+    h = Math.max(0.1, Math.min(1, h));
+    onCropChange({ x: (1 - w) / 2, y: (1 - h) / 2, w, h });
+  };
+
   return (
     <div className="viewport-column">
       {image && (
@@ -362,7 +471,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 >
                   <Eraser size={14} />
                 </button>
-                {toolMode === "paint_inpaint" && (
+                {toolMode === "paint_inpaint" && !edgeMode && (
                   <button
                     className="tool-btn"
                     onClick={runAutoScratch}
@@ -380,31 +489,45 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
             {toolMode === "crop" && (
               <>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>Straighten</span>
+                <select
+                  aria-label="Crop aspect ratio"
+                  className="select-input"
+                  style={{ width: 78, height: 28, fontSize: 12, padding: "0 6px" }}
+                  value={cropAspect}
+                  onChange={(e) => applyAspectPreset(e.target.value)}
+                >
+                  <option value="free">Free</option>
+                  <option value="orig">Original</option>
+                  <option value="1:1">1:1</option>
+                  <option value="4:3">4:3</option>
+                  <option value="3:2">3:2</option>
+                  <option value="16:9">16:9</option>
+                </select>
                 <input
                   type="range"
                   className="slider"
-                  style={{ width: 90 }}
+                  aria-label="Straighten angle"
+                  style={{ width: 62 }}
                   min={-20}
                   max={20}
                   step={0.5}
                   value={straightenDeg}
                   onChange={(e) => onStraightenChange(Number(e.target.value))}
                 />
-                <span className="tabular" style={{ fontSize: 12, width: 38 }}>
+                <span className="tabular" style={{ fontSize: 12, minWidth: 34 }}>
                   {straightenDeg.toFixed(1)}°
                 </span>
-                <button className="tool-btn" onClick={onRotate} title="Rotate 90 degrees">
-                  <RotateCw size={14} />
+                <button className="tool-btn" style={{ padding: "0 7px", height: 28 }} onClick={onRotate} title="Rotate 90 degrees">
+                  <RotateCw size={13} />
                 </button>
-                <button className={`tool-btn ${flipH ? "active" : ""}`} onClick={onFlipH} title="Flip horizontal">
-                  <FlipHorizontal size={14} />
+                <button className={`tool-btn ${flipH ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipH} title="Flip horizontal">
+                  <FlipHorizontal size={13} />
                 </button>
-                <button className={`tool-btn ${flipV ? "active" : ""}`} onClick={onFlipV} title="Flip vertical">
-                  <FlipVertical size={14} />
+                <button className={`tool-btn ${flipV ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipV} title="Flip vertical">
+                  <FlipVertical size={13} />
                 </button>
-                <button className="tool-btn" onClick={() => onCropChange(null)} title="Reset crop">
-                  <X size={14} /> Reset
+                <button className="tool-btn" style={{ padding: "0 8px", height: 28 }} onClick={() => onCropChange(null)} title="Reset crop">
+                  <X size={13} /> Reset
                 </button>
               </>
             )}
@@ -471,8 +594,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               <Upload size={28} color="var(--accent)" />
               <h1>Drop an image to begin</h1>
               <p>
-                Local GPU upscaling, JPEG rescue, face restoration, scratch removal, and colorization.
-                Your files never leave this machine.
+                {edgeMode
+                  ? "Private in-browser WebGPU upscaling hosted on Cloudflare Workers. Your photos never leave your browser."
+                  : "Local GPU upscaling, JPEG rescue, face restoration, scratch removal, and colorization. Your files never leave this machine."}
               </p>
               <button className="primary-btn" style={{ maxWidth: 220, margin: "0 auto" }} onClick={onOpenFileDialog}>
                 Open image
@@ -490,7 +614,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                         onClick={() => onPickSample(s)}
                         title={s.name}
                       >
-                        <img src={`/api/images/${encodeURIComponent(s.id)}?thumb=true`} alt={s.name} />
+                        <img src={getThumbSrc(s)} alt={s.name} />
                         <span>{s.name.replace(/\.[^.]+$/, "").replace(/_/g, " ")}</span>
                       </button>
                     ))}
@@ -637,7 +761,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 }}
               />
 
-              {/* Crop overlay */}
+              {/* Crop overlay with 8 resize handles */}
               {toolMode === "crop" && crop && (
                 <div
                   className="crop-box"
@@ -649,22 +773,21 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   }}
                   onMouseDown={(e) => {
                     e.stopPropagation();
-                    cropDrag.current = { startX: e.clientX, startY: e.clientY, orig: { ...crop } };
+                    cropDrag.current = { handle: "move", startX: e.clientX, startY: e.clientY, orig: { ...crop } };
                   }}
-                  onMouseMove={(e) => {
-                    if (!cropDrag.current) return;
-                    e.stopPropagation();
-                    const dx = (e.clientX - cropDrag.current.startX) / (planeSize.w * zoom);
-                    const dy = (e.clientY - cropDrag.current.startY) / (planeSize.h * zoom);
-                    const o = cropDrag.current.orig;
-                    onCropChange({
-                      x: Math.max(0, Math.min(1 - o.w, o.x + dx)),
-                      y: Math.max(0, Math.min(1 - o.h, o.y + dy)),
-                      w: o.w,
-                      h: o.h,
-                    });
-                  }}
-                />
+                >
+                  <div className="crop-thirds" />
+                  {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as CropHandle[]).map((h) => (
+                    <div
+                      key={h}
+                      className={`crop-handle crop-handle-${h}`}
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        cropDrag.current = { handle: h, startX: e.clientX, startY: e.clientY, orig: { ...crop } };
+                      }}
+                    />
+                  ))}
+                </div>
               )}
             </div>
 

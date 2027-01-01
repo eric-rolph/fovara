@@ -18,7 +18,7 @@ from fovara.engine.image_io import load_image, save_image
 from fovara.engine.inpaint import detect_dust_and_scratches, inpaint_lama
 from fovara.engine.pipeline import PipelineOptions, run_pipeline
 from fovara.engine.spandrel_runner import get_spandrel_runner
-from fovara.models_registry import get_model_file_paths, is_model_installed
+from fovara.models_registry import get_model_file_paths, is_model_installed, verify_model_sha256
 
 SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
 
@@ -32,9 +32,31 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
 
 def test_hardware_cuda_available():
     hw = get_hardware_info()
-    assert hw.device == "cuda"
+    assert hw.device.startswith("cuda")
+    assert hw.mode == "local"
     assert hw.vram_total_mb > 1000
+    assert hw.disk_free_gb > 0
+    assert hw.heif_available is True
+    assert len(hw.available_devices) >= 2
     assert torch.cuda.is_available()
+
+
+def test_pinned_sha256_integrity_all_installed_models():
+    core = [
+        "general",
+        "general_wdn",
+        "web_photo",
+        "art",
+        "text",
+        "dejpeg",
+        "face_restore",
+        "inpaint_lama",
+        "colorize",
+    ]
+    for mid in core:
+        if is_model_installed(mid):
+            ok, errs = verify_model_sha256(mid)
+            assert ok, f"SHA-256 check failed for {mid}: {errs}"
 
 
 def test_diagnostics_detects_features():
