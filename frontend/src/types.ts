@@ -16,6 +16,7 @@ export interface HardwareInfo {
   disk_free_gb?: number;
   available_devices?: { id: string; label: string }[];
   heif_available: boolean;
+  raw_available?: boolean;
   kandinsky_available: boolean;
 }
 
@@ -78,6 +79,14 @@ export interface ImageDiagnostics {
   content_type: "photo" | "web_photo" | "art_anime" | "text_ui" | "scanned_vintage";
   faces: FaceDetection[];
   scratch_score: number;
+  blur_profile?: {
+    blur_type: "sharp" | "defocus" | "motion";
+    defocus_radius: number;
+    motion_angle_deg: number;
+    motion_length_px: number;
+    anisotropy: number;
+    confidence: number;
+  };
   recommended_pipeline: Partial<PipelineOptions>;
   reasons: string[];
 }
@@ -113,7 +122,7 @@ export interface PipelineOptions {
   flip_h: boolean;
   flip_v: boolean;
   color_lock: number;
-  deblur_mode: "off" | "auto" | "defocus" | "motion";
+  deblur_mode: "off" | "auto" | "auto_motion" | "defocus" | "motion" | "ai";
   deblur_radius: number;
   deblur_angle: number;
   deblur_iterations: number;
@@ -124,6 +133,9 @@ export interface PipelineOptions {
   edge_masking: number;
   halo_guard: number;
   luminance_only: boolean;
+  ai_deblur: boolean;
+  subject_mask_only: boolean;
+  subject_feather: number;
   film_grain: number;
   exposure: number;
   contrast: number;
@@ -190,6 +202,9 @@ export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect";
 
 export interface SessionImageItem {
   record: ImageRecord;
+  edgeRecord?: ImageRecord;
+  edgeResult?: EnhanceResult | null;
+  edgeJobId?: string | null;
   diagnostics: ImageDiagnostics | null;
   result: EnhanceResult | null;
   jobId: string | null;
@@ -232,6 +247,9 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   edge_masking: 0.015,
   halo_guard: 0.9,
   luminance_only: true,
+  ai_deblur: false,
+  subject_mask_only: false,
+  subject_feather: 8,
   film_grain: 0.0,
   exposure: 0.0,
   contrast: 0.0,

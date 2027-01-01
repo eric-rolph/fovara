@@ -27,7 +27,13 @@ import {
 import { ArenaModal } from "./components/ArenaModal";
 import { ModelManagerModal } from "./components/ModelManagerModal";
 import { ViewportCanvas } from "./components/ViewportCanvas";
-import { t, type Lang } from "./i18n";
+import {
+  t,
+  translateDiagReason,
+  translateModelName,
+  translatePresetName,
+  type Lang,
+} from "./i18n";
 import {
   DEFAULT_OPTIONS,
   type EnhanceResult,
@@ -141,11 +147,13 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lang, setLang] = useState<Lang>("en");
   const [livePreviewUrl, setLivePreviewUrl] = useState<string | null>(null);
+  const [livePreviewOn, setLivePreviewOn] = useState<boolean>(true);
   const [edgeReady, setEdgeReady] = useState<boolean>(false);
   const [bridgeState, setBridgeState] = useState<BridgeState>(() => getBridgeState());
   const [showBridgePopover, setShowBridgePopover] = useState(false);
   const [bridgeInput, setBridgeInput] = useState<string>(() => getBridgeState().url);
   const [bridgeBusy, setBridgeBusy] = useState(false);
+  const [bridgeNote, setBridgeNote] = useState<string | null>(null);
 
   const activeItem = useMemo(
     () => items.find((it) => it.record.id === activeId) ?? null,
@@ -505,9 +513,80 @@ export default function App() {
     }
   };
 
+  // Real-time live optical slider preview (WebGPU WGSL / Worker off-main-thread, 140ms debounce)
+  useEffect(() => {
+    if (!edgeReady || !livePreviewOn || !activeItem || options.model_id !== "none" || options.deblur_mode === "ai") {
+      return;
+    }
+    const isRunningNow = activeJob?.status === "queued" || activeJob?.status === "running";
+    if (isRunningNow) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const url = await api.runEdgeOpticalPreview(activeItem.record.id, options);
+        if (!cancelled && url) {
+          setLivePreviewUrl((prev) => {
+            if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+            return url;
+          });
+        }
+      } catch {
+        // ignore transient preview failures
+      }
+    }, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    edgeReady,
+    livePreviewOn,
+    activeItem?.record.id,
+    activeJob?.status,
+    options.model_id,
+    options.deblur_mode,
+    options.deblur_radius,
+    options.deblur_angle,
+    options.sharpen_amount,
+    options.sharpen_radius,
+    options.micro_detail,
+    options.clarity,
+    options.edge_masking,
+    options.halo_guard,
+    options.luminance_only,
+    options.exposure,
+    options.contrast,
+  ]);
+
   const handleBatchAll = async () => {
     if (items.length === 0) return;
     setErrorMsg(null);
+    if (isEdgeMode()) {
+      const localId = `edge_batch_${Date.now()}`;
+      setActiveJob({ id: localId, kind: "batch", status: "running", progress: 0.05, message: "Starting browser batch ZIP...", error: null, result: {}, meta: {} });
+      try {
+        const { blob, filename, count } = await api.runEdgeBatchZip(
+          items.map((i) => i.record.id),
+          options,
+          exportFmt,
+          exportQuality,
+          (frac, msg) => setActiveJob((prev) => (prev ? { ...prev, progress: frac, message: msg } : prev))
+        );
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setActiveJob({ id: localId, kind: "batch", status: "done", progress: 1, message: `Exported ${count} image(s) as ZIP`, error: null, result: {}, meta: {} });
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setActiveJob(null);
+      }
+      return;
+    }
     try {
       const { job } = await api.startBatch({
         image_ids: items.map((i) => i.record.id),
@@ -549,7 +628,10 @@ export default function App() {
   const handleSwitchEngine = async (target: "edge" | "local", customUrl?: string) => {
     setBridgeBusy(true);
     setErrorMsg(null);
+    setBridgeNote(null);
     try {
+      const prevItems = items;
+      const prevActiveId = activeId;
       const outcome = await setEngineTarget(target, customUrl);
       setHardware(outcome.hardware);
       setBridgeState(outcome.bridge);
@@ -559,8 +641,67 @@ export default function App() {
         setErrorMsg(t(lang, "localBridgeOffline"));
       } else {
         setShowBridgePopover(false);
+        setLivePreviewUrl(null);
+        setViewMode("split");
         await refreshModels();
         await refreshPresets();
+        // Seamless Browser -> Local handoff: upload any open browser-only images to the local workstation
+        if (target === "local" && outcome.ok && prevItems.length > 0) {
+          let moved = 0;
+          const idMap = new Map<string, ImageRecord>();
+          for (const it of prevItems) {
+            try {
+              const uploaded = await api.uploadEdgeBlobToLocal(it.edgeRecord?.id ?? it.record.id);
+              if (uploaded) {
+                idMap.set(it.record.id, uploaded);
+                moved++;
+              }
+            } catch {
+              // skip individual upload error
+            }
+          }
+          if (moved > 0) {
+            setItems((curr) =>
+              curr.map((it) => {
+                const nextRec = idMap.get(it.record.id);
+                if (!nextRec) return it;
+                return {
+                  ...it,
+                  edgeRecord: it.edgeRecord ?? it.record,
+                  edgeResult: it.result ?? it.edgeResult ?? null,
+                  edgeJobId: it.jobId ?? it.edgeJobId ?? null,
+                  record: nextRec,
+                  diagnostics: null,
+                  result: null,
+                  jobId: null,
+                  status: "idle",
+                };
+              })
+            );
+            if (prevActiveId && idMap.has(prevActiveId)) {
+              setActiveId(idMap.get(prevActiveId)!.id);
+            }
+            setBridgeNote(`${t(lang, "handedOffToLocal")} (${moved})`);
+          }
+        } else if (target === "edge") {
+          // Restore original browser-local ImageRecords synchronously so activeId never clears to null
+          const activePrev = prevItems.find((it) => it.record.id === prevActiveId);
+          const restoredActive = activePrev ? (activePrev.edgeRecord?.id ?? activePrev.record.id) : null;
+          setItems((curr) =>
+            curr.map((it) => {
+              if (!it.edgeRecord) return it;
+              return {
+                ...it,
+                record: it.edgeRecord,
+                diagnostics: null,
+                result: it.edgeResult ?? null,
+                jobId: it.edgeJobId ?? null,
+                status: it.edgeResult ? "done" : "idle",
+              };
+            })
+          );
+          if (restoredActive) setActiveId(restoredActive);
+        }
       }
     } finally {
       setBridgeBusy(false);
@@ -571,8 +712,12 @@ export default function App() {
   const vramText = hardware
     ? hardware.vram_total_mb > 0
       ? `${hardware.gpu_name.replace(/^NVIDIA GeForce\s+/i, "")} · ${(hardware.vram_used_mb / 1024).toFixed(1)} / ${(hardware.vram_total_mb / 1024).toFixed(0)} GB`
+      : hardware.device === "webgpu"
+      ? t(lang, "browserWebGpu")
+      : hardware.mode === "edge-webgpu"
+      ? t(lang, "browserWasmCpu")
       : hardware.gpu_name
-    : "Detecting GPU";
+    : t(lang, "detectingGpu");
 
   const viewModes: { id: ViewMode; label: string }[] = [
     { id: "split", label: t(lang, "split") },
@@ -587,7 +732,10 @@ export default function App() {
   const res = activeItem?.result;
 
   return (
-    <div className="studio-shell">
+    <div
+      className="studio-shell"
+      data-coi={String(typeof window !== "undefined" && Boolean(window.crossOriginIsolated))}
+    >
       <input
         ref={fileInputRef}
         type="file"
@@ -615,14 +763,18 @@ export default function App() {
         </div>
 
         <div className="topbar-center">
-          <div className="segmented" role="tablist" aria-label="Comparison view mode">
+          <div className="segmented" role="tablist" aria-label={t(lang, "ariaCompareMode")}>
             {viewModes.map((vm) => (
               <button
                 key={vm.id}
                 role="tab"
                 aria-selected={viewMode === vm.id}
                 className={`segmented-btn ${viewMode === vm.id ? "active" : ""}`}
-                disabled={!activeItem || (vm.id !== "original" && !res && vm.id !== "split")}
+                disabled={
+                  !activeItem ||
+                  (vm.id !== "original" && !res && !livePreviewUrl && vm.id !== "split") ||
+                  (vm.id === "heatmap" && !res)
+                }
                 onClick={() => setViewMode(vm.id)}
               >
                 {vm.label}
@@ -632,9 +784,9 @@ export default function App() {
         </div>
 
         <div className="topbar-right">
-          <div className="segmented" aria-label="Zoom">
+          <div className="segmented" aria-label={t(lang, "zoom")}>
             {[
-              { label: "Fit", val: 1 },
+              { label: t(lang, "fit"), val: 1 },
               { label: "2×", val: 2 },
               { label: "4×", val: 4 },
             ].map((z) => (
@@ -657,13 +809,13 @@ export default function App() {
           <button
             className="tool-btn tool-btn-quiet"
             onClick={() => setLang((l) => (l === "en" ? "zh" : "en"))}
-            title="Switch language"
+            title={t(lang, "tipSwitchLang")}
           >
             {lang === "en" ? "中文" : "EN"}
           </button>
           {bridgeState.hostedOnEdge && (
             <div className="bridge-switcher">
-              <div className="segmented" aria-label="Execution engine">
+              <div className="segmented" aria-label={t(lang, "ariaExecEngine")}>
                 <button
                   type="button"
                   className={`segmented-btn ${edgeReady ? "active" : ""}`}
@@ -715,12 +867,13 @@ export default function App() {
                       {t(lang, "connectBridge")}
                     </button>
                   </div>
-                  <code className="bridge-cmd">fovara serve --port 8765</code>
+                  <code className="bridge-cmd">fovara bridge --port 8765</code>
+                  <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>{t(lang, "bridgeCmdHint")}</span>
                 </div>
               )}
             </div>
           )}
-          <div className="gpu-readout tabular" title="Active compute device">
+          <div className="gpu-readout tabular" title={t(lang, "tipActiveDevice")}>
             <span className="gpu-dot" />
             <Cpu size={13} />
             {!edgeReady && hardware?.available_devices && hardware.available_devices.length > 1 ? (
@@ -754,6 +907,7 @@ export default function App() {
       <main className="workbench">
         <div className="workbench-left">
           <ViewportCanvas
+            lang={lang}
             image={activeItem?.record ?? null}
             result={res ?? null}
             livePreviewUrl={livePreviewUrl}
@@ -823,18 +977,18 @@ export default function App() {
                 <>
                   <span>{(res.total_ms / 1000).toFixed(2)}s</span> ·{" "}
                   <span>
-                    sharpness{" "}
+                    {t(lang, "sharpnessLabel")}{" "}
                     <span className="status-gain">
                       {res.metrics.sharpness_gain_pct >= 0 ? "+" : ""}
                       {res.metrics.sharpness_gain_pct.toFixed(1)}%
                     </span>
                   </span>
                   {res.metrics.faces_restored > 0 && (
-                    <> · {res.metrics.faces_restored} face{res.metrics.faces_restored !== 1 ? "s" : ""} restored</>
+                    <> · {res.metrics.faces_restored} {t(lang, "facesRestored")}</>
                   )}
                 </>
               ) : (
-                <span className="tabular">Zoom {Math.round(zoom * 100)}%</span>
+                <span className="tabular">{t(lang, "zoom")} {Math.round(zoom * 100)}%</span>
               )}
             </div>
           </div>
@@ -855,7 +1009,17 @@ export default function App() {
                 <div className="diag-grid tabular">
                   <div className="diag-cell">
                     <span>{t(lang, "type")}</span>
-                    <strong>{diag.content_type.replace("_", " ")}</strong>
+                    <strong>
+                      {diag.content_type === "photo"
+                        ? t(lang, "diagTypePhoto")
+                        : diag.content_type === "web_photo"
+                        ? t(lang, "diagTypeWeb")
+                        : diag.content_type === "art_anime"
+                        ? t(lang, "diagTypeArt")
+                        : diag.content_type === "text_ui"
+                        ? t(lang, "diagTypeText")
+                        : t(lang, "diagTypeVintage")}
+                    </strong>
                   </div>
                   <div className="diag-cell">
                     <span>{t(lang, "blockiness")}</span>
@@ -878,7 +1042,7 @@ export default function App() {
                     <strong>{Math.round(diag.scratch_score)}/100</strong>
                   </div>
                 </div>
-                {diag.reasons[0] && <p className="diag-reason">{diag.reasons[0]}</p>}
+                {diag.reasons[0] && <p className="diag-reason">{translateDiagReason(lang, diag.reasons[0])}</p>}
               </section>
             )}
 
@@ -887,7 +1051,7 @@ export default function App() {
               <div className="section-header">
                 <h2 className="section-title">{t(lang, "preset")}</h2>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button className="link-btn" onClick={saveCurrentPreset} title="Save current settings as preset">
+                  <button className="link-btn" onClick={saveCurrentPreset} title={t(lang, "tipSavePreset")}>
                     <Save size={13} /> {t(lang, "save")}
                   </button>
                   {selectedPreset && !presets.find((p) => p.name === selectedPreset)?.builtin && (
@@ -911,7 +1075,7 @@ export default function App() {
                 <option value="">{t(lang, "customSettings")}</option>
                 {presets.map((p) => (
                   <option key={p.name} value={p.name}>
-                    {p.name}
+                    {translatePresetName(lang, p.name)}
                   </option>
                 ))}
               </select>
@@ -932,16 +1096,16 @@ export default function App() {
                 >
                   {pickerModels.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name} ({m.scale}×){m.installed ? "" : " - not installed"}
+                      {translateModelName(lang, m.id, m.name)} ({m.scale}×){m.installed ? "" : ` - ${t(lang, "mmDownload")}`}
                     </option>
                   ))}
                   <option value="none">{t(lang, "opticalOnlyModel")}</option>
                 </select>
                 {currentModel && !currentModel.installed && (
                   <p className="diag-reason" style={{ marginTop: 6, color: "var(--accent)" }}>
-                    Weights not installed yet.{" "}
+                    {t(lang, "notInstalledPrompt")}{" "}
                     <button className="link-btn" onClick={() => setShowModels(true)}>
-                      Open Model Manager
+                      {t(lang, "openModelManager")}
                     </button>
                   </p>
                 )}
@@ -961,7 +1125,7 @@ export default function App() {
                     <button
                       key={sf}
                       className={`segmented-btn tabular ${
-                        !options.target_width && !options.target_height && options.scale_factor === sf ? "active" : ""
+                        !options.target_width && !options.target_height && Math.abs(Number(options.scale_factor) - sf) < 0.01 ? "active" : ""
                       }`}
                       style={{ flex: 1 }}
                       onClick={() =>
@@ -987,7 +1151,7 @@ export default function App() {
                     name="target_width"
                     type="number"
                     className="num-input tabular"
-                    placeholder="Auto"
+                    placeholder={t(lang, "autoPlaceholder")}
                     value={options.target_width ?? ""}
                     onChange={(e) =>
                       updateOpt("target_width", e.target.value ? Number(e.target.value) : null)
@@ -1001,7 +1165,7 @@ export default function App() {
                     name="target_height"
                     type="number"
                     className="num-input tabular"
-                    placeholder="Auto"
+                    placeholder={t(lang, "autoPlaceholder")}
                     value={options.target_height ?? ""}
                     onChange={(e) =>
                       updateOpt("target_height", e.target.value ? Number(e.target.value) : null)
@@ -1055,7 +1219,7 @@ export default function App() {
 
               <Toggle
                 title={t(lang, "compressionRepair")}
-                desc={edgeReady ? "Run 1x De-JPEG ONNX before upscaling" : isInstalled("dejpeg") ? "Remove JPEG blocks before upscaling" : "Install De-JPEG in Model Manager"}
+                desc={edgeReady || isInstalled("dejpeg") ? t(lang, "compressionRepairDesc") : t(lang, "installHintInManager")}
                 checked={options.dejpeg}
                 disabled={!edgeReady && !isInstalled("dejpeg") && !isInstalled("fbcnn")}
                 onChange={(v) => updateOpt("dejpeg", v)}
@@ -1065,15 +1229,15 @@ export default function App() {
                 <>
               <Toggle
                 title={t(lang, "blindDenoise")}
-                desc={isInstalled("denoise") ? "Strip high-ISO chroma and luma noise" : "Optional download in Model Manager"}
+                desc={isInstalled("denoise") ? t(lang, "blindDenoiseDesc") : t(lang, "installHintInManager")}
                 checked={options.scunet_denoise}
                 disabled={!isInstalled("denoise")}
                 onChange={(v) => updateOpt("scunet_denoise", v)}
               />
 
               <Toggle
-                title="Restore faces"
-                desc={isInstalled("face_restore") ? "GFPGAN v1.4 with FFHQ alignment" : "Install Face Restore in Model Manager"}
+                title={t(lang, "restoreFaces")}
+                desc={isInstalled("face_restore") ? t(lang, "restoreFacesDesc") : t(lang, "installHintInManager")}
                 checked={options.face_restore}
                 disabled={!isInstalled("face_restore")}
                 onChange={(v) => updateOpt("face_restore", v)}
@@ -1122,8 +1286,8 @@ export default function App() {
               )}
 
               <Toggle
-                title="Auto dust & scratches"
-                desc={isInstalled("inpaint_lama") ? "LaMa inpainting on detected defects" : "Install LaMa in Model Manager"}
+                title={t(lang, "autoDust")}
+                desc={isInstalled("inpaint_lama") ? t(lang, "autoDustDesc") : t(lang, "installHintInManager")}
                 checked={options.inpaint_auto}
                 disabled={!isInstalled("inpaint_lama")}
                 onChange={(v) => updateOpt("inpaint_auto", v)}
@@ -1147,8 +1311,8 @@ export default function App() {
               )}
 
               <Toggle
-                title="Colorize black & white"
-                desc={isInstalled("colorize") ? "SIGGRAPH17 preserving native luminance" : "Install Colorize in Model Manager"}
+                title={t(lang, "colorizeBw")}
+                desc={isInstalled("colorize") ? t(lang, "colorizeDesc") : t(lang, "installHintInManager")}
                 checked={options.colorize}
                 disabled={!isInstalled("colorize")}
                 onChange={(v) => updateOpt("colorize", v)}
@@ -1156,7 +1320,7 @@ export default function App() {
               {options.colorize && (
                 <div className="sub-control">
                   <div className="field-label">
-                    <span>Color vibrance</span>
+                    <span>{t(lang, "colorizeVibrance")}</span>
                     <span className="field-value tabular">{Math.round(options.colorize_vibrance * 100)}%</span>
                   </div>
                   <input
@@ -1196,8 +1360,10 @@ export default function App() {
                     >
                       <option value="off">{t(lang, "deblurOff")}</option>
                       <option value="auto">{t(lang, "deblurAuto")}</option>
+                      <option value="auto_motion">{t(lang, "deblurAutoMotion")}</option>
                       <option value="defocus">{t(lang, "deblurDefocus")}</option>
                       <option value="motion">{t(lang, "deblurMotion")}</option>
+                      <option value="ai">{t(lang, "deblurAi")}</option>
                     </select>
                   </div>
                   {(options.deblur_mode === "defocus" || options.deblur_mode === "motion") && (
@@ -1248,7 +1414,7 @@ export default function App() {
                       className="slider"
                       min={0}
                       max={1.2}
-                      step={0.02}
+                      step={0.01}
                       value={options.sharpen_amount}
                       onChange={(e) => updateOpt("sharpen_amount", Number(e.target.value))}
                     />
@@ -1263,7 +1429,7 @@ export default function App() {
                       className="slider"
                       min={0}
                       max={1.0}
-                      step={0.02}
+                      step={0.01}
                       value={options.micro_detail}
                       onChange={(e) => updateOpt("micro_detail", Number(e.target.value))}
                     />
@@ -1278,7 +1444,7 @@ export default function App() {
                       className="slider"
                       min={0}
                       max={1.0}
-                      step={0.02}
+                      step={0.01}
                       value={options.clarity}
                       onChange={(e) => updateOpt("clarity", Number(e.target.value))}
                     />
@@ -1308,7 +1474,7 @@ export default function App() {
                       className="slider"
                       min={0}
                       max={1.0}
-                      step={0.02}
+                      step={0.01}
                       value={options.halo_guard}
                       onChange={(e) => updateOpt("halo_guard", Number(e.target.value))}
                     />
@@ -1319,6 +1485,37 @@ export default function App() {
                     checked={options.luminance_only}
                     onChange={(v) => updateOpt("luminance_only", v)}
                   />
+                  <Toggle
+                    title={t(lang, "subjectMaskOnly")}
+                    desc={t(lang, "subjectMaskDesc")}
+                    checked={options.subject_mask_only}
+                    onChange={(v) => updateOpt("subject_mask_only", v)}
+                  />
+                  {options.subject_mask_only && (
+                    <div className="sub-control">
+                      <div className="field-label">
+                        <span>{t(lang, "subjectFeather")}</span>
+                        <span className="field-value tabular">{Math.round(options.subject_feather)} px</span>
+                      </div>
+                      <input
+                        type="range"
+                        className="slider"
+                        min={0}
+                        max={24}
+                        step={1}
+                        value={options.subject_feather}
+                        onChange={(e) => updateOpt("subject_feather", Number(e.target.value))}
+                      />
+                    </div>
+                  )}
+                  {edgeReady && options.model_id === "none" && (
+                    <Toggle
+                      title={t(lang, "livePreview")}
+                      desc={t(lang, "livePreviewDesc")}
+                      checked={livePreviewOn}
+                      onChange={setLivePreviewOn}
+                    />
+                  )}
                 </>
               )}
             </section>
@@ -1397,6 +1594,11 @@ export default function App() {
           </div>
 
           <div className="inspector-footer">
+            {bridgeNote && (
+              <div style={{ fontSize: 11.5, color: "var(--success)", padding: "4px 6px", borderRadius: 5, background: "rgba(70,181,124,0.1)" }}>
+                {bridgeNote}
+              </div>
+            )}
             {errorMsg && <div className="error-banner">{errorMsg}</div>}
             {isRunning ? (
               <button className="primary-btn danger-btn" onClick={() => activeJob && api.cancelJob(activeJob.id)}>
@@ -1439,6 +1641,7 @@ export default function App() {
                         <option value="jpg">JPEG</option>
                         <option value="webp">WebP</option>
                         <option value="tiff">TIFF (LZW)</option>
+                        <option value="tiff16">TIFF (16-bit)</option>
                       </select>
                       <input
                         type="number"
@@ -1447,11 +1650,11 @@ export default function App() {
                         max={100}
                         value={exportQuality}
                         onChange={(e) => setExportQuality(Number(e.target.value))}
-                        disabled={exportFmt === "png" || exportFmt === "png16" || exportFmt === "tiff"}
+                        disabled={exportFmt === "png" || exportFmt === "png16" || exportFmt === "tiff" || exportFmt === "tiff16"}
                       />
                     </div>
-                    <Toggle title="Keep EXIF metadata" checked={preserveExif} onChange={setPreserveExif} />
-                    <Toggle title="Keep original file date" checked={preserveMtime} onChange={setPreserveMtime} />
+                    <Toggle title={t(lang, "keepExif")} checked={preserveExif} onChange={setPreserveExif} />
+                    <Toggle title={t(lang, "keepMtime")} checked={preserveMtime} onChange={setPreserveMtime} />
                   </div>
                 )}
               </div>
@@ -1469,11 +1672,11 @@ export default function App() {
             </span>
             <button
               className="link-btn"
-              disabled={isRunning || items.length < 2}
-              style={{ opacity: items.length < 2 ? 0.4 : 1 }}
+              disabled={isRunning || items.length < 1}
+              style={{ opacity: items.length < 1 ? 0.4 : 1 }}
               onClick={handleBatchAll}
             >
-              {t(lang, "exportAll")}
+              {edgeReady ? t(lang, "exportZip") : t(lang, "exportAll")}
             </button>
           </div>
           {items.map((it) => (
@@ -1510,6 +1713,7 @@ export default function App() {
       {/* Model Manager Modal */}
       {showModels && (
         <ModelManagerModal
+          lang={lang}
           models={models}
           diskFreeGb={hardware?.disk_free_gb}
           onRefresh={refreshModels}

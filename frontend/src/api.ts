@@ -4,13 +4,17 @@ import {
   exportEdgeJob,
   fetchModelBytes,
   getEdgeHardwareInfo,
+  getEdgeImageBlob,
   getEdgeImageUrl,
+  isEdgeImageId,
   listEdgeModels,
   listEdgePresets,
   registerEdgeSamples,
   removeEdgeModel,
   runEdgeArena,
+  runEdgeBatchZip,
   runEdgeEnhance,
+  runEdgeOpticalPreview,
   saveEdgePreset,
   uploadEdgeImage,
 } from "./edge/webgpuEngine";
@@ -337,6 +341,27 @@ export const api = {
     onLivePreview?: (url: string) => void
   ): Promise<{ jobId: string; result: EnhanceResult }> =>
     runEdgeEnhance(imageId, options, onProgress, onLivePreview),
+  runEdgeOpticalPreview: (imageId: string, options: PipelineOptions): Promise<string | null> =>
+    runEdgeOpticalPreview(imageId, options),
+  runEdgeBatchZip: (
+    imageIds: string[],
+    options: PipelineOptions,
+    fmt: string,
+    quality: number,
+    onProgress?: (frac: number, msg: string) => void
+  ) => runEdgeBatchZip(imageIds, options, fmt, quality, onProgress),
+  uploadEdgeBlobToLocal: async (edgeImageId: string): Promise<ImageRecord | null> => {
+    if (!isEdgeImageId(edgeImageId)) return null;
+    const item = await getEdgeImageBlob(edgeImageId);
+    if (!item) return null;
+    const fd = new FormData();
+    fd.append("file", new File([item.blob], item.filename, { type: item.blob.type || "image/png" }));
+    const res = await jsonFetch<{ image: ImageRecord }>(`${bridgeUrl}/api/images/upload`, {
+      method: "POST",
+      body: fd,
+    });
+    return res.image;
+  },
   startArena: (payload: {
     image_id: string;
     model_ids: string[];

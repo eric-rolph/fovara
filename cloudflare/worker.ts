@@ -26,6 +26,14 @@ const EDGE_MODEL_ALLOWLIST: Record<string, { url: string; contentType: string }>
     url: "https://github.com/Phhofm/models/releases/download/1xDeJPG_realplksr_otf/1xDeJPG_realplksr_otf_fp32_fullyoptimized.onnx",
     contentType: "application/octet-stream",
   },
+  subject_mask: {
+    url: "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
+    contentType: "application/octet-stream",
+  },
+  nafnet_deblur: {
+    url: "https://huggingface.co/mlboydaisuke/NAFNet-GoPro-width32-OpenVINO/resolve/main/nafnet_fp16.onnx",
+    contentType: "application/octet-stream",
+  },
 };
 
 const EDGE_SAMPLES = [
@@ -167,6 +175,16 @@ export default {
       );
     }
 
-    return env.ASSETS.fetch(request);
+    const assetResp = await env.ASSETS.fetch(request);
+    const headers = new Headers(assetResp.headers);
+    // Enable crossOriginIsolated for multi-threaded WASM SIMD while permitting CDN & 127.0.0.1 PNA fetches
+    headers.set("Cross-Origin-Opener-Policy", "same-origin");
+    headers.set("Cross-Origin-Embedder-Policy", "credentialless");
+    headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+    return new Response(assetResp.body, {
+      status: assetResp.status,
+      statusText: assetResp.statusText,
+      headers,
+    });
   },
 };

@@ -9,10 +9,12 @@ import cv2
 import numpy as np
 
 from ..models_registry import MODEL_SPECS, is_model_installed
+from .blind_deblur import estimate_blur_profile
 from .colorize import colorize_image
 from .face_restore import restore_faces
 from .generative import run_generative_imagesr
 from .inpaint import detect_dust_and_scratches, inpaint_lama
+from .subject_mask import compute_subject_mask
 from .postprocess import (
     apply_color_lock,
     apply_detail_protect_mask,
@@ -66,6 +68,9 @@ class PipelineOptions:
     edge_masking: float = 0.0
     halo_guard: float = 0.0
     luminance_only: bool = True
+    ai_deblur: bool = False
+    subject_mask_only: bool = False
+    subject_feather: float = 8.0
     film_grain: float = 0.0
     exposure: float = 0.0
     contrast: float = 0.0
@@ -209,6 +214,25 @@ def run_pipeline(
 
     check_cancel()
 
+    # 4b. Neural blind deblur pre-pass (NAFNet GoPro w32, 1x native resolution)
+    if (options.ai_deblur or options.deblur_mode == "ai"):
+        if is_model_installed("nafnet_deblur"):
+            t0 = time.perf_counter()
+            _emit(progress_cb, 0.33, "Neural blind deblurring (NAFNet)...")
+            work, _ = runner.run(
+                work,
+                "nafnet_deblur",
+                tile_size=options.tile_size,
+                overlap=options.overlap,
+                cancel_event=cancel_event,
+            )
+            timings["nafnet_deblur"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            notes.append("NAFNet neural blind deblurring applied")
+        else:
+            notes.append("Skipped NAFNet blind deblur (model not installed)")
+
+    check_cancel()
+
     # 5. Primary super-resolution / enhancement pass
     req_scale = max(target_w / max(1, in_w), target_h / max(1, in_h))
     skip_upscale = options.model_id == "none" or (req_scale <= 1.01 and options.model_id not in ("fine_detail", "fine_detail_flash"))
@@ -298,18 +322,39 @@ def run_pipeline(
         work = apply_detail_protect_mask(work, baseline_rgb, protect_mask_u8)
         timings["detail_protect"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
-    # 10. Color-shift lock & polish
+    # 10. Color-shift lock & polish (with optional blind auto_motion and subject-only bokeh protection)
     t0 = time.perf_counter()
     _emit(progress_cb, 0.94, "Applying color lock and polish...")
     if options.color_lock > 0.01 and not options.colorize:
         work = apply_color_lock(work, baseline_rgb, strength=options.color_lock)
+
+    eff_deblur_mode = options.deblur_mode
+    eff_deblur_radius = options.deblur_radius
+    eff_deblur_angle = options.deblur_angle
+    if eff_deblur_mode == "ai":
+        eff_deblur_mode = "off"
+    elif eff_deblur_mode == "auto_motion":
+        bp = estimate_blur_profile(work)
+        if bp["blur_type"] == "motion":
+            eff_deblur_mode = "motion"
+            eff_deblur_radius = float(bp["motion_length_px"])
+            eff_deblur_angle = float(bp["motion_angle_deg"])
+            notes.append(f"Auto-detected motion blur ({eff_deblur_angle:+.0f} deg, {eff_deblur_radius:.1f} px)")
+        elif bp["blur_type"] == "defocus":
+            eff_deblur_mode = "defocus"
+            eff_deblur_radius = float(bp["defocus_radius"])
+            notes.append(f"Auto-detected defocus blur (r={eff_deblur_radius:.2f})")
+        else:
+            eff_deblur_mode = "off"
+
+    pre_polish = work if options.subject_mask_only else None
     work = apply_polish(
         work,
         sharpen_amount=options.sharpen_amount,
         sharpen_radius=options.sharpen_radius,
-        deblur_mode=options.deblur_mode,
-        deblur_radius=options.deblur_radius,
-        deblur_angle=options.deblur_angle,
+        deblur_mode=eff_deblur_mode,
+        deblur_radius=eff_deblur_radius,
+        deblur_angle=eff_deblur_angle,
         deblur_iterations=options.deblur_iterations,
         micro_detail=options.micro_detail,
         clarity=options.clarity,
@@ -321,6 +366,14 @@ def run_pipeline(
         contrast=options.contrast,
         vibrance=options.vibrance,
     )
+    if options.subject_mask_only and pre_polish is not None:
+        if is_model_installed("subject_mask"):
+            s_mask = compute_subject_mask(pre_polish, feather_px=options.subject_feather)
+            sm3 = s_mask[:, :, None]
+            work = np.ascontiguousarray(np.clip(pre_polish * (1.0 - sm3) + work * sm3, 0.0, 1.0), dtype=np.float32)
+            notes.append(f"Subject-only mask applied ({float(np.mean(s_mask > 0.5) * 100.0):.0f}% foreground)")
+        else:
+            notes.append("Skipped subject-only mask (u2netp not installed)")
     timings["polish"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
     # 11. Metrics & difference heatmap

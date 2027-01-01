@@ -282,3 +282,142 @@ def test_optical_sharpen_modes_and_presets():
     )
     overshoot = float(max(out_hg.max() - edge.max(), edge.min() - out_hg.min()))
     assert overshoot <= 0.035
+
+
+def test_raw_16bit_rgb_roundtrip_and_hardware_flags(tmp_path: Path):
+    import tifffile
+    from fovara.config import get_hardware_info
+    from fovara.engine.image_io import is_raw_available, load_image, save_image
+
+    hw = get_hardware_info()
+    assert hw.raw_available is True
+    assert is_raw_available() is True
+
+    # Build a true 16-bit RGB ramp with > 1000 distinct tonal values per channel
+    vals = np.linspace(0, 65535, 2048, dtype=np.uint16)
+    ramp = np.tile(vals[None, :], (64, 1))
+    rgb16 = np.stack([ramp, np.flip(ramp, axis=1), (ramp // 2) + 8192], axis=-1).astype(np.uint16)
+
+    # 16-bit TIFF round-trip
+    tif_path = tmp_path / "ramp16.tiff"
+    tifffile.imwrite(str(tif_path), rgb16, photometric="rgb")
+    loaded_tif = load_image(tif_path)
+    assert loaded_tif.bit_depth == 16
+    unique_r = len(np.unique(np.rint(loaded_tif.rgb[0, :, 0] * 65535.0).astype(np.uint16)))
+    assert unique_r > 1000, f"16-bit TIFF collapsed to {unique_r} levels!"
+
+    out_tif16 = save_image(loaded_tif.rgb, tmp_path / "out16.tiff", fmt="tiff16")
+    reloaded = tifffile.imread(str(out_tif16))
+    assert reloaded.dtype == np.uint16
+
+    # 16-bit PNG round-trip
+    png_path = tmp_path / "ramp16.png"
+    cv2.imwrite(str(png_path), cv2.cvtColor(rgb16, cv2.COLOR_RGB2BGR))
+    loaded_png = load_image(png_path)
+    assert loaded_png.bit_depth == 16
+    unique_png = len(np.unique(np.rint(loaded_png.rgb[0, :, 0] * 65535.0).astype(np.uint16)))
+    assert unique_png > 1000, f"16-bit PNG collapsed to {unique_png} levels!"
+
+
+def test_blind_blur_profile_estimator():
+    from fovara.engine.blind_deblur import estimate_blur_profile
+
+    # Sharp checkerboard + circle texture
+    sharp = np.full((256, 256, 3), 0.78, dtype=np.float32)
+    for x in range(16, 240, 32):
+        for y in range(16, 240, 32):
+            cv2.rectangle(sharp, (x, y), (x + 18, y + 18), (0.15, 0.2, 0.28), -1)
+            cv2.circle(sharp, (x + 9, y + 9), 4, (0.92, 0.85, 0.7), -1)
+
+    bp_sharp = estimate_blur_profile(sharp)
+    assert bp_sharp["blur_type"] == "sharp", bp_sharp
+
+    defoc = cv2.GaussianBlur(sharp, (0, 0), sigmaX=1.8)
+    bp_def = estimate_blur_profile(defoc)
+    assert bp_def["blur_type"] == "defocus", bp_def
+    assert bp_def["defocus_radius"] >= 1.2
+
+    k = np.zeros((11, 11), dtype=np.float32)
+    cv2.line(k, (0, 5), (10, 5), 1.0, 1, cv2.LINE_AA)
+    k /= k.sum()
+    motion = cv2.filter2D(sharp, -1, k, borderType=cv2.BORDER_REFLECT_101)
+    bp_mot = estimate_blur_profile(motion)
+    print(f"[BENCH] blur_profile sharp={bp_sharp['blur_type']} defoc={bp_def['blur_type']} mot={bp_mot}")
+    assert bp_mot["blur_type"] == "motion", bp_mot
+    assert abs(bp_mot["motion_angle_deg"]) < 15.0, bp_mot
+
+
+@pytest.mark.skipif(not is_model_installed("nafnet_deblur"), reason="nafnet_deblur not downloaded")
+def test_nafnet_blind_deblur_recovers_detail():
+    ok, errs = verify_model_sha256("nafnet_deblur")
+    assert ok, f"NAFNet SHA-256 mismatch: {errs}"
+    img = load_image(SAMPLES_DIR / "compressed_landscape.jpg").rgb[:256, :256, :]
+    k = np.zeros((7, 7), dtype=np.float32)
+    cv2.line(k, (0, 2), (6, 4), 1.0, 1, cv2.LINE_AA)
+    k /= k.sum()
+    blurred = cv2.filter2D(img, -1, k, borderType=cv2.BORDER_REFLECT_101)
+    runner = get_spandrel_runner()
+    out, scale = runner.run(blurred, "nafnet_deblur", tile_size=256, overlap=32)
+    assert scale == 1
+    assert out.shape == blurred.shape
+    assert np.isfinite(out).all()
+    p_in = _psnr(blurred, img)
+    p_out = _psnr(out, img)
+    print(f"[BENCH] NAFNet GoPro w32 deblur PSNR: in={p_in:.2f} dB -> out={p_out:.2f} dB (delta={p_out - p_in:+.2f} dB)")
+    assert p_out > p_in
+
+
+@pytest.mark.skipif(not is_model_installed("subject_mask"), reason="subject_mask not downloaded")
+def test_subject_mask_protects_bokeh_background():
+    from fovara.engine.subject_mask import compute_subject_mask
+
+    ok, errs = verify_model_sha256("subject_mask")
+    assert ok, f"U2-Netp SHA-256 mismatch: {errs}"
+
+    # Synthetic portrait/object centered on smooth gradient background
+    scene = np.zeros((320, 320, 3), dtype=np.float32)
+    scene[:, :, 0] = 0.25
+    scene[:, :, 1] = 0.35
+    scene[:, :, 2] = 0.45
+    cv2.circle(scene, (160, 160), 72, (0.85, 0.72, 0.62), -1)
+    cv2.circle(scene, (136, 145), 9, (0.12, 0.1, 0.08), -1)
+    cv2.circle(scene, (184, 145), 9, (0.12, 0.1, 0.08), -1)
+    cv2.ellipse(scene, (160, 185), (24, 10), 0, 0, 180, (0.65, 0.28, 0.28), -1)
+
+    mask = compute_subject_mask(scene, feather_px=6.0)
+    assert mask.shape == (320, 320)
+    assert mask.min() >= 0.0 and mask.max() <= 1.0
+    center_val = float(mask[140:180, 140:180].mean())
+    corner_val = float(mask[:32, :32].mean())
+    print(f"[BENCH] U2-Netp mask center={center_val:.3f} corner={corner_val:.3f}")
+    assert center_val > corner_val
+
+    res = run_pipeline(
+        scene,
+        PipelineOptions(
+            model_id="none",
+            scale_factor=1.0,
+            sharpen_amount=0.8,
+            micro_detail=0.4,
+            subject_mask_only=True,
+            subject_feather=6.0,
+        ),
+    )
+    assert res.output_size == (320, 320)
+
+
+def test_12mp_optical_sharpen_production_latency():
+    import time
+    from fovara.engine.sharpen import SharpenOptions, apply_optical_sharpen
+
+    rng = np.random.default_rng(7)
+    img12 = np.clip(rng.normal(0.5, 0.18, (3000, 4000, 3)).astype(np.float32), 0.0, 1.0)
+    t0 = time.perf_counter()
+    out, meta = apply_optical_sharpen(
+        img12,
+        SharpenOptions(deblur_mode="defocus", deblur_radius=1.3, sharpen_amount=0.4, micro_detail=0.25, halo_guard=0.9, luminance_only=True),
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[BENCH] 12 MP (4000x3000) optical sharpen + Wiener CPU: {ms:.1f} ms | meta={meta}")
+    assert out.shape == (3000, 4000, 3)
+    assert np.isfinite(out).all()

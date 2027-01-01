@@ -1,5 +1,7 @@
-import * as ort from "onnxruntime-web";
+import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
+import { runWebGpuOpticalSharpen } from "./webgpuOptical";
+import { buildZipBlob, type ZipEntry } from "./zipStore";
 import type {
   ArenaResult,
   CropRect,
@@ -12,9 +14,77 @@ import type {
   Preset,
 } from "../types";
 
-// Keep WASM runtime binaries off the Worker asset bundle; match installed onnxruntime-web version
-ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
-ort.env.wasm.numThreads = 1;
+// Lazy-load onnxruntime-web so 1x optical sharpening never parses/downloads the ORT bundle
+let ortModulePromise: Promise<typeof OrtNS> | null = null;
+async function getOrt(): Promise<typeof OrtNS> {
+  if (!ortModulePromise) {
+    ortModulePromise = import("onnxruntime-web").then((mod) => {
+      mod.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+      mod.env.wasm.numThreads =
+        typeof self !== "undefined" && (self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated
+          ? Math.max(1, Math.min(4, navigator.hardwareConcurrency || 2))
+          : 1;
+      return mod;
+    });
+  }
+  return ortModulePromise;
+}
+
+// Reusable off-main-thread Web Worker for CPU optical sharpen fallback (zero UI freeze)
+let opticalWorker: Worker | null = null;
+let workerReqId = 0;
+const workerPending = new Map<number, { resolve: (v: { data: Uint8ClampedArray; meta: OpticalSharpenMeta }) => void; reject: (e: unknown) => void }>();
+
+function getOpticalWorker(): Worker | null {
+  if (typeof Worker === "undefined") return null;
+  if (opticalWorker) return opticalWorker;
+  try {
+    opticalWorker = new Worker(new URL("./opticalWorker.ts", import.meta.url), { type: "module" });
+    opticalWorker.onmessage = (ev: MessageEvent<{ id: number; buffer: ArrayBuffer; meta: OpticalSharpenMeta }>) => {
+      const p = workerPending.get(ev.data.id);
+      if (!p) return;
+      workerPending.delete(ev.data.id);
+      p.resolve({ data: new Uint8ClampedArray(ev.data.buffer), meta: ev.data.meta });
+    };
+    opticalWorker.onerror = (err) => {
+      for (const [, p] of workerPending) p.reject(err);
+      workerPending.clear();
+      opticalWorker = null;
+    };
+    return opticalWorker;
+  } catch {
+    return null;
+  }
+}
+
+async function runOpticalBestBackend(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  opts: PipelineOptions,
+  subjectMask?: Float32Array | null
+): Promise<{ data: Uint8ClampedArray; meta: OpticalSharpenMeta }> {
+  // 1. Try real GPU-accelerated WebGPU WGSL compute shaders first
+  const gpuRes = await runWebGpuOpticalSharpen(data, w, h, opts, subjectMask);
+  if (gpuRes) return gpuRes;
+
+  // 2. Fallback to off-main-thread Web Worker (transferable ArrayBuffer, zero UI freeze)
+  const worker = getOpticalWorker();
+  if (worker) {
+    const id = ++workerReqId;
+    const copyBuf = data.slice(0).buffer;
+    const subjBuf = subjectMask ? subjectMask.slice(0).buffer : null;
+    const transfers: Transferable[] = subjBuf ? [copyBuf, subjBuf] : [copyBuf];
+    return new Promise((resolve, reject) => {
+      workerPending.set(id, { resolve, reject });
+      worker.postMessage({ id, buffer: copyBuf, w, h, opts, subjectBuffer: subjBuf }, transfers);
+    });
+  }
+
+  // 3. Final synchronous fallback (rare legacy env without Worker)
+  const meta = applyOpticalSharpenImageData(data, w, h, opts, subjectMask);
+  return { data, meta };
+}
 
 const CACHE_NAME = "fovara-onnx-v1";
 const PRESETS_KEY = "fovara-edge-presets-v1";
@@ -120,13 +190,48 @@ export const EDGE_MODELS: EdgeModelSpec[] = [
     overlap: 32,
     hidden_in_picker: true,
   },
+  {
+    id: "subject_mask",
+    name: "Subject Mask (U2-Netp)",
+    category: "restore",
+    scale: 1,
+    arch: "U2NetP (ONNX 320px)",
+    description: "Lightweight Apache-2.0 subject segmenter protecting portrait bokeh backgrounds during sharpening.",
+    best_for: "Sharpen subject only",
+    license: "Apache-2.0",
+    url: "/api/edge-model/subject_mask",
+    approxBytes: 4_574_861,
+    padMultiple: 1,
+    fixedSize: 320,
+    preferWasm: true,
+    tileSize: 320,
+    overlap: 0,
+    hidden_in_picker: true,
+  },
+  {
+    id: "nafnet_deblur",
+    name: "NAFNet Blind Deblur (GoPro w32)",
+    category: "restore",
+    scale: 1,
+    arch: "NAFNet (FP16 ONNX)",
+    description: "Neural blind motion-blur and missed-focus recovery at native 1x resolution.",
+    best_for: "Camera shake, missed focus, real-world blur",
+    license: "MIT",
+    url: "/api/edge-model/nafnet_deblur",
+    approxBytes: 75_757_684,
+    padMultiple: 16,
+    preferWasm: true,
+    tileSize: 256,
+    overlap: 32,
+    hidden_in_picker: true,
+  },
 ];
 
 const BUILTIN_EDGE_PRESETS: Preset[] = [
   {
     name: "Pro Optical Sharpen 1x (Zero Halo)",
     builtin: true,
-    description: "Zero-download 1x optical sharpening with auto-blur deconvolution, noise-safe edge masking, and halo guard.",
+    description: "Zero-download full-res 1x WebGPU optical sharpening with auto-blur deconvolution and halo guard.",
     options: {
       model_id: "none",
       scale_factor: 1,
@@ -143,6 +248,35 @@ const BUILTIN_EDGE_PRESETS: Preset[] = [
       edge_masking: 0.015,
       halo_guard: 0.92,
       luminance_only: true,
+      ai_deblur: false,
+      subject_mask_only: false,
+      subject_feather: 8,
+      film_grain: 0,
+    },
+  },
+  {
+    name: "Portrait Subject Sharpen 1x (Bokeh Safe)",
+    builtin: true,
+    description: "Uses U2-Netp (4.6 MB) to sharpen the subject while leaving portrait bokeh untouched.",
+    options: {
+      model_id: "none",
+      scale_factor: 1,
+      dejpeg: false,
+      color_lock: 0,
+      deblur_mode: "auto",
+      deblur_radius: 1.4,
+      deblur_angle: 0,
+      deblur_iterations: 7,
+      sharpen_amount: 0.5,
+      sharpen_radius: 1.1,
+      micro_detail: 0.35,
+      clarity: 0.18,
+      edge_masking: 0.015,
+      halo_guard: 0.92,
+      luminance_only: true,
+      ai_deblur: false,
+      subject_mask_only: true,
+      subject_feather: 10,
       film_grain: 0,
     },
   },
@@ -195,8 +329,9 @@ const BUILTIN_EDGE_PRESETS: Preset[] = [
   },
 ];
 
-const EDGE_IMAGES = new Map<string, { record: ImageRecord; url: string }>();
-const SESSION_CACHE = new Map<string, ort.InferenceSession>();
+const EDGE_IMAGES = new Map<string, { record: ImageRecord; url: string; file?: File }>();
+const SESSION_CACHE = new Map<string, OrtNS.InferenceSession>();
+const PREVIEW_PROXY_CACHE = new Map<string, HTMLCanvasElement>();
 let detectedEp: "webgpu" | "wasm" | null = null;
 let edgeArtifacts = new Map<string, { blob: Blob; filename: string }>();
 
@@ -350,16 +485,17 @@ async function getSession(
   modelId: string,
   onProgress?: (frac: number, msg: string) => void,
   forceWasm = false
-): Promise<{ session: ort.InferenceSession; ep: "webgpu" | "wasm" }> {
+): Promise<{ session: OrtNS.InferenceSession; ep: "webgpu" | "wasm"; ort: typeof OrtNS }> {
+  const ort = await getOrt();
   const spec = EDGE_MODELS.find((m) => m.id === modelId) || EDGE_MODELS[0];
   const useWasm = forceWasm || Boolean(spec.preferWasm);
   const cacheKey = `${spec.id}|${useWasm ? "wasm" : "webgpu"}`;
   const existing = SESSION_CACHE.get(cacheKey);
-  if (existing) return { session: existing, ep: useWasm ? "wasm" : "webgpu" };
+  if (existing) return { session: existing, ep: useWasm ? "wasm" : "webgpu", ort };
 
   const bytes = await fetchModelBytes(spec.id, onProgress);
   const ep = useWasm ? "wasm" : await detectExecutionProvider();
-  const providers: ort.InferenceSession.ExecutionProviderConfig[] =
+  const providers: OrtNS.InferenceSession.ExecutionProviderConfig[] =
     ep === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
 
   try {
@@ -369,7 +505,7 @@ async function getSession(
       graphOptimizationLevel: "all",
     });
     SESSION_CACHE.set(cacheKey, sess);
-    return { session: sess, ep };
+    return { session: sess, ep, ort };
   } catch {
     if (ep === "webgpu") {
       onProgress?.(0.26, "WebGPU fallback: initializing WASM...");
@@ -378,10 +514,23 @@ async function getSession(
         graphOptimizationLevel: "all",
       });
       SESSION_CACHE.set(`${spec.id}|wasm`, sess);
-      return { session: sess, ep: "wasm" };
+      return { session: sess, ep: "wasm", ort };
     }
     throw new Error(`Could not initialize ONNX runtime for ${spec.id}`);
   }
+}
+
+export async function getEdgeImageBlob(imageId: string): Promise<{ blob: Blob; filename: string } | null> {
+  const entry = EDGE_IMAGES.get(imageId);
+  if (!entry) return null;
+  if (entry.file) return { blob: entry.file, filename: entry.record.name };
+  const resp = await fetch(entry.url);
+  if (!resp.ok) return null;
+  return { blob: await resp.blob(), filename: entry.record.name };
+}
+
+export function isEdgeImageId(imageId: string): boolean {
+  return EDGE_IMAGES.has(imageId);
 }
 
 export function registerEdgeSamples(samples: ImageRecord[]): void {
@@ -408,7 +557,7 @@ export async function uploadEdgeImage(file: File): Promise<ImageRecord> {
     is_sample: false,
     size_bytes: file.size,
   };
-  EDGE_IMAGES.set(id, { record: rec, url });
+  EDGE_IMAGES.set(id, { record: rec, url, file });
   return rec;
 }
 
@@ -449,6 +598,16 @@ function computeSharpness(rgba: Uint8ClampedArray, w: number, h: number): number
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       const i = (y * w + x) * 4;
+      // Ignore transparent pixels and the 1px alpha-boundary step so cutouts report real interior sharpness
+      if (
+        rgba[i + 3] < 200 ||
+        rgba[i - 1] < 200 ||
+        rgba[i + 7] < 200 ||
+        rgba[i - w * 4 + 3] < 200 ||
+        rgba[i + w * 4 + 3] < 200
+      ) {
+        continue;
+      }
       const c = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
       const l = 0.299 * rgba[i - 4] + 0.587 * rgba[i - 3] + 0.114 * rgba[i - 2];
       const r = 0.299 * rgba[i + 4] + 0.587 * rgba[i + 5] + 0.114 * rgba[i + 6];
@@ -471,7 +630,7 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
   const img = await loadHtmlImage(entry.url);
   const w = img.naturalWidth;
   const h = img.naturalHeight;
-  const scale = Math.min(1, 640 / Math.max(w, h));
+  const scale = Math.min(1, 1400 / Math.max(w, h));
   const pw = Math.max(16, Math.round(w * scale));
   const ph = Math.max(16, Math.round(h * scale));
   const cv = document.createElement("canvas");
@@ -493,11 +652,14 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
   }
   const isGrayscale = chromaHigh / Math.max(1, pw * ph) < 0.02;
 
-  // 8x8 JPEG blockiness
+  // 8x8 JPEG blockiness measured strictly across opaque pixel pairs on both X and Y axes
   let bSum = 0, bCnt = 0, iSum = 0, iCnt = 0;
   for (let y = 0; y < ph; y++) {
     for (let x = 0; x < pw - 1; x++) {
-      const diff = Math.abs(gray[y * pw + x + 1] - gray[y * pw + x]);
+      const p0 = y * pw + x;
+      const p1 = p0 + 1;
+      if (rgba[p0 * 4 + 3] < 200 || rgba[p1 * 4 + 3] < 200) continue;
+      const diff = Math.abs(gray[p1] - gray[p0]);
       if (x % 8 === 7) {
         bSum += diff;
         bCnt++;
@@ -507,14 +669,51 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
       }
     }
   }
-  const ratio = (bSum / Math.max(1, bCnt)) / Math.max(1e-5, iSum / Math.max(1, iCnt));
+  for (let y = 0; y < ph - 1; y++) {
+    for (let x = 0; x < pw; x++) {
+      const p0 = y * pw + x;
+      const p1 = p0 + pw;
+      if (rgba[p0 * 4 + 3] < 200 || rgba[p1 * 4 + 3] < 200) continue;
+      const diff = Math.abs(gray[p1] - gray[p0]);
+      if (y % 8 === 7) {
+        bSum += diff;
+        bCnt++;
+      } else {
+        iSum += diff;
+        iCnt++;
+      }
+    }
+  }
+  const ratio = iCnt > 0 && bCnt > 0 ? (bSum / bCnt) / Math.max(1e-5, iSum / iCnt) : 1.0;
   const blockiness = Math.max(0, Math.min(100, (ratio - 1.0) * 180));
+
+  // Flat-region ratio & sparse palette check (matches backend diagnostics.py)
+  let flatCount = 0;
+  let opaqueCount = 0;
+  const palette = new Set<number>();
+  for (let y = 1; y < ph - 1; y++) {
+    for (let x = 1; x < pw - 1; x++) {
+      const p = y * pw + x;
+      if (rgba[p * 4 + 3] < 200) continue;
+      opaqueCount++;
+      const gx = Math.abs(gray[p + 1] - gray[p - 1]);
+      const gy = Math.abs(gray[p + pw] - gray[p - pw]);
+      if (Math.hypot(gx, gy) < 0.04) flatCount++;
+      if ((p & 3) === 0) {
+        const i4 = p * 4;
+        palette.add(((rgba[i4] >> 4) << 8) | ((rgba[i4 + 1] >> 4) << 4) | (rgba[i4 + 2] >> 4));
+      }
+    }
+  }
+  const flatRatio = opaqueCount > 0 ? flatCount / opaqueCount : 0;
+  const uniqueRatio = opaqueCount > 0 ? palette.size / Math.max(1, opaqueCount / 4) : 0;
 
   // Noise estimate (median absolute Laplacian approx)
   const samples: number[] = [];
   for (let y = 1; y < ph - 1; y += 2) {
     for (let x = 1; x < pw - 1; x += 2) {
       const idx = y * pw + x;
+      if (rgba[idx * 4 + 3] < 200) continue;
       const v =
         Math.abs(
           gray[idx - pw - 1] - 2 * gray[idx - pw] + gray[idx - pw + 1] -
@@ -539,6 +738,9 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
   } else if (blockiness >= 18) {
     contentType = "web_photo";
     reasons.push(`Significant 8x8 JPEG macroblocking detected (score ${Math.round(blockiness)}/100).`);
+  } else if (flatRatio > 0.62 && uniqueRatio < 0.14) {
+    contentType = "art_anime";
+    reasons.push("Large flat color regions and sparse palette suggest illustration or anime");
   } else if (sharpnessScore > 30 && noiseSigma < 2.2) {
     contentType = "photo";
     reasons.push("Clean photographic detail detected.");
@@ -633,7 +835,7 @@ async function runOnnxTiled(
   onLivePreview?: (dataUrl: string) => void
 ): Promise<{ canvas: HTMLCanvasElement; scale: number }> {
   const spec = EDGE_MODELS.find((m) => m.id === modelId) || EDGE_MODELS[0];
-  let { session: sess, ep } = await getSession(spec.id, onProgress);
+  let { session: sess, ep, ort } = await getSession(spec.id, onProgress);
   let inName = sess.inputNames[0];
   let outName = sess.outputNames[0];
   const scale = spec.scale;
@@ -681,7 +883,7 @@ async function runOnnxTiled(
       }
 
       const tensor = new ort.Tensor("float32", chw, [1, 3, pH, pW]);
-      let results: ort.InferenceSession.OnnxValueMapType;
+      let results: OrtNS.InferenceSession.OnnxValueMapType;
       try {
         results = await sess.run({ [inName]: tensor });
       } catch (err) {
@@ -792,24 +994,106 @@ function makeHeatmapDataUrl(enhanced: HTMLCanvasElement, baseline: HTMLCanvasEle
   const ctx = cv.getContext("2d")!;
   const out = ctx.createImageData(w, h);
   let sumDiff = 0;
+  let opaqueCnt = 0;
+  // Subsampled 99th-percentile adaptive gain so subtle 1x subject-only sharpening glows visibly
+  const samples: number[] = [];
+  const sampleStep = Math.max(1, Math.floor((w * h) / 16000));
+  for (let p = 0; p < w * h; p += sampleStep) {
+    const i = p * 4;
+    if (eData[i + 3] < 8) continue;
+    const d = (Math.abs(eData[i] - bData[i]) + Math.abs(eData[i + 1] - bData[i + 1]) + Math.abs(eData[i + 2] - bData[i + 2])) / (3 * 255);
+    if (d > 0.002) samples.push(d);
+  }
+  samples.sort((a, b) => a - b);
+  const p99 = samples.length ? samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.99))] : 0.1;
+  const gain = Math.min(20, Math.max(5.5, 0.72 / Math.max(0.015, p99)));
   for (let i = 0; i < eData.length; i += 4) {
+    const a = eData[i + 3];
+    if (a < 8) {
+      out.data[i] = 0;
+      out.data[i + 1] = 0;
+      out.data[i + 2] = 0;
+      out.data[i + 3] = 0;
+      continue;
+    }
     const d = (Math.abs(eData[i] - bData[i]) + Math.abs(eData[i + 1] - bData[i + 1]) + Math.abs(eData[i + 2] - bData[i + 2])) / (3 * 255);
     sumDiff += d;
-    const [r, g, b] = infernoColor(d * 5.5);
+    opaqueCnt++;
+    const [r, g, b] = infernoColor(d * gain);
     out.data[i] = r;
     out.data[i + 1] = g;
     out.data[i + 2] = b;
-    out.data[i + 3] = 255;
+    out.data[i + 3] = a;
   }
   ctx.putImageData(out, 0, 0);
-  return { url: cv.toDataURL("image/jpeg", 0.88), mad: sumDiff / Math.max(1, w * h) };
+  return { url: cv.toDataURL("image/png"), mad: sumDiff / Math.max(1, opaqueCnt) };
 }
 
-function applyPolishCanvas(
+async function computeEdgeSubjectMask(
+  srcCanvas: HTMLCanvasElement,
+  featherPx: number,
+  onProgress?: (frac: number, msg: string) => void
+): Promise<Float32Array> {
+  const { session, ort } = await getSession("subject_mask", onProgress);
+  const sz = 320;
+  const off = document.createElement("canvas");
+  off.width = sz;
+  off.height = sz;
+  const oCtx = off.getContext("2d")!;
+  oCtx.drawImage(srcCanvas, 0, 0, sz, sz);
+  const rgba = oCtx.getImageData(0, 0, sz, sz).data;
+  const chw = new Float32Array(3 * sz * sz);
+  const mean = [0.485, 0.456, 0.406];
+  const std = [0.229, 0.224, 0.225];
+  for (let i = 0; i < sz * sz; i++) {
+    const si = i * 4;
+    chw[i] = (rgba[si] / 255 - mean[0]) / std[0];
+    chw[sz * sz + i] = (rgba[si + 1] / 255 - mean[1]) / std[1];
+    chw[2 * sz * sz + i] = (rgba[si + 2] / 255 - mean[2]) / std[2];
+  }
+  const tensor = new ort.Tensor("float32", chw, [1, 3, sz, sz]);
+  const outMap = await session.run({ [session.inputNames[0]]: tensor });
+  const pred = outMap[session.outputNames[0]].data as Float32Array;
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < pred.length; i++) {
+    if (pred[i] < mn) mn = pred[i];
+    if (pred[i] > mx) mx = pred[i];
+  }
+  const rng = Math.max(1e-6, mx - mn);
+  // Render 320x320 mask into canvas and smoothly resize to target dimensions
+  const mCv = document.createElement("canvas");
+  mCv.width = sz;
+  mCv.height = sz;
+  const mCtx = mCv.getContext("2d")!;
+  const mImg = mCtx.createImageData(sz, sz);
+  for (let i = 0; i < sz * sz; i++) {
+    const v = Math.round(Math.max(0, Math.min(1, (pred[i] - mn) / rng)) * 255);
+    const o4 = i * 4;
+    mImg.data[o4] = v;
+    mImg.data[o4 + 1] = v;
+    mImg.data[o4 + 2] = v;
+    mImg.data[o4 + 3] = 255;
+  }
+  mCtx.putImageData(mImg, 0, 0);
+
+  const dst = document.createElement("canvas");
+  dst.width = srcCanvas.width;
+  dst.height = srcCanvas.height;
+  const dCtx = dst.getContext("2d")!;
+  if (featherPx > 0.5) dCtx.filter = `blur(${Math.max(0.5, featherPx * 0.45).toFixed(1)}px)`;
+  dCtx.drawImage(mCv, 0, 0, dst.width, dst.height);
+  const res = dCtx.getImageData(0, 0, dst.width, dst.height).data;
+  const mask = new Float32Array(dst.width * dst.height);
+  for (let i = 0; i < mask.length; i++) mask[i] = res[i * 4] / 255;
+  return mask;
+}
+
+async function applyPolishCanvasAsync(
   enhanced: HTMLCanvasElement,
   baseline: HTMLCanvasElement,
-  opts: PipelineOptions
-): OpticalSharpenMeta {
+  opts: PipelineOptions,
+  subjectMask?: Float32Array | null
+): Promise<OpticalSharpenMeta> {
   const w = enhanced.width;
   const h = enhanced.height;
   const ctx = enhanced.getContext("2d")!;
@@ -820,7 +1104,6 @@ function applyPolishCanvas(
   const gain = Math.abs(opts.exposure) > 0.005 ? Math.pow(2, opts.exposure) : 1;
   const cFactor = 1 + opts.contrast * 0.75;
 
-  // Color lock mean matching per channel
   let shiftR = 0, shiftG = 0, shiftB = 0;
   if (bData) {
     const n = w * h;
@@ -834,38 +1117,88 @@ function applyPolishCanvas(
     shiftB = ((bb - eb) / n) * opts.color_lock;
   }
 
-  for (let i = 0; i < d.length; i += 4) {
-    let r = (d[i] + shiftR) / 255;
-    let g = (d[i + 1] + shiftG) / 255;
-    let b = (d[i + 2] + shiftB) / 255;
-    r = ((r * gain) - 0.5) * cFactor + 0.5;
-    g = ((g * gain) - 0.5) * cFactor + 0.5;
-    b = ((b * gain) - 0.5) * cFactor + 0.5;
-    d[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
-    d[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
-    d[i + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
+  if (bData || gain !== 1 || cFactor !== 1) {
+    for (let i = 0; i < d.length; i += 4) {
+      let r = (d[i] + shiftR) / 255;
+      let g = (d[i + 1] + shiftG) / 255;
+      let b = (d[i + 2] + shiftB) / 255;
+      r = ((r * gain) - 0.5) * cFactor + 0.5;
+      g = ((g * gain) - 0.5) * cFactor + 0.5;
+      b = ((b * gain) - 0.5) * cFactor + 0.5;
+      d[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
+      d[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
+      d[i + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
+    }
   }
 
-  // RSI-verified optical sharpening & blind deconvolution pass (luminance-safe, halo-clamped)
-  const opticalMeta = applyOpticalSharpenImageData(d, w, h, opts);
+  const { data: outBytes, meta } = await runOpticalBestBackend(d, w, h, opts, subjectMask);
+  id.data.set(outBytes);
 
   if (opts.film_grain > 0.005) {
     const amp = opts.film_grain * 10.2;
-    for (let i = 0; i < d.length; i += 4) {
+    for (let i = 0; i < id.data.length; i += 4) {
       const n = (Math.random() - 0.5) * amp;
-      d[i] = Math.round(Math.max(0, Math.min(255, d[i] + n)));
-      d[i + 1] = Math.round(Math.max(0, Math.min(255, d[i + 1] + n)));
-      d[i + 2] = Math.round(Math.max(0, Math.min(255, d[i + 2] + n)));
+      id.data[i] = Math.round(Math.max(0, Math.min(255, id.data[i] + n)));
+      id.data[i + 1] = Math.round(Math.max(0, Math.min(255, id.data[i + 1] + n)));
+      id.data[i + 2] = Math.round(Math.max(0, Math.min(255, id.data[i + 2] + n)));
     }
   }
   ctx.putImageData(id, 0, 0);
-  return opticalMeta;
+  return meta;
 }
 
 function canvasToBlob(cv: HTMLCanvasElement, mime = "image/png", quality = 0.92): Promise<Blob> {
   return new Promise((resolve, reject) => {
     cv.toBlob((b) => (b ? resolve(b) : reject(new Error("Canvas encode failed"))), mime, quality);
   });
+}
+
+function preserveAlphaChannel(src: HTMLCanvasElement, dst: HTMLCanvasElement): void {
+  const w = dst.width;
+  const h = dst.height;
+  const aCv = document.createElement("canvas");
+  aCv.width = w;
+  aCv.height = h;
+  const aCtx = aCv.getContext("2d")!;
+  aCtx.imageSmoothingEnabled = true;
+  aCtx.imageSmoothingQuality = "high";
+  aCtx.drawImage(src, 0, 0, w, h);
+  const srcA = aCtx.getImageData(0, 0, w, h).data;
+  const dCtx = dst.getContext("2d")!;
+  const dstId = dCtx.getImageData(0, 0, w, h);
+  for (let i = 3; i < dstId.data.length; i += 4) {
+    dstId.data[i] = srcA[i];
+  }
+  dCtx.putImageData(dstId, 0, 0);
+}
+
+export async function runEdgeOpticalPreview(
+  imageId: string,
+  options: PipelineOptions
+): Promise<string | null> {
+  const entry = EDGE_IMAGES.get(imageId);
+  if (!entry) return null;
+  let proxy = PREVIEW_PROXY_CACHE.get(imageId);
+  if (!proxy) {
+    const img = await loadHtmlImage(entry.url);
+    proxy = imageToCanvas(img, 960);
+    PREVIEW_PROXY_CACHE.set(imageId, proxy);
+  }
+  const work = applyPreEditsCanvas(
+    proxy,
+    options.crop,
+    options.rotate_deg,
+    options.straighten_deg,
+    options.flip_h,
+    options.flip_v
+  );
+  const clone = document.createElement("canvas");
+  clone.width = work.width;
+  clone.height = work.height;
+  clone.getContext("2d")!.drawImage(work, 0, 0);
+  await applyPolishCanvasAsync(clone, work, options, null);
+  const blob = await canvasToBlob(clone, "image/png");
+  return URL.createObjectURL(blob);
 }
 
 export async function runEdgeEnhance(
@@ -879,7 +1212,15 @@ export async function runEdgeEnhance(
 
   const t0 = performance.now();
   const img = await loadHtmlImage(entry.url);
-  const rawCanvas = imageToCanvas(img, 1024);
+  const isOpticalOnly = options.model_id === "none";
+  // Full native resolution (up to 8192px) for 1x optical sharpening; safe VRAM cap for neural 2x/4x upscaling
+  const maxInSide = isOpticalOnly ? 8192 : options.scale_factor >= 4 ? 1536 : 2048;
+  const rawCanvas = imageToCanvas(img, maxInSide);
+  const notes: string[] = [];
+  if (Math.max(img.naturalWidth, img.naturalHeight) > maxInSide) {
+    notes.push(`Input clamped to ${rawCanvas.width}×${rawCanvas.height} for browser memory safety`);
+  }
+
   let work = applyPreEditsCanvas(
     rawCanvas,
     options.crop,
@@ -888,8 +1229,11 @@ export async function runEdgeEnhance(
     options.flip_h,
     options.flip_v
   );
+  const alphaRef = document.createElement("canvas");
+  alphaRef.width = work.width;
+  alphaRef.height = work.height;
+  alphaRef.getContext("2d")!.drawImage(work, 0, 0);
 
-  // Target dimensions
   let targetW = options.target_width || Math.round(work.width * options.scale_factor);
   let targetH = options.target_height || Math.round(work.height * options.scale_factor);
   if (options.target_width && !options.target_height) {
@@ -897,9 +1241,9 @@ export async function runEdgeEnhance(
   } else if (!options.target_width && options.target_height) {
     targetW = Math.round((work.width * options.target_height) / work.height);
   }
-  // Browser memory safety clamp
-  if (Math.max(targetW, targetH) > 4096) {
-    const cap = 4096 / Math.max(targetW, targetH);
+  const outCap = isOpticalOnly ? 8192 : 4096;
+  if (Math.max(targetW, targetH) > outCap) {
+    const cap = outCap / Math.max(targetW, targetH);
     targetW = Math.max(1, Math.round(targetW * cap));
     targetH = Math.max(1, Math.round(targetH * cap));
   }
@@ -917,13 +1261,19 @@ export async function runEdgeEnhance(
     work = dj.canvas;
   }
 
+  if (options.ai_deblur || options.deblur_mode === "ai") {
+    onProgress?.(0.3, "Running NAFNet neural blind deblur...");
+    const nb = await runOnnxTiled(work, "nafnet_deblur", onProgress, onLivePreview);
+    work = nb.canvas;
+    notes.push("NAFNet blind deblur applied in browser");
+  }
+
   let enhCv = work;
   if (options.model_id !== "none") {
     const sr = await runOnnxTiled(work, options.model_id, onProgress, onLivePreview);
     enhCv = sr.canvas;
   }
 
-  // Exact resize if target differs from model output
   if (enhCv.width !== targetW || enhCv.height !== targetH) {
     const rCv = document.createElement("canvas");
     rCv.width = targetW;
@@ -935,9 +1285,23 @@ export async function runEdgeEnhance(
     enhCv = rCv;
   }
 
-  onProgress?.(0.85, options.model_id === "none" ? "Running optical sharpening & deblur..." : "Computing heatmap and polish...");
-  const opticalMeta = applyPolishCanvas(enhCv, baseCv, options);
+  // Restore original alpha channel cleanly after RGB neural passes
+  if (entry.record.has_alpha) {
+    preserveAlphaChannel(alphaRef, enhCv);
+  }
 
+  let subjectMask: Float32Array | null = null;
+  if (options.subject_mask_only) {
+    onProgress?.(0.76, "Isolating foreground subject (U2-Netp)...");
+    subjectMask = await computeEdgeSubjectMask(enhCv, options.subject_feather ?? 8, onProgress);
+    notes.push("Subject-only mask applied (bokeh protected)");
+  }
+
+  onProgress?.(0.86, isOpticalOnly ? "Running WebGPU / Worker optical sharpen..." : "Computing heatmap and polish...");
+  const optOpts: PipelineOptions = options.deblur_mode === "ai" ? { ...options, deblur_mode: "off" } : options;
+  const opticalMeta = await applyPolishCanvasAsync(enhCv, baseCv, optOpts, subjectMask);
+
+  // Restore alpha once more if optical sharpen didn't touch it
   const sharpBefore = computeSharpness(baseCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
   const sharpAfter = computeSharpness(enhCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
   const gainPct = ((sharpAfter - sharpBefore) / Math.max(1e-4, sharpBefore)) * 100;
@@ -953,9 +1317,10 @@ export async function runEdgeEnhance(
   const totalMs = Math.round(performance.now() - t0);
   onProgress?.(1, `Done in ${(totalMs / 1000).toFixed(2)}s`);
 
-  const notes: string[] = [];
-  if (options.model_id === "none") {
-    notes.push(`Optical sharpening & deblur (${opticalMeta.deblurApplied}${opticalMeta.estimatedBlurRadius ? ` r=${opticalMeta.estimatedBlurRadius}` : ""}) in ${opticalMeta.elapsedMs}ms — zero model download`);
+  if (isOpticalOnly) {
+    notes.push(
+      `Optical ${opticalMeta.deblurApplied}${opticalMeta.estimatedBlurRadius ? ` r=${opticalMeta.estimatedBlurRadius}` : ""} via ${opticalMeta.backend || "cpu"} (${opticalMeta.elapsedMs}ms)`
+    );
   } else {
     notes.push(`Executed locally in browser via ${detectedEp?.toUpperCase() || "WebGPU/WASM"}`);
   }
@@ -983,6 +1348,29 @@ export async function runEdgeEnhance(
       baseline_url: baseUrl,
       heatmap_url: heatmapUrl,
     },
+  };
+}
+
+export async function runEdgeBatchZip(
+  imageIds: string[],
+  options: PipelineOptions,
+  fmt: string,
+  quality: number,
+  onProgress?: (frac: number, msg: string) => void
+): Promise<{ blob: Blob; filename: string; count: number }> {
+  const entries: ZipEntry[] = [];
+  for (let i = 0; i < imageIds.length; i++) {
+    const id = imageIds[i];
+    onProgress?.(i / Math.max(1, imageIds.length), `Batch ${i + 1}/${imageIds.length}...`);
+    const { jobId } = await runEdgeEnhance(id, options);
+    const { blob, filename } = await exportEdgeJob(jobId, fmt, quality);
+    entries.push({ name: filename, data: new Uint8Array(await blob.arrayBuffer()) });
+  }
+  onProgress?.(1, `Bundled ${entries.length} image(s) into ZIP`);
+  return {
+    blob: buildZipBlob(entries),
+    filename: `fovara_batch_${entries.length}.zip`,
+    count: entries.length,
   };
 }
 
@@ -1035,6 +1423,9 @@ export async function runEdgeArena(
         edge_masking: 0.015,
         halo_guard: 0.9,
         luminance_only: true,
+        ai_deblur: false,
+        subject_mask_only: false,
+        subject_feather: 8,
         film_grain: 0,
         exposure: 0,
         contrast: 0,

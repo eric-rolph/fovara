@@ -15,9 +15,11 @@ import {
   X,
 } from "lucide-react";
 import { getImageSrc, getThumbSrc } from "../api";
+import { t, type Lang } from "../i18n";
 import type { CropRect, EnhanceResult, ImageRecord, JobRecord, ToolMode, ViewMode } from "../types";
 
 interface ViewportCanvasProps {
+  lang?: Lang;
   image: ImageRecord | null;
   result: EnhanceResult | null;
   livePreviewUrl?: string | null;
@@ -57,6 +59,7 @@ interface ViewportCanvasProps {
 type CropHandle = "move" | "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
+  lang = "en",
   image,
   result,
   livePreviewUrl,
@@ -128,36 +131,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   useEffect(() => {
     computeFitSize();
-    setPan({ x: 0, y: 0 });
+    const raf = requestAnimationFrame(computeFitSize);
+    if (zoom <= 1.01) setPan({ x: 0, y: 0 });
     const ro = new ResizeObserver(computeFitSize);
     if (stageRef.current) ro.observe(stageRef.current);
-    const applyAspectPreset = (aspect: string) => {
-    setCropAspect(aspect);
-    if (!image || aspect === "free") return;
-    const imgRatio = image.width / Math.max(1, image.height);
-    const targetRatio =
-      aspect === "orig"
-        ? imgRatio
-        : aspect === "1:1"
-        ? 1
-        : aspect === "4:3"
-        ? 4 / 3
-        : aspect === "3:2"
-        ? 3 / 2
-        : 16 / 9;
-    let w = 0.84;
-    let h = (w * imgRatio) / targetRatio;
-    if (h > 0.88) {
-      h = 0.88;
-      w = (h * targetRatio) / imgRatio;
-    }
-    w = Math.max(0.1, Math.min(1, w));
-    h = Math.max(0.1, Math.min(1, h));
-    onCropChange({ x: (1 - w) / 2, y: (1 - h) / 2, w, h });
-  };
-
-  return () => ro.disconnect();
-  }, [computeFitSize]);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [computeFitSize, zoom]);
 
   // Space to peek original & [ / ] for brush size
   useEffect(() => {
@@ -223,9 +205,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   const origSrc = image ? getImageSrc(image) : "";
   const isRunning = activeJob?.status === "queued" || activeJob?.status === "running";
-  const enhancedSrc = isRunning && livePreviewUrl ? livePreviewUrl : result ? result.result_url : origSrc;
+  const enhancedSrc = livePreviewUrl ? livePreviewUrl : result ? result.result_url : origSrc;
   const baselineSrc = result ? result.baseline_url : origSrc;
-  const effectiveView: ViewMode = spacePeek ? "original" : isRunning && livePreviewUrl ? "enhanced" : result ? viewMode : "original";
+  const hasCompare = Boolean(result || livePreviewUrl);
+  const effectiveView: ViewMode = spacePeek ? "original" : isRunning && livePreviewUrl ? "enhanced" : hasCompare ? viewMode : "original";
 
   const handleWheel = (e: React.WheelEvent) => {
     if (!image) return;
@@ -417,9 +400,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <button
               className={`tool-btn ${toolMode === "inspect" ? "active" : ""}`}
               onClick={() => onToolModeChange("inspect")}
-              title="Pan and inspect"
+              title={t(lang, "tipInspect")}
             >
-              <MousePointer2 size={14} /> Inspect
+              <MousePointer2 size={14} /> {t(lang, "inspect")}
             </button>
             <button
               className={`tool-btn ${toolMode === "crop" ? "active" : ""}`}
@@ -431,23 +414,23 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   onToolModeChange("crop");
                 }
               }}
-              title="Crop before upscaling"
+              title={t(lang, "tipCrop")}
             >
-              <Crop size={14} /> Crop
+              <Crop size={14} /> {t(lang, "crop")}
             </button>
             <button
               className={`tool-btn ${toolMode === "paint_inpaint" ? "active" : ""}`}
               onClick={() => onToolModeChange(toolMode === "paint_inpaint" ? "inspect" : "paint_inpaint")}
-              title="Paint dust, scratches, or objects to remove with LaMa"
+              title={t(lang, "tipScratchMask")}
             >
-              <Brush size={14} /> Scratch mask
+              <Brush size={14} /> {t(lang, "scratchMask")}
             </button>
             <button
               className={`tool-btn ${toolMode === "paint_protect" ? "active" : ""}`}
               onClick={() => onToolModeChange(toolMode === "paint_protect" ? "inspect" : "paint_protect")}
-              title="Paint logos or text to protect from AI alteration"
+              title={t(lang, "tipProtectMask")}
             >
-              <Shield size={14} /> Protect mask
+              <Shield size={14} /> {t(lang, "protectMask")}
             </button>
           </div>
 
@@ -478,7 +461,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                     disabled={busyScratch}
                     title="Auto-detect film dust and scratches"
                   >
-                    <Wand2 size={14} /> {busyScratch ? "Scanning..." : "Auto detect"}
+                    <Wand2 size={14} /> {busyScratch ? t(lang, "scanning") : t(lang, "autoDetect")}
                   </button>
                 )}
                 <button className="tool-btn" onClick={clearActiveMask} title="Clear active mask">
@@ -496,8 +479,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   value={cropAspect}
                   onChange={(e) => applyAspectPreset(e.target.value)}
                 >
-                  <option value="free">Free</option>
-                  <option value="orig">Original</option>
+                  <option value="free">{t(lang, "free")}</option>
+                  <option value="orig">{t(lang, "original")}</option>
                   <option value="1:1">1:1</option>
                   <option value="4:3">4:3</option>
                   <option value="3:2">3:2</option>
@@ -527,14 +510,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   <FlipVertical size={13} />
                 </button>
                 <button className="tool-btn" style={{ padding: "0 8px", height: 28 }} onClick={() => onCropChange(null)} title="Reset crop">
-                  <X size={13} /> Reset
+                  <X size={13} /> {t(lang, "reset")}
                 </button>
               </>
             )}
 
             {toolMode === "inspect" && effectiveView === "heatmap" && (
               <>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>Heatmap</span>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "heatmap")}</span>
                 <input
                   type="range"
                   className="slider"
@@ -550,7 +533,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
             {toolMode === "inspect" && effectiveView === "loupe" && (
               <>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>Loupe</span>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "loupe")}</span>
                 <input
                   type="range"
                   className="slider"
@@ -592,19 +575,17 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           <div className="empty-stage">
             <div className="empty-dropzone">
               <Upload size={28} color="var(--accent)" />
-              <h1>Drop an image to begin</h1>
+              <h1>{t(lang, "dropTitle")}</h1>
               <p>
-                {edgeMode
-                  ? "Private in-browser WebGPU upscaling hosted on Cloudflare Workers. Your photos never leave your browser."
-                  : "Local GPU upscaling, JPEG rescue, face restoration, scratch removal, and colorization. Your files never leave this machine."}
+                {edgeMode ? t(lang, "dropSubtitleEdge") : t(lang, "dropSubtitle")}
               </p>
               <button className="primary-btn" style={{ maxWidth: 220, margin: "0 auto" }} onClick={onOpenFileDialog}>
-                Open image
+                {t(lang, "openImage")}
               </button>
               {samples.length > 0 && (
                 <>
                   <div style={{ marginTop: 22, fontSize: 12, color: "var(--ink-muted)" }}>
-                    Or load a bundled test sample
+                    {t(lang, "orSample")}
                   </div>
                   <div className="sample-strip">
                     {samples.map((s) => (
@@ -628,7 +609,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         {image && effectiveView === "side_by_side" && (
           <div className="side-by-side">
             <div className="sbs-pane">
-              <span className="pane-label">Original</span>
+              <span className="pane-label">{t(lang, "original")}</span>
               <div className="stage-plane" style={{ width: planeSize.w, height: planeSize.h, transform: stageTransform }}>
                 <img
                   src={baselineSrc}
@@ -639,7 +620,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               </div>
             </div>
             <div className="sbs-pane">
-              <span className="pane-label right">Enhanced</span>
+              <span className="pane-label right">{t(lang, "enhanced")}</span>
               <div className="stage-plane" style={{ width: planeSize.w, height: planeSize.h, transform: stageTransform }}>
                 <img
                   src={enhancedSrc}
@@ -658,7 +639,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               {/* Base layer */}
               <img
                 src={effectiveView === "original" ? origSrc : enhancedSrc}
-                alt="Preview"
+                alt={t(lang, "altPreview")}
                 className="stage-img"
                 style={{
                   width: planeSize.w,
@@ -669,11 +650,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               />
 
               {/* Split wipe layer */}
-              {effectiveView === "split" && result && (
+              {effectiveView === "split" && hasCompare && (
                 <>
                   <img
                     src={baselineSrc}
-                    alt="Original baseline"
+                    alt={t(lang, "altOrigBaseline")}
                     className="stage-img"
                     style={{
                       position: "absolute",
@@ -703,7 +684,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               {effectiveView === "heatmap" && result && (
                 <img
                   src={result.heatmap_url}
-                  alt="Difference heatmap"
+                  alt={t(lang, "altDiffHeatmap")}
                   className="stage-img"
                   style={{
                     position: "absolute",
@@ -823,13 +804,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   }}
                 />
                 <div className="loupe-divider" />
-                <span className="loupe-tag l">Before</span>
-                <span className="loupe-tag r">After</span>
+                <span className="loupe-tag l">{t(lang, "before")}</span>
+                <span className="loupe-tag r">{t(lang, "after")}</span>
               </div>
             )}
 
             {/* Peek label */}
-            {spacePeek && <span className="pane-label">Original (hold Space)</span>}
+            {spacePeek && <span className="pane-label">{t(lang, "peekHoldSpace")}</span>}
           </div>
         )}
 
@@ -840,7 +821,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               <span>{activeJob.message}</span>
               <span className="tabular">{Math.round(activeJob.progress * 100)}%</span>
               <button className="link-btn" style={{ color: "var(--danger)" }} onClick={onCancelJob}>
-                Cancel
+                {t(lang, "cancel")}
               </button>
             </div>
             <div className="progress-track">

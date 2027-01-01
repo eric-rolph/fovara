@@ -2,8 +2,8 @@
 
 Local, private, GPU-accelerated AI image upscaling, restoration, diagnostics, and multi-model comparison studio. Runs in **two modes** using the exact same UI with zero accounts, subscriptions, or cloud photo uploads:
 
-- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — static SPA + streaming CORS model proxy (`5.05 KiB` Worker) running ONNX super-resolution and zero-download 1× optical sharpening/deblurring directly on the visitor's own machine (top 50% production laptops via WebGPU/WASM). Photos never leave the browser.
-- **Hybrid Local Workstation Bridge (`http://127.0.0.1:8765`):** Connects the hosted Cloudflare Workers UI directly to a local workstation (`fovara serve --port 8765`) via Chrome Private Network Access (PNA) when you want top-25% workstation power: RTX/CUDA speed (`0.54 s` for 4x), 40 Spandrel architectures, custom `.pth`/`.safetensors` models, GFPGAN face restoration, LaMa scratch removal, SIGGRAPH17 colorization, HEIC, 16-bit exports, and FFmpeg video upscaling.
+- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — static SPA (`COOP: same-origin` / `COEP: credentialless`, `crossOriginIsolated`) + streaming CORS model proxy (`5.77 KiB` Worker) with lazy-loaded `onnxruntime-web` (`368 kB` initial JS / `115 kB` gzip; `0` `.wasm`/`.onnx` bytes fetched at boot), full-resolution 1× WebGPU WGSL compute shaders with off-main-thread Web Worker fallback, end-to-end alpha preservation, live slider preview, `U²-Netp` subject-only bokeh protection, and client-side batch ZIP export.
+- **Hybrid Local Workstation Bridge (`http://127.0.0.1:8765`):** Connects the hosted Cloudflare Workers UI directly to a local workstation (`fovara bridge --port 8765` or `.\launch-bridge.ps1`) via Chrome Private Network Access (PNA) with automatic `Browser → Local` image handoff when you want top-25% workstation power: RTX/CUDA speed (`0.44 s` on `2048×1365` RGBA), 40 Spandrel architectures, `NAFNet` neural blind deblur, `U²-Netp` subject masking, Camera RAW (`rawpy`), true 16-bit RGB PNG/TIFF I/O, GFPGAN face restoration, LaMa scratch removal, SIGGRAPH17 colorization, HEIC, and FFmpeg video upscaling.
 
 ## Features
 
@@ -29,8 +29,9 @@ Local, private, GPU-accelerated AI image upscaling, restoration, diagnostics, an
   - Built-in **English / Simplified Chinese (`EN / 中文`)** interface toggle.
 - **Restoration & Integrity:**
   - Real-ESRGAN General v3 continuous WDN denoise interpolation, De-JPEG (`1xDeJPG RealPLKSR` / `FBCNN`), blind denoising (`SCUNet`), FFHQ-aligned face restoration (`GFPGAN v1.4`), monochrome colorization (`SIGGRAPH17`, preserving native CIE Lab luminance), Lab color-shift lock, adaptive sharpening, film grain, presets, and batch filmstrip export.
-  - **Pinned SHA-256 verification** on curated model downloads, free disk-space pre-checks, and explicit license-terms notice gate for non-commercial datasets (`GFPGAN`).
-  - **HEIC/HEIF support** (`pillow-heif`) out of the box locally.
+  - **Pinned SHA-256 verification** on curated model downloads (including `NAFNet-GoPro-width32.pth` and `u2netp.onnx`), free disk-space pre-checks, and explicit license-terms notice gate for non-commercial datasets (`GFPGAN`).
+  - **Camera RAW & True 16-bit RGB:** `rawpy` (`.DNG`, `.CR2`, `.CR3`, `.NEF`, `.ARW`, `.RAF`, `.ORF`, `.RW2`, `.PEF`, `.SRW`), true 16-bit RGB/RGBA PNG and TIFF loading (`tifffile` / OpenCV `IMREAD_UNCHANGED`), 16-bit PNG & TIFF export, plus **HEIC/HEIF** (`pillow-heif`).
+  - **Neural Blind Deblur & Subject-Only Masking:** Optional `NAFNet GoPro w32` (MIT, `+6.11 dB` on motion blur) and `U²-Netp` salient-subject masking (Apache-2.0, protects portrait bokeh backgrounds) in both Local PyTorch/ONNX and Browser WebGPU/WASM modes.
 - **Custom Drop-In Models:** Import any Spandrel-compatible `.pth` or `.safetensors` checkpoint (`HAT`, `DAT`, `SPAN`, `RealPLKSR`, `SwinIR`, `ESRGAN`) directly from Model Manager or CLI.
 - **Safe Atomic Exports:** PNG (8/16-bit), JPEG, WebP, and TIFF (LZW) with optional EXIF, ICC profile, and original timestamp preservation. Originals are never overwritten.
 - **Video Upscaling CLI:** Frame extraction, GPU batch upscaling, and H.264 remux via FFmpeg while preserving original audio and framerate.
@@ -143,6 +144,11 @@ Measured against the bundled `480x320` compressed landscape sample scaled 4x to 
 | `general` 4x (end-to-end web UI) | `0.42 s` | Sharpness gain `+2258.7%` |
 | `dejpeg` + `general` 4x + color lock + polish | `536.0 ms` | `upscale` stage `28.7 ms`, `+3574.1%` sharpness |
 | `Pro Optical Sharpen 1x` (browser, zero download) | `1.23 s` | `+634.7%` sharpness on `480×320` live QA |
+| `Pro Optical Sharpen 1x` (browser `2048×1365` RGBA) | `1.26 s` | `+268.0%` sharpness, full native res, alpha intact |
+| `Subject-Only Sharpen 1x` (browser `2048×1365` RGBA) | `1.39 s` | `+54.0%` subject gain, `U²-Netp` bokeh protected |
+| `Local Bridge 1x` (RTX 5090 CUDA, `2048×1365` RGBA) | `0.44 s` | `+382.6%` sharpness over Chrome PNA |
+| `NAFNet GoPro w32` neural blind deblur | — | `37.08 → 43.19 dB` (`+6.11 dB`) |
+| `12 MP (4000×3000)` optical sharpen + Wiener (CPU) | `1.98–2.32 s` | Full native resolution, zero GPU required |
 | Arena 4-model comparison (`2x`–`4x`) | `~2.1 s` total | `general` 328 ms, `web_photo` 428 ms, `art` 250 ms |
 
 Engine verification checks:

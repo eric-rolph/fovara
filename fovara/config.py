@@ -154,6 +154,7 @@ class HardwareInfo:
     disk_free_gb: float
     available_devices: list[dict[str, str]]
     heif_available: bool
+    raw_available: bool
     kandinsky_available: bool
 
     def to_dict(self) -> dict[str, Any]:
@@ -196,6 +197,12 @@ def get_hardware_info() -> HardwareInfo:
         heif_ok = False
 
     try:
+        import rawpy  # noqa: F401
+        raw_ok = True
+    except Exception:
+        raw_ok = False
+
+    try:
         import kandinsky_image_sr  # noqa: F401
         kand_ok = True
     except Exception:
@@ -219,5 +226,6 @@ def get_hardware_info() -> HardwareInfo:
         disk_free_gb=disk_free_gb,
         available_devices=list_available_devices(),
         heif_available=heif_ok,
+        raw_available=raw_ok,
         kandinsky_available=kand_ok,
     )

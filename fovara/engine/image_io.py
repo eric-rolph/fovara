@@ -17,7 +17,43 @@ except Exception:
     pass
 
 
-SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".heic", ".heif"}
+RAW_IMAGE_EXTS = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw"}
+SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".heic", ".heif"} | RAW_IMAGE_EXTS
+
+
+def is_raw_available() -> bool:
+    try:
+        import rawpy  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _apply_exif_orientation_array(arr: np.ndarray, exif_bytes: bytes | None) -> np.ndarray:
+    if not exif_bytes:
+        return arr
+    try:
+        import piexif
+
+        data = piexif.load(exif_bytes)
+        ori = data.get("0th", {}).get(piexif.ImageIFD.Orientation, 1)
+        if ori == 3:
+            return np.ascontiguousarray(np.rot90(arr, 2))
+        if ori == 6:
+            return np.ascontiguousarray(np.rot90(arr, 3))
+        if ori == 8:
+            return np.ascontiguousarray(np.rot90(arr, 1))
+        if ori == 2:
+            return np.ascontiguousarray(arr[:, ::-1, ...])
+        if ori == 4:
+            return np.ascontiguousarray(arr[::-1, :, ...])
+        if ori == 5:
+            return np.ascontiguousarray(np.rot90(arr[:, ::-1, ...], 1))
+        if ori == 7:
+            return np.ascontiguousarray(np.rot90(arr[:, ::-1, ...], 3))
+    except Exception:
+        pass
+    return arr
 
 
 @dataclass
@@ -38,6 +74,101 @@ def load_image(path: str | Path) -> LoadedImage:
     if not p.is_file():
         raise FileNotFoundError(f"Image not found: {p}")
     mtime = p.stat().st_mtime
+    ext = p.suffix.lower()
+
+    # Camera RAW decoding via LibRaw (rawpy) at full 16-bit precision
+    if ext in RAW_IMAGE_EXTS:
+        if not is_raw_available():
+            raise RuntimeError(f"Camera RAW format '{ext}' requires rawpy (`pip install rawpy`).")
+        import rawpy
+
+        with rawpy.imread(str(p)) as raw:
+            rgb_u16 = raw.postprocess(output_bps=16, use_camera_wb=True, no_auto_bright=False)
+        rgb = np.ascontiguousarray(rgb_u16.astype(np.float32) / 65535.0, dtype=np.float32)
+        return LoadedImage(
+            rgb=rgb,
+            alpha=None,
+            exif_bytes=None,
+            icc_profile=None,
+            original_format=ext.lstrip(".").upper(),
+            original_mtime=mtime,
+            width=int(rgb.shape[1]),
+            height=int(rgb.shape[0]),
+            bit_depth=16,
+        )
+
+    # Preserve true 16-bit RGB/RGBA TIFF & PNG instead of letting Pillow downsample to 8-bit
+    if ext in (".tif", ".tiff"):
+        try:
+            import tifffile
+
+            t_arr = tifffile.imread(str(p))
+            if t_arr.dtype == np.uint16:
+                with Image.open(p) as meta_img:
+                    orig_fmt = meta_img.format or "TIFF"
+                    icc = meta_img.info.get("icc_profile")
+                    exif_bytes = meta_img.info.get("exif")
+                arr = _apply_exif_orientation_array(t_arr, exif_bytes)
+                if arr.ndim == 2:
+                    g = np.clip(arr.astype(np.float32) / 65535.0, 0.0, 1.0)
+                    rgb = np.stack([g, g, g], axis=-1)
+                    alpha = None
+                elif arr.ndim == 3 and arr.shape[2] >= 4:
+                    f = np.clip(arr.astype(np.float32) / 65535.0, 0.0, 1.0)
+                    rgb = f[..., :3]
+                    alpha = f[..., 3]
+                else:
+                    rgb = np.clip(arr[..., :3].astype(np.float32) / 65535.0, 0.0, 1.0)
+                    alpha = None
+                return LoadedImage(
+                    rgb=np.ascontiguousarray(rgb, dtype=np.float32),
+                    alpha=np.ascontiguousarray(alpha, dtype=np.float32) if alpha is not None else None,
+                    exif_bytes=exif_bytes,
+                    icc_profile=icc,
+                    original_format=orig_fmt,
+                    original_mtime=mtime,
+                    width=int(rgb.shape[1]),
+                    height=int(rgb.shape[0]),
+                    bit_depth=16,
+                )
+        except Exception:
+            pass
+
+    if ext == ".png":
+        try:
+            import cv2
+
+            c_arr = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+            if c_arr is not None and c_arr.dtype == np.uint16:
+                with Image.open(p) as meta_img:
+                    orig_fmt = meta_img.format or "PNG"
+                    icc = meta_img.info.get("icc_profile")
+                    exif_bytes = meta_img.info.get("exif")
+                arr = _apply_exif_orientation_array(c_arr, exif_bytes)
+                if arr.ndim == 2:
+                    g = np.clip(arr.astype(np.float32) / 65535.0, 0.0, 1.0)
+                    rgb = np.stack([g, g, g], axis=-1)
+                    alpha = None
+                elif arr.ndim == 3 and arr.shape[2] == 4:
+                    bgra = arr.astype(np.float32) / 65535.0
+                    rgb = np.clip(bgra[..., [2, 1, 0]], 0.0, 1.0)
+                    alpha = np.clip(bgra[..., 3], 0.0, 1.0)
+                else:
+                    rgb = np.clip(arr[..., [2, 1, 0]].astype(np.float32) / 65535.0, 0.0, 1.0)
+                    alpha = None
+                return LoadedImage(
+                    rgb=np.ascontiguousarray(rgb, dtype=np.float32),
+                    alpha=np.ascontiguousarray(alpha, dtype=np.float32) if alpha is not None else None,
+                    exif_bytes=exif_bytes,
+                    icc_profile=icc,
+                    original_format=orig_fmt,
+                    original_mtime=mtime,
+                    width=int(rgb.shape[1]),
+                    height=int(rgb.shape[0]),
+                    bit_depth=16,
+                )
+        except Exception:
+            pass
 
     with Image.open(p) as raw:
         orig_fmt = raw.format
@@ -145,6 +276,7 @@ def save_image(
         "webp": ".webp",
         "tif": ".tiff",
         "tiff": ".tiff",
+        "tiff16": ".tiff",
     }
     if fmt_l not in ext_map:
         raise ValueError(f"Unsupported export format: {fmt}")
@@ -193,6 +325,16 @@ def save_image(
             if clean_exif:
                 save_kwargs["exif"] = clean_exif
             img.save(tmp_path, format="WEBP", **save_kwargs)
+        elif fmt_l == "tiff16":
+            import tifffile
+
+            rgb_u16 = np.clip(np.rint(rgb * 65535.0), 0, 65535).astype(np.uint16)
+            if alpha is not None:
+                a_u16 = np.clip(np.rint(alpha * 65535.0), 0, 65535).astype(np.uint16)
+                out_arr = np.dstack([rgb_u16, a_u16])
+            else:
+                out_arr = rgb_u16
+            tifffile.imwrite(str(tmp_path), out_arr, compression="zlib", photometric="rgb")
         elif fmt_l in ("tif", "tiff"):
             img = array_to_pil(rgb, alpha)
             save_kwargs["compression"] = "tiff_lzw"

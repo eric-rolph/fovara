@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X, Download, Trash2, Upload, ShieldCheck, HardDrive } from "lucide-react";
 import { api, isEdgeMode } from "../api";
+import { t, translateModelDesc, translateModelName, type Lang } from "../i18n";
 import type { JobRecord, ModelInfo } from "../types";
 
 interface ModelManagerModalProps {
+  lang?: Lang;
   models: ModelInfo[];
   diskFreeGb?: number;
   onRefresh: () => void;
@@ -12,6 +14,7 @@ interface ModelManagerModalProps {
 }
 
 export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
+  lang = "en",
   models,
   diskFreeGb,
   onRefresh,
@@ -87,18 +90,18 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label="Model manager" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" role="dialog" aria-modal="true" aria-label={t(lang, "modelManager")} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-            <h2>Model manager</h2>
+            <h2>{t(lang, "modelManager")}</h2>
             {!edge && typeof diskFreeGb === "number" && diskFreeGb > 0 && (
               <span className="tabular" style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
-                <HardDrive size={13} /> {diskFreeGb.toFixed(1)} GB free
+                <HardDrive size={13} /> {diskFreeGb.toFixed(1)} {t(lang, "mmFreeDisk")}
               </span>
             )}
             {edge && (
               <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                Browser Cache API (ONNX WebGPU / WASM)
+                {t(lang, "mmBrowserCacheLabel")}
               </span>
             )}
           </div>
@@ -117,34 +120,32 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
                   }}
                 />
                 <button className="tool-btn" onClick={() => fileRef.current?.click()} disabled={importing}>
-                  <Upload size={14} /> {importing ? "Validating..." : "Import custom model"}
+                  <Upload size={14} /> {importing ? t(lang, "mmValidating") : t(lang, "mmImportCustom")}
                 </button>
               </>
             )}
-            <button className="tool-btn tool-btn-quiet" aria-label="Close" onClick={onClose}>
+            <button className="tool-btn tool-btn-quiet" aria-label={t(lang, "ariaClose")} onClick={onClose}>
               <X size={16} />
             </button>
           </div>
         </div>
         <div className="modal-body">
           <p style={{ margin: "0 0 12px", color: "var(--ink-secondary)", fontSize: 13 }}>
-            {edge
-              ? "Models download directly into your browser cache on first use and run on your own GPU via WebGPU (falling back to WASM when needed)."
-              : "Drop in any Spandrel-compatible .pth or .safetensors checkpoint (HAT, DAT, SPAN, RealPLKSR, SwinIR, ESRGAN) or manage verified built-in weights below."}
+            {edge ? t(lang, "mmDescEdge") : t(lang, "mmDescLocal")}
           </p>
 
           {pendingTerms && (
             <div className="terms-banner">
               <strong style={{ display: "block", marginBottom: 4 }}>
-                License notice: {pendingTerms.name}
+                {t(lang, "termsRequired")}: {translateModelName(lang, pendingTerms.id, pendingTerms.name)}
               </strong>
               <p style={{ margin: "0 0 10px", fontSize: 12.5 }}>{pendingTerms.terms_notice}</p>
               <div style={{ display: "flex", gap: 8 }}>
                 <button className="tool-btn active" onClick={() => executeDownload(pendingTerms.id)}>
-                  Accept & download
+                  {t(lang, "acceptAndDownload")}
                 </button>
                 <button className="tool-btn" onClick={() => setPendingTerms(null)}>
-                  Cancel
+                  {t(lang, "cancel")}
                 </button>
               </div>
             </div>
@@ -159,12 +160,12 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
           <table className="model-table">
             <thead>
               <tr>
-                <th>Model</th>
-                <th>Architecture</th>
-                <th>Scale</th>
-                <th>Size</th>
-                <th>License</th>
-                <th style={{ textAlign: "right" }}>Action</th>
+                <th>{t(lang, "mmColModel")}</th>
+                <th>{t(lang, "mmColArch")}</th>
+                <th>{t(lang, "mmColScale")}</th>
+                <th>{t(lang, "mmColSize")}</th>
+                <th>{t(lang, "mmColLicense")}</th>
+                <th style={{ textAlign: "right" }}>{t(lang, "mmColAction")}</th>
               </tr>
             </thead>
             <tbody>
@@ -178,19 +179,19 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
                     <tr key={m.id}>
                       <td>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--ink-primary)" }}>
-                          {m.name}
+                          {translateModelName(lang, m.id, m.name)}
                           {m.sha256_pinned && (
-                            <span title="SHA-256 pinned & verified" style={{ display: "inline-flex", color: "var(--success)" }}>
+                            <span title={t(lang, "shaVerified")} style={{ display: "inline-flex", color: "var(--success)" }}>
                               <ShieldCheck size={13} />
                             </span>
                           )}
                         </div>
-                        <div style={{ color: "var(--ink-muted)", maxWidth: 360 }}>{m.description}</div>
+                        <div style={{ color: "var(--ink-muted)", maxWidth: 360 }}>{translateModelDesc(lang, m.id, m.description)}</div>
                       </td>
                       <td>{m.arch}</td>
                       <td className="tabular">{m.scale}×</td>
-                      <td className="tabular">{m.size_mb > 0 ? `${m.size_mb.toFixed(1)} MB` : "Optional"}</td>
-                      <td style={{ color: "var(--ink-secondary)" }}>{m.license}</td>
+                      <td className="tabular">{m.size_mb > 0 ? `${m.size_mb.toFixed(1)} MB` : t(lang, "mmOptional")}</td>
+                      <td style={{ color: "var(--ink-secondary)" }}>{lang === "zh" ? m.license.replace("(code)", "(代码)") : m.license}</td>
                       <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                         {edge ? (
                           edgeDlMsg[m.id] ? (
@@ -198,12 +199,12 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
                               {edgeDlMsg[m.id]}
                             </span>
                           ) : isCachedEdge ? (
-                            <button className="tool-btn" onClick={() => handleRemove(m.id)} title="Evict from browser cache">
-                              <Trash2 size={13} /> Cached
+                            <button className="tool-btn" onClick={() => handleRemove(m.id)} title={t(lang, "mmEvictCache")}>
+                              <Trash2 size={13} /> {t(lang, "mmCached")}
                             </button>
                           ) : (
                             <button className="tool-btn active" onClick={() => handleDownloadClick(m)}>
-                              <Download size={13} /> Pre-cache
+                              <Download size={13} /> {t(lang, "mmPreCache")}
                             </button>
                           )
                         ) : isDownloading ? (
@@ -211,16 +212,16 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
                             {Math.round((dl.progress || 0) * 100)}%
                           </span>
                         ) : m.installed ? (
-                          <button className="tool-btn" onClick={() => handleRemove(m.id)} title="Remove weights">
-                            <Trash2 size={13} /> Installed
+                          <button className="tool-btn" onClick={() => handleRemove(m.id)} title={t(lang, "mmRemoveWeights")}>
+                            <Trash2 size={13} /> {t(lang, "mmInstalled")}
                           </button>
                         ) : m.backend === "kandinsky" ? (
                           <span style={{ color: "var(--ink-muted)", fontSize: 12 }}>
-                            Requires pip package
+                            {t(lang, "mmRequiresPip")}
                           </span>
                         ) : (
                           <button className="tool-btn active" onClick={() => handleDownloadClick(m)}>
-                            <Download size={13} /> Download
+                            <Download size={13} /> {t(lang, "mmDownload")}
                           </button>
                         )}
                       </td>

@@ -178,6 +178,17 @@ def _cmd_system(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_bridge(args: argparse.Namespace) -> int:
+    import uvicorn
+    print("")
+    print("  Fovara Local Workstation Bridge")
+    print(f"  Listening on: http://{args.host}:{args.port}")
+    print("  Hosted UI:    https://fovara.ericrolph.workers.dev (click 'Local' in topbar)")
+    print("")
+    uvicorn.run("fovara.server:app", host=args.host, port=args.port, reload=False, log_level="warning")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fovara", description="Local GPU AI image upscaling & restoration studio")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -187,6 +198,11 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.add_argument("--open", action="store_true")
     p_srv.set_defaults(func=_cmd_serve)
+
+    p_br = sub.add_parser("bridge", help="Run local workstation bridge for https://fovara.ericrolph.workers.dev")
+    p_br.add_argument("--host", default="127.0.0.1")
+    p_br.add_argument("--port", type=int, default=8765)
+    p_br.set_defaults(func=_cmd_bridge)
 
     p_sys = sub.add_parser("system", help="Show GPU and runtime info")
     p_sys.set_defaults(func=_cmd_system)
@@ -210,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--colorize", action="store_true")
     p_up.add_argument("--color-lock", type=float)
     p_up.add_argument("--sharpen", type=float)
-    p_up.add_argument("--format", default="png", choices=["png", "png16", "jpg", "webp", "tiff"])
+    p_up.add_argument("--format", default="png", choices=["png", "png16", "jpg", "webp", "tiff", "tiff16"])
     p_up.add_argument("--quality", type=int, default=92)
     p_up.add_argument("--strip-exif", action="store_true")
     p_up.add_argument("--preserve-date", action="store_true")

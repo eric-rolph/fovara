@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from ..models_registry import is_model_installed
+from .blind_deblur import estimate_blur_profile
 from .face_restore import detect_faces
 
 
@@ -23,6 +24,7 @@ class ImageDiagnostics:
     content_type: str  # "photo" | "web_photo" | "art_anime" | "text_ui" | "scanned_vintage"
     faces: list[dict[str, Any]]
     scratch_score: float  # 0..100
+    blur_profile: dict[str, Any]
     recommended_pipeline: dict[str, Any]
     reasons: list[str]
 
@@ -169,6 +171,7 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
     scratch_score = _estimate_scratch_score(gray)
     is_gray = _detect_grayscale(proxy)
     content_type, reasons = _classify_content(proxy, gray, is_gray, blockiness, sharpness, scratch_score)
+    blur_profile = estimate_blur_profile(proxy)
 
     # Detect faces on original proxy (RGB uint8)
     raw_faces = detect_faces(proxy)
@@ -225,6 +228,23 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         reasons.append("High-contrast dust/scratch spikes detected — auto LaMa repair recommended")
     if colorize:
         reasons.append("Optional B&W colorization available")
+    if blur_profile["blur_type"] == "motion":
+        reasons.append(
+            f"Directional motion blur detected ({blur_profile['motion_angle_deg']:+.0f} deg, ~{blur_profile['motion_length_px']:.0f} px)"
+        )
+    elif blur_profile["blur_type"] == "defocus":
+        reasons.append(f"Lens defocus softness detected (est. r={blur_profile['defocus_radius']:.1f})")
+
+    rec_deblur_mode = "off"
+    rec_deblur_radius = 1.4
+    rec_deblur_angle = 0.0
+    if blur_profile["blur_type"] == "motion":
+        rec_deblur_mode = "motion"
+        rec_deblur_radius = float(blur_profile["motion_length_px"])
+        rec_deblur_angle = float(blur_profile["motion_angle_deg"])
+    elif blur_profile["blur_type"] == "defocus":
+        rec_deblur_mode = "defocus"
+        rec_deblur_radius = float(blur_profile["defocus_radius"])
 
     rec = {
         "model_id": rec_model,
@@ -239,6 +259,9 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         "colorize": colorize,
         "colorize_vibrance": 1.0,
         "color_lock": 0.45 if not is_gray and content_type in ("photo", "web_photo") else 0.0,
+        "deblur_mode": rec_deblur_mode,
+        "deblur_radius": rec_deblur_radius,
+        "deblur_angle": rec_deblur_angle,
         "sharpen_amount": 0.18 if sharpness < 35.0 else 0.08,
     }
 
@@ -254,6 +277,7 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         content_type=content_type,
         faces=faces,
         scratch_score=round(scratch_score, 1),
+        blur_profile=blur_profile,
         recommended_pipeline=rec,
         reasons=reasons,
     )

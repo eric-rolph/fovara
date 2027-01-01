@@ -400,6 +400,29 @@ def api_auto_scratch_mask(image_id: str, req: AutoScratchRequest) -> dict[str, A
     }
 
 
+@app.post("/api/images/{image_id}/subject-mask")
+def api_subject_mask(image_id: str, feather_px: float = 8.0) -> dict[str, Any]:
+    from .engine.subject_mask import compute_subject_mask
+
+    info = IMAGES.get(image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if not is_model_installed("subject_mask"):
+        raise HTTPException(status_code=409, detail="subject_mask (U2-Netp) is not installed")
+    loaded = load_image(info["path"])
+    mask = compute_subject_mask(loaded.rgb, feather_px=feather_px)
+    coverage = float(np.mean(mask > 0.5) * 100.0)
+    buf = io.BytesIO()
+    Image.fromarray(np.clip(mask * 255.0, 0, 255).astype(np.uint8), mode="L").save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {
+        "mask_data_url": f"data:image/png;base64,{b64}",
+        "coverage_pct": round(coverage, 1),
+        "width": int(mask.shape[1]),
+        "height": int(mask.shape[0]),
+    }
+
+
 @app.post("/api/enhance")
 def api_enhance(req: EnhanceRequest) -> dict[str, Any]:
     info = IMAGES.get(req.image_id)
@@ -440,12 +463,12 @@ def api_enhance(req: EnhanceRequest) -> dict[str, Any]:
         cdir = get_cache_dir()
         res_path = cdir / f"{job.id}_result.png"
         base_path = cdir / f"{job.id}_baseline.png"
-        heat_path = cdir / f"{job.id}_heatmap.jpg"
+        heat_path = cdir / f"{job.id}_heatmap.png"
 
         save_image(res.rgb, res_path, alpha=res.alpha, fmt="png", allow_overwrite=True)
-        save_image(res.baseline_rgb, base_path, alpha=None, fmt="png", allow_overwrite=True)
-        heat_pil = array_to_pil(res.heatmap_rgb, None)
-        heat_pil.save(heat_path, format="JPEG", quality=88)
+        save_image(res.baseline_rgb, base_path, alpha=res.alpha, fmt="png", allow_overwrite=True)
+        heat_pil = array_to_pil(res.heatmap_rgb, res.alpha)
+        heat_pil.save(heat_path, format="PNG")
 
         ARTIFACTS[job.id] = {
             "image_id": req.image_id,
@@ -649,7 +672,7 @@ def api_job_heatmap(job_id: str):
     art = ARTIFACTS.get(job_id)
     if not art or not Path(art["heatmap_path"]).is_file():
         raise HTTPException(status_code=404, detail="Heatmap not found")
-    return FileResponse(art["heatmap_path"], media_type="image/jpeg")
+    return FileResponse(art["heatmap_path"], media_type="image/png")
 
 
 @app.get("/api/jobs/{job_id}/arena/{slot}")
