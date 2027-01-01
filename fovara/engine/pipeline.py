@@ -53,10 +53,19 @@ class PipelineOptions:
     straighten_deg: float = 0.0
     flip_h: bool = False
     flip_v: bool = False
-    # Post-processing polish
+    # Post-processing polish & optical sharpening
     color_lock: float = 0.0
     sharpen_amount: float = 0.0
     sharpen_radius: float = 1.1
+    deblur_mode: str = "off"
+    deblur_radius: float = 1.4
+    deblur_angle: float = 0.0
+    deblur_iterations: int = 8
+    micro_detail: float = 0.0
+    clarity: float = 0.0
+    edge_masking: float = 0.0
+    halo_guard: float = 0.0
+    luminance_only: bool = True
     film_grain: float = 0.0
     exposure: float = 0.0
     contrast: float = 0.0
@@ -298,6 +307,15 @@ def run_pipeline(
         work,
         sharpen_amount=options.sharpen_amount,
         sharpen_radius=options.sharpen_radius,
+        deblur_mode=options.deblur_mode,
+        deblur_radius=options.deblur_radius,
+        deblur_angle=options.deblur_angle,
+        deblur_iterations=options.deblur_iterations,
+        micro_detail=options.micro_detail,
+        clarity=options.clarity,
+        edge_masking=options.edge_masking,
+        halo_guard=options.halo_guard,
+        luminance_only=options.luminance_only,
         film_grain=options.film_grain,
         exposure=options.exposure,
         contrast=options.contrast,

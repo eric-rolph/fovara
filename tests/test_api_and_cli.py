@@ -38,7 +38,29 @@ def test_api_end_to_end():
 
         r_pre = client.get("/api/presets")
         assert r_pre.status_code == 200
-        assert len(r_pre.json()["presets"]) >= 7
+        pre_names = [p["name"] for p in r_pre.json()["presets"]]
+        assert len(pre_names) >= 9
+        assert "Pro Optical Sharpen 1x (Zero Halo)" in pre_names
+
+        # Hybrid Cloudflare -> Local Workstation bridge ping + Chrome PNA preflight
+        r_ping = client.get(
+            "/api/bridge/ping",
+            headers={"Origin": "https://fovara.ericrolph.workers.dev"},
+        )
+        assert r_ping.status_code == 200
+        assert r_ping.json().get("ok") is True
+        assert r_ping.headers.get("access-control-allow-private-network") == "true"
+
+        r_opt = client.options(
+            "/api/bridge/ping",
+            headers={
+                "Origin": "https://fovara.ericrolph.workers.dev",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        assert r_opt.status_code in (200, 204)
+        assert r_opt.headers.get("access-control-allow-private-network") == "true"
 
         r_sam = client.get("/api/samples")
         assert r_sam.status_code == 200

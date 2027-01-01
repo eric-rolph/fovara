@@ -42,23 +42,170 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+const BRIDGE_URL_KEY = "fovara-bridge-url-v1";
+const DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765";
+
+export interface BridgePingResult {
+  ok: boolean;
+  app?: string;
+  gpu_name?: string;
+  device?: string;
+  model_count?: number;
+  vram_total_mb?: number;
+}
+
+export interface BridgeState {
+  hostedOnEdge: boolean;
+  active: boolean;
+  online: boolean;
+  url: string;
+  info: BridgePingResult | null;
+}
+
+let hostedOnEdge = false;
 let edgeMode = false;
+let bridgeActive = false;
+let bridgeOnline = false;
+let bridgeInfo: BridgePingResult | null = null;
+let bridgeUrl = (() => {
+  try {
+    return (localStorage.getItem(BRIDGE_URL_KEY) || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  } catch {
+    return DEFAULT_BRIDGE_URL;
+  }
+})();
 
 export function isEdgeMode(): boolean {
   return edgeMode;
 }
 
+export function getBridgeState(): BridgeState {
+  return {
+    hostedOnEdge,
+    active: bridgeActive,
+    online: bridgeOnline,
+    url: bridgeUrl,
+    info: bridgeInfo,
+  };
+}
+
+export function getApiBase(): string {
+  return bridgeActive ? bridgeUrl : "";
+}
+
+export function getWsUrl(): string {
+  if (bridgeActive) {
+    const u = new URL(bridgeUrl);
+    const proto = u.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${u.host}/ws`;
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/ws`;
+}
+
+export function resolveApiUrl(url: string): string {
+  if (!url) return url;
+  if (/^(https?:|data:|blob:)/i.test(url)) return url;
+  if (bridgeActive && url.startsWith("/")) return `${bridgeUrl}${url}`;
+  return url;
+}
+
+export function resolveEnhanceResultUrls(res: EnhanceResult): EnhanceResult {
+  if (!bridgeActive) return res;
+  return {
+    ...res,
+    result_url: resolveApiUrl(res.result_url),
+    baseline_url: resolveApiUrl(res.baseline_url),
+    heatmap_url: resolveApiUrl(res.heatmap_url),
+  };
+}
+
+export async function probeLocalBridge(customUrl?: string): Promise<BridgePingResult | null> {
+  const target = (customUrl ?? bridgeUrl).replace(/\/+$/, "");
+  if (customUrl) {
+    bridgeUrl = target;
+    try {
+      localStorage.setItem(BRIDGE_URL_KEY, target);
+    } catch {
+      // ignore storage errors
+    }
+  }
+  try {
+    const res = await fetch(`${target}/api/bridge/ping`, {
+      signal: AbortSignal.timeout(1200),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as BridgePingResult;
+    if (data && (data.ok || data.app === "fovara" || data.gpu_name || data.device)) {
+      bridgeOnline = true;
+      bridgeInfo = data;
+      return data;
+    }
+    bridgeOnline = false;
+    bridgeInfo = null;
+    return null;
+  } catch {
+    bridgeOnline = false;
+    bridgeInfo = null;
+    return null;
+  }
+}
+
+export async function setEngineTarget(
+  target: "edge" | "local",
+  customUrl?: string
+): Promise<{ ok: boolean; hardware: HardwareInfo; bridge: BridgeState }> {
+  if (target === "edge") {
+    bridgeActive = false;
+    edgeMode = true;
+    return {
+      ok: true,
+      hardware: await getEdgeHardwareInfo(),
+      bridge: getBridgeState(),
+    };
+  }
+  const ping = await probeLocalBridge(customUrl);
+  if (!ping) {
+    bridgeActive = false;
+    edgeMode = true;
+    return {
+      ok: false,
+      hardware: await getEdgeHardwareInfo(),
+      bridge: getBridgeState(),
+    };
+  }
+  bridgeActive = true;
+  edgeMode = false;
+  try {
+    const hw = await jsonFetch<HardwareInfo>(`${bridgeUrl}/api/system`);
+    return { ok: true, hardware: hw, bridge: getBridgeState() };
+  } catch {
+    bridgeActive = false;
+    bridgeOnline = false;
+    edgeMode = true;
+    return {
+      ok: false,
+      hardware: await getEdgeHardwareInfo(),
+      bridge: getBridgeState(),
+    };
+  }
+}
+
+function apiUrl(path: string): string {
+  return `${getApiBase()}${path}`;
+}
+
 export function getImageSrc(image: ImageRecord): string {
-  if (image.url) return image.url;
+  if (image.url) return resolveApiUrl(image.url);
   if (edgeMode) return getEdgeImageUrl(image.id) || `/samples/${image.name}`;
-  return `/api/images/${encodeURIComponent(image.id)}`;
+  return apiUrl(`/api/images/${encodeURIComponent(image.id)}`);
 }
 
 export function getThumbSrc(image: ImageRecord): string {
-  if (image.thumb_url) return image.thumb_url;
-  if (image.url) return image.url;
+  if (image.thumb_url) return resolveApiUrl(image.thumb_url);
+  if (image.url) return resolveApiUrl(image.url);
   if (edgeMode) return getEdgeImageUrl(image.id) || `/samples/${image.name}`;
-  return `/api/images/${encodeURIComponent(image.id)}?thumb=true`;
+  return apiUrl(`/api/images/${encodeURIComponent(image.id)}?thumb=true`);
 }
 
 export const api = {
@@ -66,38 +213,44 @@ export const api = {
     try {
       const info = await jsonFetch<HardwareInfo>("/api/system");
       if (info.mode === "edge-webgpu") {
+        hostedOnEdge = true;
+        bridgeActive = false;
         edgeMode = true;
         return getEdgeHardwareInfo();
       }
+      hostedOnEdge = false;
+      bridgeActive = false;
       edgeMode = false;
       return info;
     } catch {
+      hostedOnEdge = true;
+      bridgeActive = false;
       edgeMode = true;
       return getEdgeHardwareInfo();
     }
   },
   setDevice: (device: string) =>
-    jsonFetch<HardwareInfo>("/api/system/device", {
+    jsonFetch<HardwareInfo>(apiUrl("/api/system/device"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ device }),
     }),
   getModels: async (): Promise<{ models: ModelInfo[] }> => {
     if (edgeMode) return { models: await listEdgeModels() };
-    return jsonFetch<{ models: ModelInfo[] }>("/api/models");
+    return jsonFetch<{ models: ModelInfo[] }>(apiUrl("/api/models"));
   },
   downloadModel: async (id: string, onProgress?: (frac: number, msg: string) => void) => {
     if (edgeMode) {
       await fetchModelBytes(id, onProgress);
       return { job: { id: `dl_${id}`, kind: "download" as const, status: "done" as const, progress: 1, message: "Cached in browser", error: null, result: {}, meta: { model_id: id } } };
     }
-    return jsonFetch<{ job: JobRecord }>(`/api/models/${encodeURIComponent(id)}/download`, {
+    return jsonFetch<{ job: JobRecord }>(apiUrl(`/api/models/${encodeURIComponent(id)}/download`), {
       method: "POST",
     });
   },
   deleteModel: async (id: string) => {
     if (edgeMode) return { removed: await removeEdgeModel(id) };
-    return jsonFetch<{ removed: boolean }>(`/api/models/${encodeURIComponent(id)}`, {
+    return jsonFetch<{ removed: boolean }>(apiUrl(`/api/models/${encodeURIComponent(id)}`), {
       method: "DELETE",
     });
   },
@@ -107,14 +260,14 @@ export const api = {
     }
     const fd = new FormData();
     fd.append("file", file);
-    return jsonFetch<{ model: Record<string, unknown> }>("/api/models/import", {
+    return jsonFetch<{ model: Record<string, unknown> }>(apiUrl("/api/models/import"), {
       method: "POST",
       body: fd,
     });
   },
   getSamples: async (): Promise<{ samples: ImageRecord[] }> => {
     try {
-      const data = await jsonFetch<{ samples: ImageRecord[] }>("/api/samples");
+      const data = await jsonFetch<{ samples: ImageRecord[] }>(apiUrl("/api/samples"));
       if (edgeMode) registerEdgeSamples(data.samples);
       return data;
     } catch {
@@ -132,7 +285,7 @@ export const api = {
     if (edgeMode) return { image: await uploadEdgeImage(file) };
     const fd = new FormData();
     fd.append("file", file);
-    return jsonFetch<{ image: ImageRecord }>("/api/images/upload", {
+    return jsonFetch<{ image: ImageRecord }>(apiUrl("/api/images/upload"), {
       method: "POST",
       body: fd,
     });
@@ -140,7 +293,7 @@ export const api = {
   analyzeImage: async (imageId: string): Promise<{ image_id: string; diagnostics: ImageDiagnostics }> => {
     if (edgeMode) return { image_id: imageId, diagnostics: await analyzeEdgeImage(imageId) };
     return jsonFetch<{ image_id: string; diagnostics: ImageDiagnostics }>(
-      `/api/images/${encodeURIComponent(imageId)}/analyze`
+      apiUrl(`/api/images/${encodeURIComponent(imageId)}/analyze`)
     );
   },
   autoScratchMask: (
@@ -158,7 +311,7 @@ export const api = {
       throw new Error("Auto scratch detection (LaMa) requires the local Python CUDA server.");
     }
     return jsonFetch<{ mask_data_url: string; coverage_pct: number; width: number; height: number }>(
-      `/api/images/${encodeURIComponent(imageId)}/auto-scratch-mask`,
+      apiUrl(`/api/images/${encodeURIComponent(imageId)}/auto-scratch-mask`),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -172,7 +325,7 @@ export const api = {
     inpaint_mask_data_url?: string | null;
     protect_mask_data_url?: string | null;
   }) =>
-    jsonFetch<{ job: JobRecord }>("/api/enhance", {
+    jsonFetch<{ job: JobRecord }>(apiUrl("/api/enhance"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -192,7 +345,7 @@ export const api = {
     dejpeg: boolean;
     color_lock: number;
   }) =>
-    jsonFetch<{ job: JobRecord }>("/api/arena", {
+    jsonFetch<{ job: JobRecord }>(apiUrl("/api/arena"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -213,15 +366,15 @@ export const api = {
     preserve_mtime: boolean;
     filename_template: string;
   }) =>
-    jsonFetch<{ job: JobRecord }>("/api/batch", {
+    jsonFetch<{ job: JobRecord }>(apiUrl("/api/batch"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
   getJob: (jobId: string) =>
-    jsonFetch<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}`),
+    jsonFetch<{ job: JobRecord }>(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}`)),
   cancelJob: (jobId: string) =>
-    jsonFetch<{ cancelled: boolean }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    jsonFetch<{ cancelled: boolean }>(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/cancel`), {
       method: "POST",
     }),
   exportJob: async (
@@ -237,7 +390,7 @@ export const api = {
     if (edgeMode) {
       return exportEdgeJob(jobId, payload.fmt, payload.quality);
     }
-    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/export`, {
+    const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/export`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -253,11 +406,11 @@ export const api = {
   },
   getPresets: async (): Promise<{ presets: Preset[] }> => {
     if (edgeMode) return { presets: listEdgePresets() };
-    return jsonFetch<{ presets: Preset[] }>("/api/presets");
+    return jsonFetch<{ presets: Preset[] }>(apiUrl("/api/presets"));
   },
   savePreset: async (name: string, options: Partial<PipelineOptions>, description = "") => {
     if (edgeMode) return { preset: saveEdgePreset(name, options, description) };
-    return jsonFetch<{ preset: Preset }>("/api/presets", {
+    return jsonFetch<{ preset: Preset }>(apiUrl("/api/presets"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, options, description }),
@@ -265,7 +418,7 @@ export const api = {
   },
   deletePreset: async (name: string) => {
     if (edgeMode) return { deleted: deleteEdgePreset(name) };
-    return jsonFetch<{ deleted: boolean }>(`/api/presets/${encodeURIComponent(name)}`, {
+    return jsonFetch<{ deleted: boolean }>(apiUrl(`/api/presets/${encodeURIComponent(name)}`), {
       method: "DELETE",
     });
   },

@@ -12,7 +12,18 @@ import {
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
-import { api, getThumbSrc, isEdgeMode } from "./api";
+import {
+  api,
+  getBridgeState,
+  getThumbSrc,
+  getWsUrl,
+  isEdgeMode,
+  probeLocalBridge,
+  resolveApiUrl,
+  resolveEnhanceResultUrls,
+  setEngineTarget,
+  type BridgeState,
+} from "./api";
 import { ArenaModal } from "./components/ArenaModal";
 import { ModelManagerModal } from "./components/ModelManagerModal";
 import { ViewportCanvas } from "./components/ViewportCanvas";
@@ -120,6 +131,7 @@ export default function App() {
   const [activeDownloads, setActiveDownloads] = useState<Record<string, JobRecord>>({});
   const [showArena, setShowArena] = useState(false);
   const [showModels, setShowModels] = useState(false);
+  const [showOptical, setShowOptical] = useState(true);
   const [showPolish, setShowPolish] = useState(true);
   const [showExport, setShowExport] = useState(false);
   const [exportFmt, setExportFmt] = useState("png");
@@ -130,6 +142,10 @@ export default function App() {
   const [lang, setLang] = useState<Lang>("en");
   const [livePreviewUrl, setLivePreviewUrl] = useState<string | null>(null);
   const [edgeReady, setEdgeReady] = useState<boolean>(false);
+  const [bridgeState, setBridgeState] = useState<BridgeState>(() => getBridgeState());
+  const [showBridgePopover, setShowBridgePopover] = useState(false);
+  const [bridgeInput, setBridgeInput] = useState<string>(() => getBridgeState().url);
+  const [bridgeBusy, setBridgeBusy] = useState(false);
 
   const activeItem = useMemo(
     () => items.find((it) => it.record.id === activeId) ?? null,
@@ -178,6 +194,13 @@ export default function App() {
         if (!mounted) return;
         setHardware(hw);
         setEdgeReady(hw.mode === "edge-webgpu");
+        setBridgeState(getBridgeState());
+        if (hw.mode === "edge-webgpu") {
+          // Silent background PNA probe so topbar reflects local workstation availability
+          probeLocalBridge().then(() => {
+            if (mounted) setBridgeState(getBridgeState());
+          });
+        }
       } catch {
         // ignore
       }
@@ -202,15 +225,14 @@ export default function App() {
     let alive = true;
     const connect = () => {
       if (!alive) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws = new WebSocket(getWsUrl());
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "hello" && msg.system) {
             setHardware(msg.system);
           } else if (msg.type === "live_preview" && msg.url) {
-            setLivePreviewUrl(String(msg.url));
+            setLivePreviewUrl(resolveApiUrl(String(msg.url)));
           } else if (msg.type === "models_changed") {
             refreshModels();
           } else if (msg.type === "job_update" && msg.job) {
@@ -236,7 +258,7 @@ export default function App() {
                 const imgId = String(job.meta?.image_id || "");
                 if (job.status === "done") {
                   setLivePreviewUrl(null);
-                  const res = job.result as unknown as EnhanceResult;
+                  const res = resolveEnhanceResultUrls(job.result as unknown as EnhanceResult);
                   setItems((prev) =>
                     prev.map((it) =>
                       it.record.id === imgId
@@ -415,6 +437,10 @@ export default function App() {
               : it
           )
         );
+        // Refresh cached status tags in Model Manager after a model runs
+        if (options.model_id !== "none") {
+          refreshModels();
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setLivePreviewUrl(null);
@@ -446,7 +472,7 @@ export default function App() {
             setTimeout(poll, 400);
           } else if (cur.status === "done") {
             setLivePreviewUrl(null);
-            const res = cur.result as unknown as EnhanceResult;
+            const res = resolveEnhanceResultUrls(cur.result as unknown as EnhanceResult);
             setItems((prev) =>
               prev.map((it) =>
                 it.record.id === activeItem.record.id
@@ -517,6 +543,27 @@ export default function App() {
       URL.revokeObjectURL(url);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSwitchEngine = async (target: "edge" | "local", customUrl?: string) => {
+    setBridgeBusy(true);
+    setErrorMsg(null);
+    try {
+      const outcome = await setEngineTarget(target, customUrl);
+      setHardware(outcome.hardware);
+      setBridgeState(outcome.bridge);
+      setEdgeReady(outcome.hardware.mode === "edge-webgpu");
+      if (target === "local" && !outcome.ok) {
+        setShowBridgePopover(true);
+        setErrorMsg(t(lang, "localBridgeOffline"));
+      } else {
+        setShowBridgePopover(false);
+        await refreshModels();
+        await refreshPresets();
+      }
+    } finally {
+      setBridgeBusy(false);
     }
   };
 
@@ -614,6 +661,65 @@ export default function App() {
           >
             {lang === "en" ? "中文" : "EN"}
           </button>
+          {bridgeState.hostedOnEdge && (
+            <div className="bridge-switcher">
+              <div className="segmented" aria-label="Execution engine">
+                <button
+                  type="button"
+                  className={`segmented-btn ${edgeReady ? "active" : ""}`}
+                  disabled={bridgeBusy}
+                  onClick={() => handleSwitchEngine("edge")}
+                >
+                  {t(lang, "engineBrowser")}
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${!edgeReady ? "active" : ""}`}
+                  disabled={bridgeBusy}
+                  onClick={() => {
+                    if (!edgeReady) {
+                      setShowBridgePopover((v) => !v);
+                    } else if (bridgeState.online) {
+                      handleSwitchEngine("local");
+                    } else {
+                      setShowBridgePopover((v) => !v);
+                    }
+                  }}
+                >
+                  <span
+                    className={`bridge-dot ${bridgeState.online ? "online" : ""}`}
+                    aria-hidden="true"
+                  />
+                  {t(lang, "engineLocal")}
+                </button>
+              </div>
+              {showBridgePopover && (
+                <div className="bridge-popover" role="dialog" aria-label="Local workstation bridge">
+                  <div className="bridge-popover-title">
+                    {bridgeState.online ? t(lang, "localBridgeOnline") : t(lang, "localBridgeOffline")}
+                  </div>
+                  <div className="bridge-popover-row">
+                    <input
+                      type="text"
+                      className="num-input"
+                      placeholder={t(lang, "bridgeUrlPlaceholder")}
+                      value={bridgeInput}
+                      onChange={(e) => setBridgeInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={bridgeBusy}
+                      onClick={() => handleSwitchEngine("local", bridgeInput)}
+                    >
+                      {t(lang, "connectBridge")}
+                    </button>
+                  </div>
+                  <code className="bridge-cmd">fovara serve --port 8765</code>
+                </div>
+              )}
+            </div>
+          )}
           <div className="gpu-readout tabular" title="Active compute device">
             <span className="gpu-dot" />
             <Cpu size={13} />
@@ -829,7 +935,7 @@ export default function App() {
                       {m.name} ({m.scale}×){m.installed ? "" : " - not installed"}
                     </option>
                   ))}
-                  <option value="none">No upscale (restore only)</option>
+                  <option value="none">{t(lang, "opticalOnlyModel")}</option>
                 </select>
                 {currentModel && !currentModel.installed && (
                   <p className="diag-reason" style={{ marginTop: 6, color: "var(--accent)" }}>
@@ -1068,6 +1174,155 @@ export default function App() {
               )}
             </section>
 
+            {/* Optical Sharpen & Deblur */}
+            <section className="section">
+              <div className="section-header" style={{ cursor: "pointer" }} onClick={() => setShowOptical((v) => !v)}>
+                <h2 className="section-title">{t(lang, "opticalSharpen")}</h2>
+                {showOptical ? <ChevronUp size={15} color="var(--ink-secondary)" /> : <ChevronDown size={15} color="var(--ink-secondary)" />}
+              </div>
+              {showOptical && (
+                <>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "deblurMode")}</span>
+                    </div>
+                    <select
+                      id="deblur-mode-select"
+                      className="select-input"
+                      value={options.deblur_mode}
+                      onChange={(e) =>
+                        updateOpt("deblur_mode", e.target.value as PipelineOptions["deblur_mode"])
+                      }
+                    >
+                      <option value="off">{t(lang, "deblurOff")}</option>
+                      <option value="auto">{t(lang, "deblurAuto")}</option>
+                      <option value="defocus">{t(lang, "deblurDefocus")}</option>
+                      <option value="motion">{t(lang, "deblurMotion")}</option>
+                    </select>
+                  </div>
+                  {(options.deblur_mode === "defocus" || options.deblur_mode === "motion") && (
+                    <div className="field">
+                      <div className="field-label">
+                        <span>{t(lang, "deblurRadius")}</span>
+                        <span className="field-value tabular">
+                          {options.deblur_mode === "motion"
+                            ? `${Math.round(options.deblur_radius)} px`
+                            : `${options.deblur_radius.toFixed(1)} σ`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        className="slider"
+                        min={options.deblur_mode === "motion" ? 3 : 0.6}
+                        max={options.deblur_mode === "motion" ? 15 : 4.0}
+                        step={options.deblur_mode === "motion" ? 1 : 0.1}
+                        value={options.deblur_radius}
+                        onChange={(e) => updateOpt("deblur_radius", Number(e.target.value))}
+                      />
+                    </div>
+                  )}
+                  {options.deblur_mode === "motion" && (
+                    <div className="field">
+                      <div className="field-label">
+                        <span>{t(lang, "deblurAngle")}</span>
+                        <span className="field-value tabular">{Math.round(options.deblur_angle)}°</span>
+                      </div>
+                      <input
+                        type="range"
+                        className="slider"
+                        min={-90}
+                        max={90}
+                        step={1}
+                        value={options.deblur_angle}
+                        onChange={(e) => updateOpt("deblur_angle", Number(e.target.value))}
+                      />
+                    </div>
+                  )}
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "adaptiveSharpen")}</span>
+                      <span className="field-value tabular">{Math.round(options.sharpen_amount * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={0}
+                      max={1.2}
+                      step={0.02}
+                      value={options.sharpen_amount}
+                      onChange={(e) => updateOpt("sharpen_amount", Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "microDetail")}</span>
+                      <span className="field-value tabular">{Math.round(options.micro_detail * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={0}
+                      max={1.0}
+                      step={0.02}
+                      value={options.micro_detail}
+                      onChange={(e) => updateOpt("micro_detail", Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "clarity")}</span>
+                      <span className="field-value tabular">{Math.round(options.clarity * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={0}
+                      max={1.0}
+                      step={0.02}
+                      value={options.clarity}
+                      onChange={(e) => updateOpt("clarity", Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "edgeMasking")}</span>
+                      <span className="field-value tabular">{Math.round(options.edge_masking * 1000) / 10}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={0}
+                      max={0.08}
+                      step={0.002}
+                      value={options.edge_masking}
+                      onChange={(e) => updateOpt("edge_masking", Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "haloGuard")}</span>
+                      <span className="field-value tabular">{Math.round(options.halo_guard * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={0}
+                      max={1.0}
+                      step={0.02}
+                      value={options.halo_guard}
+                      onChange={(e) => updateOpt("halo_guard", Number(e.target.value))}
+                    />
+                  </div>
+                  <Toggle
+                    title={t(lang, "luminanceOnly")}
+                    desc={t(lang, "luminanceOnlyDesc")}
+                    checked={options.luminance_only}
+                    onChange={(v) => updateOpt("luminance_only", v)}
+                  />
+                </>
+              )}
+            </section>
+
             {/* Polish & Color */}
             <section className="section">
               <div className="section-header" style={{ cursor: "pointer" }} onClick={() => setShowPolish((v) => !v)}>
@@ -1089,21 +1344,6 @@ export default function App() {
                       step={0.05}
                       value={options.color_lock}
                       onChange={(e) => updateOpt("color_lock", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "adaptiveSharpen")}</span>
-                      <span className="field-value tabular">{Math.round(options.sharpen_amount * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1.2}
-                      step={0.02}
-                      value={options.sharpen_amount}
-                      onChange={(e) => updateOpt("sharpen_amount", Number(e.target.value))}
                     />
                   </div>
                   <div className="field">

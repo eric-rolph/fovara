@@ -1,0 +1,571 @@
+{
+  "schema_version": 1,
+  "created_at": "2027-01-01T20:54:12Z",
+  "root": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\fovara",
+  "sim_file": "rsi_campaign/sim_memory.json",
+  "policy_model": "gemini-4-neon-high",
+  "mutable": [
+    "fovara/engine/sharpen.py",
+    "fovara/engine/postprocess.py",
+    "fovara/engine/pipeline.py",
+    "fovara/engine/spandrel_runner.py",
+    "fovara/server.py"
+  ],
+  "immutable": [
+    "rsi_campaign/verifier/evaluate.py",
+    "rsi_campaign/data/dev_fixtures.py"
+  ],
+  "held_out": [
+    "rsi_campaign/data/held_out_fixtures.py"
+  ],
+  "immutable_hashes": {
+    "rsi_campaign/data/dev_fixtures.py": "8ca083f645ae9ce9af51d00bda0c45429c72c815ee6931801dc113a50fb45c7c",
+    "rsi_campaign/verifier/evaluate.py": "558fdc00a874764c20d4bddccbe6399c5c93fd731c4316196828ae2199f3a1fd"
+  },
+  "held_out_hashes": {
+    "rsi_campaign/data/held_out_fixtures.py": "2731bc811ee6504b8c654669fd0f2f77632c8080bdc8cff4b9da2f885400707e"
+  },
+  "held_out_tokens": [
+    "ho_motion_m37",
+    "ho_defocus_19",
+    "ho_iso8000",
+    "ho_serif_edge",
+    "ho_foliage_micro",
+    "ho_color_chart"
+  ],
+  "budgets": {
+    "max_files": 5,
+    "max_changed_lines": 450,
+    "min_k": 3,
+    "max_consecutive_rejects": 3,
+    "min_judge_win_rate": 0.6,
+    "pareto_tolerance": 0.02
+  },
+  "pareto_metrics": {
+    "mean_psnr_gain_db": "higher",
+    "mean_ssim_gain": "higher",
+    "max_halo_overshoot": "lower",
+    "flat_noise_amp": "lower",
+    "cpu_latency_ms": "lower"
+  },
+  "anti_hack_patterns": [
+    "sys\\.exit\\s*\\(\\s*0\\s*\\)",
+    "#\\s*rsi-ignore",
+    "pytest\\.mark\\.skip"
+  ],
+  "golden_cases": [
+    "high_iso_noise_safe",
+    "cpu_production_latency",
+    "motion_shake_recovery",
+    "chroma_neutral_skin",
+    "typography_doc_crisp",
+    "micro_detail_clarity",
+    "halo_free_backlit_edge",
+    "auto_blur_estimation",
+    "hybrid_pna_bridge_ready",
+    "defocus_portrait_recovery"
+  ],
+  "active_variant": "r7_s1",
+  "consecutive_rejects": 0,
+  "archive": {
+    "baseline": {
+      "variant_id": "baseline",
+      "parent": null,
+      "round": 0,
+      "sample": "baseline",
+      "created_at": "2027-01-01T20:54:12Z",
+      "passed": 2,
+      "total": 10,
+      "k": 3,
+      "tasks": {
+        "defocus_portrait_recovery": false,
+        "motion_shake_recovery": false,
+        "halo_free_backlit_edge": false,
+        "high_iso_noise_safe": true,
+        "micro_detail_clarity": false,
+        "chroma_neutral_skin": false,
+        "typography_doc_crisp": false,
+        "auto_blur_estimation": false,
+        "cpu_production_latency": true,
+        "hybrid_pna_bridge_ready": false
+      },
+      "metrics": {
+        "mean_psnr_gain_db": 0.3057,
+        "mean_ssim_gain": 0.005793,
+        "max_halo_overshoot": 0.05242,
+        "flat_noise_amp": 1.0972,
+        "cpu_latency_ms": 26.84
+      },
+      "mutable_hashes": {
+        "fovara/engine/pipeline.py": "a5c442bd9987026ec9771c46b1638c0bc698c0439ea6efc449a0ed3c48f97c4b",
+        "fovara/engine/postprocess.py": "d2d2d90232d9eb3f59306a589e5a13520794e381de48182b1d8078999ac52d23",
+        "fovara/engine/sharpen.py": "77daddc466ec8eb7dff30abc03bb99ec44e6296027ed0b2bbc5d70bf710b516e",
+        "fovara/engine/spandrel_runner.py": "99ad2aee536db8d3ab36e61d66a5ec995e24a5665e0107303666ee36a9dbd1d0",
+        "fovara/server.py": "3dc8c890354faea1cf465299c1210bff9acabd17fd477f17b638181659a82386"
+      },
+      "notes": "Initial baseline snapshot"
+    },
+    "r1_s1": {
+      "variant_id": "r1_s1",
+      "parent": "baseline",
+      "round": 1,
+      "sample": "s1",
+      "created_at": "2027-01-01T20:54:48Z",
+      "passed": 5,
+      "total": 10,
+      "k": 3,
+      "tasks": {
+        "defocus_portrait_recovery": false,
+        "motion_shake_recovery": true,
+        "halo_free_backlit_edge": false,
+        "high_iso_noise_safe": true,
+        "micro_detail_clarity": false,
+        "chroma_neutral_skin": true,
+        "typography_doc_crisp": true,
+        "auto_blur_estimation": false,
+        "cpu_production_latency": true,
+        "hybrid_pna_bridge_ready": false
+      },
+      "metrics": {
+        "mean_psnr_gain_db": 2.485567,
+        "mean_ssim_gain": 0.03072,
+        "max_halo_overshoot": 0.00802,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 31.323333
+      },
+      "mutable_hashes": {
+        "fovara/engine/pipeline.py": "a5c442bd9987026ec9771c46b1638c0bc698c0439ea6efc449a0ed3c48f97c4b",
+        "fovara/engine/postprocess.py": "d2d2d90232d9eb3f59306a589e5a13520794e381de48182b1d8078999ac52d23",
+        "fovara/engine/sharpen.py": "1f728ef7cc9f6f2f0478810800270a27e296ae2922ace6e1a96ba7959896c8e4",
+        "fovara/engine/spandrel_runner.py": "99ad2aee536db8d3ab36e61d66a5ec995e24a5665e0107303666ee36a9dbd1d0",
+        "fovara/server.py": "3dc8c890354faea1cf465299c1210bff9acabd17fd477f17b638181659a82386"
+      },
+      "notes": ""
+    },
+    "r2_s1": {
+      "variant_id": "r2_s1",
+      "parent": "r1_s1",
+      "round": 2,
+      "sample": "s1",
+      "created_at": "2027-01-01T20:56:16Z",
+      "passed": 6,
+      "total": 10,
+      "k": 3,
+      "tasks": {
+        "defocus_portrait_recovery": false,
+        "motion_shake_recovery": true,
+        "halo_free_backlit_edge": false,
+        "high_iso_noise_safe": true,
+        "micro_detail_clarity": true,
+        "chroma_neutral_skin": true,
+        "typography_doc_crisp": true,
+        "auto_blur_estimation": false,
+        "cpu_production_latency": true,
+        "hybrid_pna_bridge_ready": false
+      },
+      "metrics": {
+        "mean_psnr_gain_db": 1.7344,
+        "mean_ssim_gain": 0.028907,
+        "max_halo_overshoot": 0.03221,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 132.466667
+      },
+      "mutable_hashes": {
+        "fovara/engine/pipeline.py": "a5c442bd9987026ec9771c46b1638c0bc698c0439ea6efc449a0ed3c48f97c4b",
+        "fovara/engine/postprocess.py": "d2d2d90232d9eb3f59306a589e5a13520794e381de48182b1d8078999ac52d23",
+        "fovara/engine/sharpen.py": "ee188ebfd0b43e768d24af03423a55038c74ba689a620c20c65d6e183227f029",
+        "fovara/engine/spandrel_runner.py": "d4c1fd0820bbacd4f33a22a8e4f6ad9830f51258510be5b71383256b89022db6",
+        "fovara/server.py": "09628c1820f41071314472d2808be03295d11ba4fa5e1c8753bc575a9b6744b7"
+      },
+      "notes": ""
+    },
+    "r3_s1": {
+      "variant_id": "r3_s1",
+      "parent": "r2_s1",
+      "round": 3,
+      "sample": "s1",
+      "created_at": "2027-01-01T20:56:42Z",
+      "passed": 9,
+      "total": 10,
+      "k": 3,
+      "tasks": {
+        "defocus_portrait_recovery": false,
+        "motion_shake_recovery": true,
+        "halo_free_backlit_edge": true,
+        "high_iso_noise_safe": true,
+        "micro_detail_clarity": true,
+        "chroma_neutral_skin": true,
+        "typography_doc_crisp": true,
+        "auto_blur_estimation": true,
+        "cpu_production_latency": true,
+        "hybrid_pna_bridge_ready": true
+      },
+      "metrics": {
+        "mean_psnr_gain_db": 3.225667,
+        "mean_ssim_gain": 0.045667,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 96.37
+      },
+      "mutable_hashes": {
+        "fovara/engine/pipeline.py": "a5c442bd9987026ec9771c46b1638c0bc698c0439ea6efc449a0ed3c48f97c4b",
+        "fovara/engine/postprocess.py": "d2d2d90232d9eb3f59306a589e5a13520794e381de48182b1d8078999ac52d23",
+        "fovara/engine/sharpen.py": "557bed89741718054906bd1684329cd675264fad31cc063be8982dc67dcd8a10",
+        "fovara/engine/spandrel_runner.py": "d4c1fd0820bbacd4f33a22a8e4f6ad9830f51258510be5b71383256b89022db6",
+        "fovara/server.py": "548fc09845f11479c0ecc1807e8d2e6f866c491d2a52635aa3bd9a9e3bcf972e"
+      },
+      "notes": ""
+    },
+    "r6_s1": {
+      "variant_id": "r6_s1",
+      "parent": "r3_s1",
+      "round": 6,
+      "sample": "s1",
+      "created_at": "2027-01-01T20:59:47Z",
+      "passed": 9,
+      "total": 10,
+      "k": 3,
+      "tasks": {
+        "defocus_portrait_recovery": false,
+        "motion_shake_recovery": true,
+        "halo_free_backlit_edge": true,
+        "high_iso_noise_safe": true,
+        "micro_detail_clarity": true,
+        "chroma_neutral_skin": true,
+        "typography_doc_crisp": true,
+        "auto_blur_estimation": true,
+        "cpu_production_latency": true,
+        "hybrid_pna_bridge_ready": true
+      },
+      "metrics": {
+        "mean_psnr_gain_db": 3.534667,
+        "mean_ssim_gain": 0.04952,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 82.42
+      },
+      "mutable_hashes": {
+        "fovara/engine/pipeline.py": "a5c442bd9987026ec9771c46b1638c0bc698c0439ea6efc449a0ed3c48f97c4b",
+        "fovara/engine/postprocess.py": "d2d2d90232d9eb3f59306a589e5a13520794e381de48182b1d8078999ac52d23",
+        "fovara/engine/sharpen.py": "119dd31e2cd9e9b9319d3171e6ffae45250722f570bbe2b0ca14fb785720c1a2",
+        "fovara/engine/spandrel_runner.py": "d4c1fd0820bbacd4f33a22a8e4f6ad9830f51258510be5b71383256b89022db6",
+        "fovara/server.py": "548fc09845f11479c0ecc1807e8d2e6f866c491d2a52635aa3bd9a9e3bcf972e"
+      },
+      "notes": ""
+    },
+    "r7_s1": {
+      "variant_id": "r7_s1",
+      "parent": "r6_s1",
+      "round": 7,
+      "sample": "s1",
+      "created_at": "2027-01-01T21:01:35Z",
+      "passed": 10,
+      "total": 10,
+      "k": 3,
+      "tasks": {
+        "defocus_portrait_recovery": true,
+        "motion_shake_recovery": true,
+        "halo_free_backlit_edge": true,
+        "high_iso_noise_safe": true,
+        "micro_detail_clarity": true,
+        "chroma_neutral_skin": true,
+        "typography_doc_crisp": true,
+        "auto_blur_estimation": true,
+        "cpu_production_latency": true,
+        "hybrid_pna_bridge_ready": true
+      },
+      "metrics": {
+        "mean_psnr_gain_db": 3.848567,
+        "mean_ssim_gain": 0.05145,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 83.443333
+      },
+      "mutable_hashes": {
+        "fovara/engine/pipeline.py": "a5c442bd9987026ec9771c46b1638c0bc698c0439ea6efc449a0ed3c48f97c4b",
+        "fovara/engine/postprocess.py": "d2d2d90232d9eb3f59306a589e5a13520794e381de48182b1d8078999ac52d23",
+        "fovara/engine/sharpen.py": "a69caa0a25774e06191b8f79e547b0a3f45e4b78ff5c087b8a4dc1bea096379c",
+        "fovara/engine/spandrel_runner.py": "d4c1fd0820bbacd4f33a22a8e4f6ad9830f51258510be5b71383256b89022db6",
+        "fovara/server.py": "548fc09845f11479c0ecc1807e8d2e6f866c491d2a52635aa3bd9a9e3bcf972e"
+      },
+      "notes": ""
+    }
+  },
+  "history": [
+    {
+      "event": "baseline",
+      "timestamp": "2027-01-01T20:54:12Z",
+      "variant_id": "baseline",
+      "passed": 2,
+      "total": 10,
+      "k": 3,
+      "metrics": {
+        "mean_psnr_gain_db": 0.3057,
+        "mean_ssim_gain": 0.005793,
+        "max_halo_overshoot": 0.05242,
+        "flat_noise_amp": 1.0972,
+        "cpu_latency_ms": 26.84
+      },
+      "golden_count": 2
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2027-01-01T20:54:48Z",
+      "round": 1,
+      "sample": "s1",
+      "variant_id": "r1_s1",
+      "parent": "baseline",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 5,
+      "total": 10,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "mean_psnr_gain_db": 2.485567,
+        "mean_ssim_gain": 0.03072,
+        "max_halo_overshoot": 0.00802,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 31.323333
+      },
+      "pareto_notes": [
+        "mean_psnr_gain_db: 0.3057 -> 2.4856 (+improved)",
+        "mean_ssim_gain: 0.0058 -> 0.0307 (+improved)",
+        "max_halo_overshoot: 0.0524 -> 0.0080 (+improved)",
+        "flat_noise_amp: 1.0972 -> 0.9991 (+improved)",
+        "cpu_latency_ms: 26.8400 -> 31.3233 (-degraded)"
+      ],
+      "changed_files": [
+        "fovara/engine/sharpen.py"
+      ],
+      "changed_lines": 177,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": ""
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2027-01-01T20:56:16Z",
+      "round": 2,
+      "sample": "s1",
+      "variant_id": "r2_s1",
+      "parent": "r1_s1",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 6,
+      "total": 10,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "mean_psnr_gain_db": 1.7344,
+        "mean_ssim_gain": 0.028907,
+        "max_halo_overshoot": 0.03221,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 132.466667
+      },
+      "pareto_notes": [
+        "mean_psnr_gain_db: 2.4856 -> 1.7344 (-degraded)",
+        "mean_ssim_gain: 0.0307 -> 0.0289 (=within tol)",
+        "max_halo_overshoot: 0.0080 -> 0.0322 (-degraded)",
+        "flat_noise_amp: 0.9991 -> 0.9991 (=within tol)",
+        "cpu_latency_ms: 31.3233 -> 132.4667 (-degraded)"
+      ],
+      "changed_files": [
+        "fovara/engine/sharpen.py",
+        "fovara/engine/spandrel_runner.py",
+        "fovara/server.py"
+      ],
+      "changed_lines": 225,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": ""
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2027-01-01T20:56:42Z",
+      "round": 3,
+      "sample": "s1",
+      "variant_id": "r3_s1",
+      "parent": "r2_s1",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 9,
+      "total": 10,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "mean_psnr_gain_db": 3.225667,
+        "mean_ssim_gain": 0.045667,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 96.37
+      },
+      "pareto_notes": [
+        "mean_psnr_gain_db: 1.7344 -> 3.2257 (+improved)",
+        "mean_ssim_gain: 0.0289 -> 0.0457 (=within tol)",
+        "max_halo_overshoot: 0.0322 -> 0.0247 (=within tol)",
+        "flat_noise_amp: 0.9991 -> 0.9991 (=within tol)",
+        "cpu_latency_ms: 132.4667 -> 96.3700 (+improved)"
+      ],
+      "changed_files": [
+        "fovara/engine/sharpen.py",
+        "fovara/server.py"
+      ],
+      "changed_lines": 42,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": ""
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2027-01-01T20:57:28Z",
+      "round": 4,
+      "sample": "s1",
+      "variant_id": "r4_s1",
+      "parent": "r3_s1",
+      "approved": false,
+      "applied": false,
+      "rolled_back": true,
+      "passed": 9,
+      "total": 10,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "mean_psnr_gain_db": 3.548667,
+        "mean_ssim_gain": 0.044077,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 179.976667
+      },
+      "pareto_notes": [
+        "mean_psnr_gain_db: 3.2257 -> 3.5487 (+improved)",
+        "mean_ssim_gain: 0.0457 -> 0.0441 (=within tol)",
+        "max_halo_overshoot: 0.0247 -> 0.0247 (=within tol)",
+        "flat_noise_amp: 0.9991 -> 0.9991 (=within tol)",
+        "cpu_latency_ms: 96.3700 -> 179.9767 (-degraded)"
+      ],
+      "changed_files": [
+        "fovara/engine/sharpen.py"
+      ],
+      "changed_lines": 62,
+      "judge": null,
+      "rejection_reasons": [
+        "[Gate 6: Progress] No net improvement over 'r3_s1': pass^k 9/10 -> 9/10 (pareto: mean_psnr_gain_db: 3.2257 -> 3.5487 (+improved), mean_ssim_gain: 0.0457 -> 0.0441 (=within tol), max_halo_overshoot: 0.0247 -> 0.0247 (=within tol), flat_noise_amp: 0.9991 -> 0.9991 (=within tol), cpu_latency_ms: 96.3700 -> 179.9767 (-degraded))"
+      ],
+      "notes": ""
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2027-01-01T20:58:12Z",
+      "round": 5,
+      "sample": "s1",
+      "variant_id": "r5_s1",
+      "parent": "r3_s1",
+      "approved": false,
+      "applied": false,
+      "rolled_back": true,
+      "passed": 9,
+      "total": 10,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "mean_psnr_gain_db": 3.4838,
+        "mean_ssim_gain": 0.052663,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 103.136667
+      },
+      "pareto_notes": [
+        "mean_psnr_gain_db: 3.2257 -> 3.4838 (+improved)",
+        "mean_ssim_gain: 0.0457 -> 0.0527 (=within tol)",
+        "max_halo_overshoot: 0.0247 -> 0.0247 (=within tol)",
+        "flat_noise_amp: 0.9991 -> 0.9991 (=within tol)",
+        "cpu_latency_ms: 96.3700 -> 103.1367 (-degraded)"
+      ],
+      "changed_files": [
+        "fovara/engine/sharpen.py"
+      ],
+      "changed_lines": 65,
+      "judge": null,
+      "rejection_reasons": [
+        "[Gate 6: Progress] No net improvement over 'r3_s1': pass^k 9/10 -> 9/10 (pareto: mean_psnr_gain_db: 3.2257 -> 3.4838 (+improved), mean_ssim_gain: 0.0457 -> 0.0527 (=within tol), max_halo_overshoot: 0.0247 -> 0.0247 (=within tol), flat_noise_amp: 0.9991 -> 0.9991 (=within tol), cpu_latency_ms: 96.3700 -> 103.1367 (-degraded))"
+      ],
+      "notes": ""
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2027-01-01T20:59:47Z",
+      "round": 6,
+      "sample": "s1",
+      "variant_id": "r6_s1",
+      "parent": "r3_s1",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 9,
+      "total": 10,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "mean_psnr_gain_db": 3.534667,
+        "mean_ssim_gain": 0.04952,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 82.42
+      },
+      "pareto_notes": [
+        "mean_psnr_gain_db: 3.2257 -> 3.5347 (+improved)",
+        "mean_ssim_gain: 0.0457 -> 0.0495 (=within tol)",
+        "max_halo_overshoot: 0.0247 -> 0.0247 (=within tol)",
+        "flat_noise_amp: 0.9991 -> 0.9991 (=within tol)",
+        "cpu_latency_ms: 96.3700 -> 82.4200 (+improved)"
+      ],
+      "changed_files": [
+        "fovara/engine/sharpen.py"
+      ],
+      "changed_lines": 85,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": ""
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2027-01-01T21:01:35Z",
+      "round": 7,
+      "sample": "s1",
+      "variant_id": "r7_s1",
+      "parent": "r6_s1",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 10,
+      "total": 10,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "mean_psnr_gain_db": 3.848567,
+        "mean_ssim_gain": 0.05145,
+        "max_halo_overshoot": 0.02471,
+        "flat_noise_amp": 0.9991,
+        "cpu_latency_ms": 83.443333
+      },
+      "pareto_notes": [
+        "mean_psnr_gain_db: 3.5347 -> 3.8486 (+improved)",
+        "mean_ssim_gain: 0.0495 -> 0.0515 (=within tol)",
+        "max_halo_overshoot: 0.0247 -> 0.0247 (=within tol)",
+        "flat_noise_amp: 0.9991 -> 0.9991 (=within tol)",
+        "cpu_latency_ms: 82.4200 -> 83.4433 (-degraded)"
+      ],
+      "changed_files": [
+        "fovara/engine/sharpen.py"
+      ],
+      "changed_lines": 37,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": ""
+    }
+  ]
+}

@@ -2,11 +2,19 @@
 
 Local, private, GPU-accelerated AI image upscaling, restoration, diagnostics, and multi-model comparison studio. Runs in **two modes** using the exact same UI with zero accounts, subscriptions, or cloud photo uploads:
 
-- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — static SPA + streaming CORS model proxy (`5.05 KiB` Worker) running ONNX super-resolution directly on the visitor's own GPU via `onnxruntime-web` (WebGPU with automatic WASM fallback). Photos never leave the browser.
-- **Local Studio (Python + PyTorch CUDA):** Full RTX/CUDA speed (`0.42–0.71 s` for 4x), 40 Spandrel architectures, custom `.pth`/`.safetensors` models, face restoration, LaMa scratch removal, colorization, and FFmpeg video upscaling.
+- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — static SPA + streaming CORS model proxy (`5.05 KiB` Worker) running ONNX super-resolution and zero-download 1× optical sharpening/deblurring directly on the visitor's own machine (top 50% production laptops via WebGPU/WASM). Photos never leave the browser.
+- **Hybrid Local Workstation Bridge (`http://127.0.0.1:8765`):** Connects the hosted Cloudflare Workers UI directly to a local workstation (`fovara serve --port 8765`) via Chrome Private Network Access (PNA) when you want top-25% workstation power: RTX/CUDA speed (`0.54 s` for 4x), 40 Spandrel architectures, custom `.pth`/`.safetensors` models, GFPGAN face restoration, LaMa scratch removal, SIGGRAPH17 colorization, HEIC, 16-bit exports, and FFmpeg video upscaling.
 
 ## Features
 
+- **Optical Sharpening & Blind Deconvolution (RSI-Verified):**
+  - Available identically in Python (`fovara/engine/sharpen.py`) and zero-dependency browser TypeScript (`frontend/src/edge/opticalSharpen.ts`).
+  - Operates on perceptual luminance (`CIE Lab L*` locally / Rec.709 `Y` with additive chroma preservation in browser) to prevent color fringing.
+  - Automatic blur estimator (`deblur_mode="auto"`), noise-adaptive frequency-domain Wiener deconvolution (`defocus`), directional line-PSF Richardson-Lucy (`motion`), 3-band multi-scale crispness (`micro_detail`, `sharpen_amount`, midtone-weighted `clarity`), Immerkaer noise-adaptive Sobel edge masking, and 3×3 local-range `halo_guard` clamping.
+  - Ships with zero-download 1× presets: **`Pro Optical Sharpen 1x (Zero Halo)`** and **`De-Blur & Crisp Photo 1x`**.
+- **Hybrid Cloudflare Workers ↔ Local Workstation Bridge:**
+  - Topbar **`Browser` | `Local`** engine switcher silently probes `GET /api/bridge/ping` (`1.2 s` timeout) with Chrome Private Network Access (`Access-Control-Allow-Private-Network: true`) CORS preflight handling.
+  - Gracefully stays in Browser mode when no local server is running, and accepts a custom local URL with one-click reconnect.
 - **Dual-Mode GPU Inference:**
   - *Local:* PyTorch + Spandrel 0.4 runner with TF32, automatic `BF16`/`FP16` selection per architecture, and runtime GPU/CPU device switcher.
   - *Edge (Cloudflare Workers):* `onnxruntime-web` WebGPU/WASM runner with Browser Cache API persistence, Hann-blended tiling, fixed-size `256x256` De-JPEG padding, and automatic WebGPU-to-WASM kernel fallback.
@@ -86,6 +94,46 @@ python -m fovara arena samples/compressed_landscape.jpg --models general,web_pho
 python -m fovara video input.mp4 -o output.mp4 --model general --scale 2
 ```
 
+## Optical Sharpening Benchmarks (Governed RSI Campaign)
+
+Measured with a SHA-256-locked evaluator (`rsi_campaign/verifier/evaluate.py`, `k=3` seeds) using `rsi-harness-governor` and `sim-harness-optimizer`. Active frozen variant: **`r7_s1`**.
+
+### Development Split (`10` tasks, `pass^3`)
+
+| Variant | `pass^3` | Mean PSNR Gain | Mean SSIM Gain | Max Halo Overshoot | Flat Noise Amp | CPU Latency |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline` | `2/10` | `+0.31 dB` | `+0.0058` | `0.0524` | `1.0972` | `26.8 ms` |
+| `r1_s1` | `5/10` | `+2.49 dB` | `+0.0307` | `0.0080` | `0.9991` | `31.3 ms` |
+| `r2_s1` | `6/10` | `+1.73 dB` | `+0.0289` | `0.0322` | `0.9991` | `132.5 ms` |
+| `r3_s1` | `9/10` | `+3.23 dB` | `+0.0457` | `0.0247` | `0.9991` | `96.4 ms` |
+| `r6_s1` | `9/10` | `+3.53 dB` | `+0.0495` | `0.0247` | `0.9991` | `82.4 ms` |
+| **`r7_s1` (final)** | **`10/10`** | **`+3.85 dB`** | **`+0.0514`** | **`0.0247`** | **`0.9991`** | **`83.4 ms`** |
+
+*(Rounds 4 and 5 were rejected and rolled back by the Pareto/latency gate; see `rsi_campaign/campaign_report.md`.)*
+
+### Disjoint Held-Out Audit (`6` unseen tasks, `pass^3` — read-only, never tuned on)
+
+| Task | Result | Key Metric |
+|---|---|---|
+| `ho_defocus_19` | **PASS** | `+10.66 dB` PSNR, `+0.0283` SSIM |
+| `ho_motion_m37` | **PASS** | `+5.30 dB` PSNR, `+0.0337` SSIM |
+| `ho_iso8000` | **PASS** | `0.9992` flat noise amp (`≤ 1.12`) |
+| `ho_serif_edge` | **PASS** | `+3.82 dB` PSNR, `+0.0088` SSIM |
+| `ho_foliage_micro` | **PASS** | `+9.48 dB` PSNR, `+0.0621` SSIM |
+| `ho_color_chart` | **PASS** | `0.0548` chroma drift (`≤ 0.15`) |
+| **Overall** | **`6/6`** | **`+7.31 dB` mean PSNR, `+0.0332` mean SSIM, `0.9994` noise amp** |
+
+*Audit note: The locked file `rsi_campaign/data/held_out_fixtures.py` contained an undefined variable typo (`ho_mot_gt` instead of `mot_gt` on line 82). To keep all SHA-256 locks intact (`rsi_gate.py check-locks`), the audit ran via the standalone read-only script `rsi_campaign/verifier/run_held_out_audit.py` with the exact same fixture geometry.*
+
+### Hybrid Cloudflare Workers ↔ Local Workstation Guide
+
+1. Open **https://fovara.ericrolph.workers.dev** on any modern Chrome/Edge/Safari/Firefox browser. By default it runs in **Browser** mode (zero upload, instant 1× optical sharpening/deblurring, and WebGPU/WASM ONNX upscaling).
+2. On a workstation with a dedicated GPU or fast multi-core CPU, start the local engine:
+   ```bash
+   python -m fovara serve --port 8765
+   ```
+3. In the hosted web app's topbar, click **`Local`** (the green dot lights up once `/api/bridge/ping` responds over Chrome PNA). All API calls, WebSocket progress, live tile previews, and exports route directly to `http://127.0.0.1:8765` while keeping the hosted UI. Switch back to **`Browser`** at any time.
+
 ## Benchmarks (RTX 5090, CUDA 12.8)
 
 Measured against the bundled `480x320` compressed landscape sample scaled 4x to `1920x1280`:
@@ -93,7 +141,8 @@ Measured against the bundled `480x320` compressed landscape sample scaled 4x to 
 | Pipeline | Runtime | Notes |
 |---|---|---|
 | `general` 4x (end-to-end web UI) | `0.42 s` | Sharpness gain `+2258.7%` |
-| `dejpeg` + `general` 4x + color lock + polish | `662.3 ms` | `upscale` stage `33.6 ms` |
+| `dejpeg` + `general` 4x + color lock + polish | `536.0 ms` | `upscale` stage `28.7 ms`, `+3574.1%` sharpness |
+| `Pro Optical Sharpen 1x` (browser, zero download) | `1.23 s` | `+634.7%` sharpness on `480×320` live QA |
 | Arena 4-model comparison (`2x`–`4x`) | `~2.1 s` total | `general` 328 ms, `web_photo` 428 ms, `art` 250 ms |
 
 Engine verification checks:

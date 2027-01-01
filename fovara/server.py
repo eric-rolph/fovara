@@ -118,15 +118,60 @@ async def lifespan(_app: FastAPI):
     JOBS.shutdown()
 
 
-app = FastAPI(title="Fovara", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Fovara", version="1.1.0", lifespan=lifespan)
+
+
+class PrivateNetworkAccessMiddleware:
+    """ASGI middleware enabling Chrome/Edge PNA bridge from Cloudflare Workers HTTPS -> 127.0.0.1."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        origin = headers.get("origin")
+        is_pna_req = headers.get("access-control-request-private-network", "").lower() == "true"
+
+        if scope["method"] == "OPTIONS" and origin:
+            resp_headers = [
+                (b"access-control-allow-origin", origin.encode("latin1")),
+                (b"access-control-allow-methods", b"GET, POST, PUT, DELETE, OPTIONS"),
+                (b"access-control-allow-headers", headers.get("access-control-request-headers", "Content-Type").encode("latin1")),
+                (b"access-control-allow-private-network", b"true"),
+                (b"access-control-max-age", b"86400"),
+                (b"vary", b"Origin"),
+            ]
+            await send({"type": "http.response.start", "status": 204, "headers": resp_headers})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def _send_wrapper(message):
+            if message["type"] == "http.response.start" and origin:
+                hdrs = list(message.get("headers", []))
+                existing = {k.lower() for k, _ in hdrs}
+                if b"access-control-allow-origin" not in existing:
+                    hdrs.append((b"access-control-allow-origin", origin.encode("latin1")))
+                if is_pna_req or b"access-control-allow-private-network" not in existing:
+                    hdrs.append((b"access-control-allow-private-network", b"true"))
+                message["headers"] = hdrs
+            await send(message)
+
+        await self.asgi_app(scope, receive, _send_wrapper)
+
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Register AFTER CORSMiddleware so it executes FIRST (LIFO) and handles Chrome PNA OPTIONS
+app.add_middleware(PrivateNetworkAccessMiddleware)
 
 
 class EnhanceRequest(BaseModel):
@@ -187,6 +232,32 @@ class DeviceSwitchRequest(BaseModel):
 @app.get("/api/system")
 def api_system() -> dict[str, Any]:
     return get_hardware_info().to_dict()
+
+
+@app.get("/api/bridge/ping")
+def api_bridge_ping() -> dict[str, Any]:
+    hw = get_hardware_info()
+    installed_count = sum(1 for m in list_models(include_hidden=False) if m.get("installed"))
+    return {
+        "ok": True,
+        "app": "fovara",
+        "version": "1.1.0",
+        "mode": "local",
+        "device": hw.device,
+        "gpu_name": hw.gpu_name,
+        "vram_total_mb": hw.vram_total_mb,
+        "vram_used_mb": hw.vram_used_mb,
+        "models_installed": installed_count,
+        "capabilities": [
+            "optical_sharpen",
+            "deconvolution",
+            "spandrel_40",
+            "face_restore",
+            "lama_inpaint",
+            "colorize",
+            "heic",
+        ],
+    }
 
 
 @app.post("/api/system/device")

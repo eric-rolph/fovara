@@ -213,3 +213,72 @@ def test_full_pipeline_and_exif_non_overwrite_export(tmp_path: Path):
     assert out1.exists() and out2.exists()
     loaded_exif = piexif.load(str(out1))
     assert loaded_exif["0th"].get(piexif.ImageIFD.Make) == b"FovaraTestCam"
+
+
+def test_optical_sharpen_modes_and_presets():
+    from fovara.engine.sharpen import SharpenOptions, apply_optical_sharpen
+    from fovara.presets import BUILTIN_PRESETS
+
+    names = [p["name"] for p in BUILTIN_PRESETS]
+    assert "Pro Optical Sharpen 1x (Zero Halo)" in names
+    assert "De-Blur & Crisp Photo 1x" in names
+
+    # Luminance-contrast shapes verify PSNR recovery across auto, defocus, and motion modes
+    gt = np.full((192, 192, 3), 0.88, dtype=np.float32)
+    cv2.rectangle(gt, (32, 32), (104, 160), (0.22, 0.26, 0.34), -1)
+    cv2.rectangle(gt, (104, 32), (160, 160), (0.62, 0.58, 0.45), -1)
+    blurred = cv2.GaussianBlur(gt, (0, 0), sigmaX=1.3)
+
+    # auto mode
+    out_auto, meta_auto = apply_optical_sharpen(
+        blurred,
+        SharpenOptions(deblur_mode="auto", sharpen_amount=0.45, micro_detail=0.3, clarity=0.15, halo_guard=0.92, luminance_only=True),
+    )
+    assert meta_auto["deblur_applied"] == "auto"
+    assert meta_auto["estimated_blur_radius"] > 0.5
+    assert _psnr(out_auto, gt) > _psnr(blurred, gt)
+
+    # luminance_only preserves chroma closely even on saturated hues
+    sat = np.full((192, 192, 3), (0.88, 0.88, 0.88), dtype=np.float32)
+    cv2.rectangle(sat, (32, 32), (104, 160), (0.85, 0.22, 0.55), -1)
+    cv2.rectangle(sat, (104, 32), (160, 160), (0.14, 0.70, 0.78), -1)
+    sat_bl = cv2.GaussianBlur(sat, (0, 0), sigmaX=1.2)
+    sat_out, _ = apply_optical_sharpen(
+        sat_bl,
+        SharpenOptions(deblur_mode="off", sharpen_amount=0.8, micro_detail=0.3, halo_guard=0.92, luminance_only=True),
+    )
+    lab_in = cv2.cvtColor(sat_bl, cv2.COLOR_RGB2Lab)
+    lab_out = cv2.cvtColor(sat_out, cv2.COLOR_RGB2Lab)
+    chroma_drift = float(np.mean(np.abs(lab_out[:, :, 1:] - lab_in[:, :, 1:])))
+    assert chroma_drift < 0.2
+
+    # defocus mode (Wiener) improves PSNR on defocused input
+    out_def, meta_def = apply_optical_sharpen(
+        blurred,
+        SharpenOptions(deblur_mode="defocus", deblur_radius=1.3, sharpen_amount=0.3, halo_guard=0.9, luminance_only=True),
+    )
+    assert meta_def["deblur_applied"] == "defocus"
+    assert _psnr(out_def, gt) > _psnr(blurred, gt)
+
+    # motion mode recovers directional blur
+    k = np.zeros((7, 7), dtype=np.float32)
+    cv2.line(k, (0, 3), (6, 3), 1.0, 1, cv2.LINE_AA)
+    k /= k.sum()
+    motion_in = cv2.filter2D(gt, -1, k, borderType=cv2.BORDER_REFLECT_101)
+    out_mot, meta_mot = apply_optical_sharpen(
+        motion_in,
+        SharpenOptions(deblur_mode="motion", deblur_radius=7.0, deblur_angle=0.0, deblur_iterations=7, halo_guard=0.9, luminance_only=True),
+    )
+    assert meta_mot["deblur_applied"] == "motion"
+    assert _psnr(out_mot, gt) > _psnr(motion_in, gt)
+
+    # halo_guard keeps high-contrast backlit step bounded
+    edge = np.full((128, 128, 3), 0.12, dtype=np.float32)
+    edge[:, 64:, :] = 0.88
+    edge = cv2.GaussianBlur(edge, (0, 0), sigmaX=1.0)
+    out_hg, _ = apply_optical_sharpen(
+        edge,
+        SharpenOptions(deblur_mode="off", sharpen_amount=1.2, sharpen_radius=1.4, edge_masking=0.005, halo_guard=0.95, luminance_only=True),
+    )
+    overshoot = float(max(out_hg.max() - edge.max(), edge.min() - out_hg.min()))
+    assert overshoot <= 0.035

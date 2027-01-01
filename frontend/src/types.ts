@@ -113,8 +113,17 @@ export interface PipelineOptions {
   flip_h: boolean;
   flip_v: boolean;
   color_lock: number;
+  deblur_mode: "off" | "auto" | "defocus" | "motion";
+  deblur_radius: number;
+  deblur_angle: number;
+  deblur_iterations: number;
   sharpen_amount: number;
   sharpen_radius: number;
+  micro_detail: number;
+  clarity: number;
+  edge_masking: number;
+  halo_guard: number;
+  luminance_only: boolean;
   film_grain: number;
   exposure: number;
   contrast: number;
@@ -212,8 +221,17 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   flip_h: false,
   flip_v: false,
   color_lock: 0.4,
+  deblur_mode: "off",
+  deblur_radius: 1.4,
+  deblur_angle: 0,
+  deblur_iterations: 7,
   sharpen_amount: 0.12,
   sharpen_radius: 1.1,
+  micro_detail: 0,
+  clarity: 0,
+  edge_masking: 0.015,
+  halo_guard: 0.9,
+  luminance_only: true,
   film_grain: 0.0,
   exposure: 0.0,
   contrast: 0.0,

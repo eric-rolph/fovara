@@ -1,0 +1,223 @@
+{
+  "schema_version": 1,
+  "run": {
+    "domain": "optical-image-sharpening",
+    "benchmark": "fovara-pro-sharpen-v1",
+    "policy_model": "gemini-4-neon-high",
+    "harness": "fovara"
+  },
+  "carried_from": null,
+  "next_problem_id": 6,
+  "aliases": {},
+  "pending_proposals": {},
+  "problems": [
+    {
+      "id": "P1",
+      "name": "Baseline naive RGB unsharp mask lacks CIE Lab luminance separation, optical PSF deconvolution, noise-adaptive edge masking, and local-range halo clamping",
+      "opened_round": 1,
+      "opened_context": {
+        "domain": "optical-image-sharpening",
+        "benchmark": "fovara-pro-sharpen-v1",
+        "policy_model": "gemini-4-neon-high"
+      },
+      "attempts": [
+        {
+          "round": 1,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Implement CIE Lab L* processing, accelerated damped Richardson-Lucy deconvolution for defocus and linear motion PSFs, Immerkaer noise-adaptive Sobel edge masking, and 3x3 local min/max halo overshoot clamping in fovara/engine/sharpen.py",
+          "files": [
+            "fovara/engine/sharpen.py"
+          ],
+          "predicted": [
+            "defocus_portrait_recovery",
+            "motion_shake_recovery",
+            "halo_free_backlit_edge",
+            "chroma_neutral_skin",
+            "typography_doc_crisp"
+          ],
+          "prediction_kind": "tasks",
+          "fixed": [
+            "motion_shake_recovery",
+            "chroma_neutral_skin",
+            "typography_doc_crisp"
+          ],
+          "missed": [
+            "defocus_portrait_recovery",
+            "halo_free_backlit_edge"
+          ],
+          "passed": 5,
+          "total": 10,
+          "domain": "optical-image-sharpening",
+          "benchmark": "fovara-pro-sharpen-v1",
+          "policy_model": "gemini-4-neon-high",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "name": "Round 1 ran RL in gamma L* space with overly aggressive residual damping (limiting defocus PSNR), lacked 3-band micro-detail/clarity decomposition, lacked automatic blind blur estimation, and server lacked Chrome PNA headers and /api/bridge/ping",
+      "opened_round": 2,
+      "opened_context": {
+        "domain": "optical-image-sharpening",
+        "benchmark": "fovara-pro-sharpen-v1",
+        "policy_model": "gemini-4-neon-high"
+      },
+      "attempts": [
+        {
+          "round": 2,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Run RL deconvolution in linear light with gentle damping and Biggs-Andrews acceleration, add 3-band multi-scale L* detail/clarity separation, add automatic edge-spread blur estimator for deblur_mode=auto, optimize CPU threads in spandrel_runner, and add Chrome PNA ASGI middleware plus /api/bridge/ping in server.py",
+          "files": [
+            "fovara/engine/sharpen.py",
+            "fovara/engine/spandrel_runner.py",
+            "fovara/server.py"
+          ],
+          "predicted": [
+            "defocus_portrait_recovery",
+            "halo_free_backlit_edge",
+            "micro_detail_clarity",
+            "auto_blur_estimation",
+            "hybrid_pna_bridge_ready"
+          ],
+          "prediction_kind": "tasks",
+          "fixed": [
+            "micro_detail_clarity"
+          ],
+          "missed": [
+            "defocus_portrait_recovery",
+            "halo_free_backlit_edge",
+            "auto_blur_estimation",
+            "hybrid_pna_bridge_ready"
+          ],
+          "passed": 6,
+          "total": 10,
+          "domain": "optical-image-sharpening",
+          "benchmark": "fovara-pro-sharpen-v1",
+          "policy_model": "gemini-4-neon-high",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "P3",
+      "name": "LIFO middleware order let CORSMiddleware intercept OPTIONS before PNA middleware; power(2.2) RL degraded PSNR and quadrupled CPU latency; halo margin 0.024 nudged overshoot to 0.0322; auto-blur estimator overestimated sigma",
+      "opened_round": 3,
+      "opened_context": {
+        "domain": "optical-image-sharpening",
+        "benchmark": "fovara-pro-sharpen-v1",
+        "policy_model": "gemini-4-neon-high"
+      },
+      "attempts": [
+        {
+          "round": 3,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Register PrivateNetworkAccessMiddleware after CORSMiddleware so it runs outermost; switch RL deconvolution to fast perceptual L* with tuned damping; tighten halo guard cushion to 0.018; recalibrate auto-blur estimator via edge-spread FWHM ratio",
+          "files": [
+            "fovara/engine/sharpen.py",
+            "fovara/server.py"
+          ],
+          "predicted": [
+            "defocus_portrait_recovery",
+            "halo_free_backlit_edge",
+            "auto_blur_estimation",
+            "hybrid_pna_bridge_ready"
+          ],
+          "prediction_kind": "tasks",
+          "fixed": [
+            "halo_free_backlit_edge",
+            "auto_blur_estimation",
+            "hybrid_pna_bridge_ready"
+          ],
+          "missed": [
+            "defocus_portrait_recovery"
+          ],
+          "passed": 9,
+          "total": 10,
+          "domain": "optical-image-sharpening",
+          "benchmark": "fovara-pro-sharpen-v1",
+          "policy_model": "gemini-4-neon-high",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "P4",
+      "name": "Round 5 boosted SSIM (+0.0527) and PSNR (+3.48 dB) via edge-masked RL, but reusing the high edge_masking threshold masked out soft defocus portrait edges and added extra latency",
+      "opened_round": 6,
+      "opened_context": {
+        "domain": "optical-image-sharpening",
+        "benchmark": "fovara-pro-sharpen-v1",
+        "policy_model": "gemini-4-neon-high"
+      },
+      "attempts": [
+        {
+          "round": 6,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Decouple deconvolution gating (use noise-floor-only mask thresh=noise_sigma*5.5) from USM edge_masking, keep separable Gaussian RL at fast 8-9 steps, and reuse Sobel gradients to stay faster than Round 3",
+          "files": [
+            "fovara/engine/sharpen.py"
+          ],
+          "predicted": [
+            "defocus_portrait_recovery"
+          ],
+          "prediction_kind": "tasks",
+          "fixed": [],
+          "missed": [
+            "defocus_portrait_recovery"
+          ],
+          "passed": 9,
+          "total": 10,
+          "domain": "optical-image-sharpening",
+          "benchmark": "fovara-pro-sharpen-v1",
+          "policy_model": "gemini-4-neon-high",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "P5",
+      "name": "Diagnostic proved oracle a*/b* only lifts defocus_portrait_recovery to +0.94 dB (<1.2), so remaining error is in L*; 11-iteration RL plateaus near +0.81 dB gated because Gaussian inverse needs frequency-domain Wiener regularization",
+      "opened_round": 7,
+      "opened_context": {
+        "domain": "optical-image-sharpening",
+        "benchmark": "fovara-pro-sharpen-v1",
+        "policy_model": "gemini-4-neon-high"
+      },
+      "attempts": [
+        {
+          "round": 7,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Replace iterative RL with noise-adaptive rfft2 Wiener deconvolution on perceptual L* (NSR = clip((noise_sigma/std)^2 * 6.0, 0.0025, 0.06)) plus edge-gated blending (d_thresh = max(0.020, noise_sigma * 5.2)) for deblur_mode=defocus in fovara/engine/sharpen.py",
+          "files": [
+            "fovara/engine/sharpen.py"
+          ],
+          "predicted": [
+            "defocus_portrait_recovery"
+          ],
+          "prediction_kind": "tasks",
+          "fixed": [
+            "defocus_portrait_recovery"
+          ],
+          "missed": [],
+          "passed": 10,
+          "total": 10,
+          "domain": "optical-image-sharpening",
+          "benchmark": "fovara-pro-sharpen-v1",
+          "policy_model": "gemini-4-neon-high",
+          "notes": ""
+        }
+      ]
+    }
+  ]
+}

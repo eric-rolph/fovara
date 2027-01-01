@@ -1,4 +1,5 @@
 import * as ort from "onnxruntime-web";
+import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
 import type {
   ArenaResult,
   CropRect,
@@ -122,6 +123,52 @@ export const EDGE_MODELS: EdgeModelSpec[] = [
 ];
 
 const BUILTIN_EDGE_PRESETS: Preset[] = [
+  {
+    name: "Pro Optical Sharpen 1x (Zero Halo)",
+    builtin: true,
+    description: "Zero-download 1x optical sharpening with auto-blur deconvolution, noise-safe edge masking, and halo guard.",
+    options: {
+      model_id: "none",
+      scale_factor: 1,
+      dejpeg: false,
+      color_lock: 0,
+      deblur_mode: "auto",
+      deblur_radius: 1.4,
+      deblur_angle: 0,
+      deblur_iterations: 7,
+      sharpen_amount: 0.45,
+      sharpen_radius: 1.1,
+      micro_detail: 0.35,
+      clarity: 0.2,
+      edge_masking: 0.015,
+      halo_guard: 0.92,
+      luminance_only: true,
+      film_grain: 0,
+    },
+  },
+  {
+    name: "De-Blur & Crisp Photo 1x",
+    builtin: true,
+    description: "Fast 1x defocus deconvolution plus gentle micro-detail recovery — no model download needed.",
+    options: {
+      model_id: "none",
+      scale_factor: 1,
+      dejpeg: false,
+      color_lock: 0,
+      deblur_mode: "defocus",
+      deblur_radius: 1.5,
+      deblur_angle: 0,
+      deblur_iterations: 8,
+      sharpen_amount: 0.35,
+      sharpen_radius: 1.1,
+      micro_detail: 0.25,
+      clarity: 0.15,
+      edge_masking: 0.015,
+      halo_guard: 0.9,
+      luminance_only: true,
+      film_grain: 0,
+    },
+  },
   {
     name: "Natural Photo 4x",
     builtin: true,
@@ -762,7 +809,7 @@ function applyPolishCanvas(
   enhanced: HTMLCanvasElement,
   baseline: HTMLCanvasElement,
   opts: PipelineOptions
-): void {
+): OpticalSharpenMeta {
   const w = enhanced.width;
   const h = enhanced.height;
   const ctx = enhanced.getContext("2d")!;
@@ -794,15 +841,25 @@ function applyPolishCanvas(
     r = ((r * gain) - 0.5) * cFactor + 0.5;
     g = ((g * gain) - 0.5) * cFactor + 0.5;
     b = ((b * gain) - 0.5) * cFactor + 0.5;
-    if (opts.film_grain > 0.005) {
-      const n = (Math.random() - 0.5) * opts.film_grain * 0.04;
-      r += n; g += n; b += n;
-    }
     d[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
     d[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
     d[i + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
   }
+
+  // RSI-verified optical sharpening & blind deconvolution pass (luminance-safe, halo-clamped)
+  const opticalMeta = applyOpticalSharpenImageData(d, w, h, opts);
+
+  if (opts.film_grain > 0.005) {
+    const amp = opts.film_grain * 10.2;
+    for (let i = 0; i < d.length; i += 4) {
+      const n = (Math.random() - 0.5) * amp;
+      d[i] = Math.round(Math.max(0, Math.min(255, d[i] + n)));
+      d[i + 1] = Math.round(Math.max(0, Math.min(255, d[i + 1] + n)));
+      d[i + 2] = Math.round(Math.max(0, Math.min(255, d[i + 2] + n)));
+    }
+  }
   ctx.putImageData(id, 0, 0);
+  return opticalMeta;
 }
 
 function canvasToBlob(cv: HTMLCanvasElement, mime = "image/png", quality = 0.92): Promise<Blob> {
@@ -878,8 +935,8 @@ export async function runEdgeEnhance(
     enhCv = rCv;
   }
 
-  onProgress?.(0.94, "Computing heatmap and polish...");
-  applyPolishCanvas(enhCv, baseCv, options);
+  onProgress?.(0.85, options.model_id === "none" ? "Running optical sharpening & deblur..." : "Computing heatmap and polish...");
+  const opticalMeta = applyPolishCanvas(enhCv, baseCv, options);
 
   const sharpBefore = computeSharpness(baseCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
   const sharpAfter = computeSharpness(enhCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
@@ -896,6 +953,13 @@ export async function runEdgeEnhance(
   const totalMs = Math.round(performance.now() - t0);
   onProgress?.(1, `Done in ${(totalMs / 1000).toFixed(2)}s`);
 
+  const notes: string[] = [];
+  if (options.model_id === "none") {
+    notes.push(`Optical sharpening & deblur (${opticalMeta.deblurApplied}${opticalMeta.estimatedBlurRadius ? ` r=${opticalMeta.estimatedBlurRadius}` : ""}) in ${opticalMeta.elapsedMs}ms — zero model download`);
+  } else {
+    notes.push(`Executed locally in browser via ${detectedEp?.toUpperCase() || "WebGPU/WASM"}`);
+  }
+
   return {
     jobId,
     result: {
@@ -903,7 +967,10 @@ export async function runEdgeEnhance(
       input_size: [rawCanvas.width, rawCanvas.height],
       output_size: [targetW, targetH],
       total_ms: totalMs,
-      stage_timings_ms: { webgpu_total: totalMs },
+      stage_timings_ms: {
+        ...(options.model_id !== "none" ? { webgpu_total: totalMs } : {}),
+        optical_sharpen: opticalMeta.elapsedMs,
+      },
       metrics: {
         sharpness_before: Math.round(sharpBefore * 100) / 100,
         sharpness_after: Math.round(sharpAfter * 100) / 100,
@@ -911,7 +978,7 @@ export async function runEdgeEnhance(
         mean_abs_diff: Math.round(mad * 10000) / 10000,
         faces_restored: 0,
       },
-      notes: [`Executed locally in browser via ${detectedEp?.toUpperCase() || "WebGPU/WASM"}`],
+      notes,
       result_url: resUrl,
       baseline_url: baseUrl,
       heatmap_url: heatmapUrl,
@@ -957,8 +1024,17 @@ export async function runEdgeArena(
         flip_h: false,
         flip_v: false,
         color_lock: 0.35,
+        deblur_mode: "off",
+        deblur_radius: 1.4,
+        deblur_angle: 0,
+        deblur_iterations: 7,
         sharpen_amount: 0.1,
         sharpen_radius: 1.1,
+        micro_detail: 0,
+        clarity: 0,
+        edge_masking: 0.015,
+        halo_guard: 0.9,
+        luminance_only: true,
         film_grain: 0,
         exposure: 0,
         contrast: 0,

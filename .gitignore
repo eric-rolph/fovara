@@ -19,3 +19,7 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 .wrangler/
+
+# RSI transient run outputs & snapshots (manifest, SIM memory, report & verifier stay tracked)
+rsi_campaign/runs/
+.rsi_snapshots/

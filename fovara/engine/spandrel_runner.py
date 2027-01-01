@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 from collections import OrderedDict
 from typing import Any, Callable
@@ -13,6 +14,9 @@ from ..models_registry import MODEL_SPECS, get_model_file_paths, is_model_instal
 from .tiling import tiled_inference
 
 configure_torch_fast_paths()
+# Tune CPU thread pool for responsive local production workstations
+if not torch.cuda.is_available():
+    torch.set_num_threads(max(1, min(8, os.cpu_count() or 4)))
 
 
 class SpandrelRunner:

@@ -6,6 +6,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .sharpen import SharpenOptions, apply_optical_sharpen
+
 
 def apply_pre_edits(
     rgb: np.ndarray,
@@ -156,6 +158,15 @@ def apply_polish(
     *,
     sharpen_amount: float = 0.0,
     sharpen_radius: float = 1.1,
+    deblur_mode: str = "off",
+    deblur_radius: float = 1.4,
+    deblur_angle: float = 0.0,
+    deblur_iterations: int = 8,
+    micro_detail: float = 0.0,
+    clarity: float = 0.0,
+    edge_masking: float = 0.0,
+    halo_guard: float = 0.0,
+    luminance_only: bool = True,
     film_grain: float = 0.0,
     exposure: float = 0.0,  # -1..1 stops
     contrast: float = 0.0,  # -1..1
@@ -174,15 +185,27 @@ def apply_polish(
         factor = 1.0 + float(np.clip(contrast, -0.8, 0.8)) * 0.75
         out = (out - 0.5) * factor + 0.5
 
-    # Adaptive Unsharp Mask
-    if sharpen_amount > 0.005:
-        amt = float(np.clip(sharpen_amount, 0.0, 2.0))
-        sigma = float(np.clip(sharpen_radius, 0.4, 3.0))
-        blur = cv2.GaussianBlur(out, (0, 0), sigmaX=sigma)
-        diff = out - blur
-        # Mild threshold prevents amplifying flat-area noise
-        mask = np.clip((np.abs(diff) - 0.008) / 0.03, 0.0, 1.0)
-        out = out + diff * amt * mask
+    # Optical Sharpen & Deconvolution
+    if (
+        sharpen_amount > 0.005
+        or micro_detail > 0.005
+        or clarity > 0.005
+        or deblur_mode != "off"
+    ):
+        s_opts = SharpenOptions(
+            deblur_mode=deblur_mode,
+            deblur_radius=deblur_radius,
+            deblur_angle=deblur_angle,
+            deblur_iterations=deblur_iterations,
+            sharpen_amount=sharpen_amount,
+            sharpen_radius=sharpen_radius,
+            micro_detail=micro_detail,
+            clarity=clarity,
+            edge_masking=edge_masking,
+            halo_guard=halo_guard,
+            luminance_only=luminance_only,
+        )
+        out, _ = apply_optical_sharpen(np.clip(out, 0.0, 1.0), s_opts)
 
     # Vibrance (boosts less-saturated colors more gently than saturation)
     if abs(vibrance) > 0.005:
