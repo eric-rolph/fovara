@@ -161,6 +161,27 @@ const DICT = {
     altPreview: "Preview",
     altOrigBaseline: "Original baseline",
     altDiffHeatmap: "Difference heatmap",
+    autoBestModel: "Auto (Best for image)",
+    autoPickedPrefix: "Auto →",
+    customize: "Customize",
+    opticalShort: "Optical Sharpen 1× (Zero Halo)",
+    shadows: "Shadows",
+    highlights: "Highlights",
+    vibrance: "Vibrance",
+    undo: "Undo",
+    redo: "Redo",
+    resetSettings: "Reset",
+    tipExportOptions: "Export options",
+    tipUndo: "Undo (Ctrl+Z)",
+    tipRedo: "Redo (Ctrl+Y)",
+    arenaCompareBtn: "Compare",
+    arenaModelsWord: "models",
+    arenaHoverHint: "Hover any panel to inspect synchronized 2.8× detail across all models simultaneously.",
+    arenaUseModel: "Use model",
+    arenaRecommended: "Recommended",
+    arenaEmpty: "Install at least one upscaling model in Model Manager to run comparisons.",
+    arenaStarting: "Starting Arena comparison...",
+    arenaRunning: "Running...",
   },
   zh: {
     open: "打开",
@@ -322,6 +343,27 @@ const DICT = {
     altPreview: "预览",
     altOrigBaseline: "原图基准",
     altDiffHeatmap: "差异热力图",
+    autoBestModel: "自动（为当前图片选择最佳）",
+    autoPickedPrefix: "自动 →",
+    customize: "自定义",
+    opticalShort: "光学锐化 1×（零光晕）",
+    shadows: "阴影",
+    highlights: "高光",
+    vibrance: "自然饱和度",
+    undo: "撤销",
+    redo: "重做",
+    resetSettings: "重置",
+    tipExportOptions: "导出选项",
+    tipUndo: "撤销 (Ctrl+Z)",
+    tipRedo: "重做 (Ctrl+Y)",
+    arenaCompareBtn: "对比",
+    arenaModelsWord: "个模型",
+    arenaHoverHint: "悬停任意面板可同时进行 2.8× 同步细节对比。",
+    arenaUseModel: "使用此模型",
+    arenaRecommended: "推荐",
+    arenaEmpty: "请先在模型管理器中安装至少一个放大模型。",
+    arenaStarting: "正在启动多模型对比...",
+    arenaRunning: "运行中...",
   },
 } as const;
 
@@ -351,6 +393,8 @@ export function translatePresetName(lang: Lang, name: string): string {
 }
 
 const MODEL_NAME_ZH: Record<string, string> = {
+  auto: "自动（最佳模型）",
+  none: "光学锐化 1×（零光晕）",
   general: "通用放大 v3 (WebGPU)",
   web_photo: "网络照片修复 (Swin2SR / RealPLKSR)",
   balanced_2x: "经典均衡 2× (Swin2SR)",
@@ -415,6 +459,8 @@ export function translateDiagReason(lang: Lang, reason: string): string {
   if (r.includes("lens defocus")) return "检测到镜头失焦柔和，建议使用失焦去模糊";
   if (r.includes("face") && r.includes("recommended")) return "检测到人脸，建议开启人脸修复";
   if (r.includes("noise detected")) return "检测到较高的传感器/胶片噪点";
+  if (r.includes("high-resolution clean image")) return "高分辨率清晰原图 — 使用光学锐化 1× 保留原生细节，零 AI 幻觉";
+  if (r.includes("strong motion blur")) return "检测到明显运动模糊 — 推荐使用 NAFNet 盲去模糊";
   if (r.includes("pre-pass de-jpeg")) return "已自动启用 De-JPEG 预处理以抑制块效应";
   if (r.includes("lama repair")) return "检测到高反差灰尘/划痕，建议使用 LaMa 自动修复";
   return reason;

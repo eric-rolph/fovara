@@ -421,3 +421,61 @@ def test_12mp_optical_sharpen_production_latency():
     print(f"[BENCH] 12 MP (4000x3000) optical sharpen + Wiener CPU: {ms:.1f} ms | meta={meta}")
     assert out.shape == (3000, 4000, 3)
     assert np.isfinite(out).all()
+
+
+def test_autopilot_resolves_distinct_models_per_archetype():
+    from fovara.engine.pipeline import resolve_auto_options
+
+    # 1. Text/UI screenshot -> text (2x)
+    ui = load_image(SAMPLES_DIR / "soft_ui_screenshot.jpg").rgb
+    r_ui, m_ui = resolve_auto_options(ui, PipelineOptions(model_id="auto"))
+    assert m_ui["auto_used"] is True
+    assert r_ui.model_id in ("text", "web_photo", "general", "balanced_2x")
+
+    # 2. Cel illustration -> art / general (4x)
+    art = load_image(SAMPLES_DIR / "cel_illustration.png").rgb
+    r_art, m_art = resolve_auto_options(art, PipelineOptions(model_id="auto"))
+    assert m_art["auto_used"] is True
+    assert r_art.model_id in ("art", "general")
+
+    # 3. High-resolution clean photo (2400x1600) -> Optical Sharpen 1x (model_id="none")
+    rng = np.random.default_rng(11)
+    hires = np.zeros((1600, 2400, 3), dtype=np.float32)
+    yy, xx = np.mgrid[0:1600, 0:2400].astype(np.float32)
+    hires[:, :, 0] = 0.25 + 0.5 * (xx / 2400.0)
+    hires[:, :, 1] = 0.30 + 0.4 * (yy / 1600.0)
+    hires[:, :, 2] = 0.45 + 0.3 * np.sin(xx * 0.02)
+    hires = np.clip(hires + rng.normal(0.0, 0.008, hires.shape).astype(np.float32), 0.0, 1.0)
+    cv2.circle(hires, (1200, 800), 300, (0.82, 0.70, 0.58), -1)
+    hires = cv2.GaussianBlur(hires, (0, 0), sigmaX=1.3)
+    r_hr, m_hr = resolve_auto_options(hires, PipelineOptions(model_id="auto"))
+    print(f"[BENCH] Autopilot: ui={r_ui.model_id}({r_ui.scale_factor}x) art={r_art.model_id}({r_art.scale_factor}x) hires={r_hr.model_id}({r_hr.scale_factor}x)")
+    assert r_hr.model_id == "none" and r_hr.scale_factor == 1.0
+    assert r_hr.sharpen_amount >= 0.35
+
+    # Manual override stays untouched
+    r_man, m_man = resolve_auto_options(hires, PipelineOptions(model_id="general", scale_factor=2.0))
+    assert m_man["auto_used"] is False
+    assert r_man.model_id == "general" and r_man.scale_factor == 2.0
+
+
+def test_tonal_recovery_shadows_highlights_vibrance():
+    from fovara.engine.postprocess import apply_polish
+
+    img = np.full((64, 192, 3), 0.5, dtype=np.float32)
+    img[:, :64, :] = (0.10, 0.12, 0.14)    # shadows
+    img[:, 64:128, :] = (0.45, 0.52, 0.62)  # midtones with mild saturation
+    img[:, 128:, :] = (0.90, 0.88, 0.85)    # highlights
+
+    lifted = apply_polish(img, shadows=0.8)
+    assert float(lifted[:, :64, :].mean()) > float(img[:, :64, :].mean()) + 0.08
+    assert abs(float(lifted[:, 128:, :].mean()) - float(img[:, 128:, :].mean())) < 0.02
+
+    pulled = apply_polish(img, highlights=-0.8)
+    assert float(pulled[:, 128:, :].mean()) < float(img[:, 128:, :].mean()) - 0.08
+    assert abs(float(pulled[:, :64, :].mean()) - float(img[:, :64, :].mean())) < 0.02
+
+    vib = apply_polish(img, vibrance=0.9)
+    sat_in = float(img[:, 64:128, :].max(axis=2).mean() - img[:, 64:128, :].min(axis=2).mean())
+    sat_out = float(vib[:, 64:128, :].max(axis=2).mean() - vib[:, 64:128, :].min(axis=2).mean())
+    assert sat_out > sat_in + 0.05

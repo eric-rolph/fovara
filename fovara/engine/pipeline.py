@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import cv2
@@ -11,6 +11,7 @@ import numpy as np
 from ..models_registry import MODEL_SPECS, is_model_installed
 from .blind_deblur import estimate_blur_profile
 from .colorize import colorize_image
+from .diagnostics import analyze_image
 from .face_restore import restore_faces
 from .generative import run_generative_imagesr
 from .inpaint import detect_dust_and_scratches, inpaint_lama
@@ -74,6 +75,8 @@ class PipelineOptions:
     film_grain: float = 0.0
     exposure: float = 0.0
     contrast: float = 0.0
+    shadows: float = 0.0
+    highlights: float = 0.0
     vibrance: float = 0.0
     # Runtime
     tile_size: int | None = None
@@ -103,6 +106,60 @@ class PipelineResult:
 def _emit(cb: Callable[[float, str], None] | None, progress: float, message: str) -> None:
     if cb:
         cb(float(np.clip(progress, 0.0, 1.0)), message)
+
+
+def resolve_auto_options(
+    rgb: np.ndarray,
+    options: PipelineOptions,
+    *,
+    has_alpha: bool = False,
+) -> tuple[PipelineOptions, dict[str, Any]]:
+    """Resolve `model_id='auto'` into the best concrete model & optical parameters per image."""
+    if options.model_id != "auto":
+        return options, {
+            "auto_used": False,
+            "resolved_model_id": options.model_id,
+            "resolved_scale": options.scale_factor,
+            "reason": "",
+        }
+    diag = analyze_image(rgb, has_alpha=has_alpha)
+    rec = diag.recommended_pipeline
+    resolved_model = str(rec.get("model_id", "general"))
+    # Preserve explicit user sizing if provided; otherwise honor Autopilot scale
+    resolved_scale = (
+        options.scale_factor
+        if (options.target_width or options.target_height)
+        else float(rec.get("scale_factor", 1.0 if resolved_model == "none" else 4.0))
+    )
+    resolved = replace(
+        options,
+        model_id=resolved_model,
+        scale_factor=resolved_scale,
+        dejpeg=bool(options.dejpeg or rec.get("dejpeg", False)),
+        denoise_strength=float(rec.get("denoise_strength", options.denoise_strength)),
+        scunet_denoise=bool(options.scunet_denoise or rec.get("scunet_denoise", False)),
+        face_restore=bool(options.face_restore or rec.get("face_restore", False)),
+        face_strength=float(rec.get("face_strength", options.face_strength)) if (options.face_restore or rec.get("face_restore")) else options.face_strength,
+        inpaint_auto=bool(options.inpaint_auto or rec.get("inpaint_auto", False)),
+        colorize=bool(options.colorize or rec.get("colorize", False)),
+        color_lock=float(rec.get("color_lock", options.color_lock)),
+        deblur_mode=str(rec.get("deblur_mode", options.deblur_mode)) if options.deblur_mode == "off" else options.deblur_mode,
+        deblur_radius=float(rec.get("deblur_radius", options.deblur_radius)) if options.deblur_mode == "off" else options.deblur_radius,
+        deblur_angle=float(rec.get("deblur_angle", options.deblur_angle)) if options.deblur_mode == "off" else options.deblur_angle,
+        ai_deblur=bool(options.ai_deblur or rec.get("ai_deblur", False)),
+        sharpen_amount=float(rec.get("sharpen_amount", options.sharpen_amount)) if options.sharpen_amount <= 0.15 else options.sharpen_amount,
+        micro_detail=float(rec.get("micro_detail", options.micro_detail)) if options.micro_detail <= 0.01 else options.micro_detail,
+        clarity=float(rec.get("clarity", options.clarity)) if options.clarity <= 0.01 else options.clarity,
+        halo_guard=float(rec.get("halo_guard", options.halo_guard)),
+    )
+    reason = diag.reasons[0] if diag.reasons else f"Selected {resolved_model} for {diag.content_type}"
+    return resolved, {
+        "auto_used": True,
+        "resolved_model_id": resolved_model,
+        "resolved_scale": resolved_scale,
+        "content_type": diag.content_type,
+        "reason": reason,
+    }
 
 
 def run_pipeline(
@@ -135,6 +192,11 @@ def run_pipeline(
         flip_h=options.flip_h,
         flip_v=options.flip_v,
     )
+    # 1b. Resolve Autopilot `model_id="auto"` per image (works identically for single & mixed batches)
+    options, auto_meta = resolve_auto_options(work, options, has_alpha=work_alpha is not None)
+    if auto_meta.get("auto_used"):
+        notes.append(f"Autopilot chose '{auto_meta['resolved_model_id']}' ({auto_meta['resolved_scale']:g}x): {auto_meta['reason']}")
+
     in_h, in_w = work.shape[:2]
     target_w, target_h = compute_target_dimensions(
         in_w,
@@ -364,6 +426,8 @@ def run_pipeline(
         film_grain=options.film_grain,
         exposure=options.exposure,
         contrast=options.contrast,
+        shadows=options.shadows,
+        highlights=options.highlights,
         vibrance=options.vibrance,
     )
     if options.subject_mask_only and pre_polish is not None:
@@ -401,6 +465,7 @@ def run_pipeline(
             "sharpness_gain_pct": round(gain_pct, 1),
             "mean_abs_diff": round(mad, 4),
             "faces_restored": restored_faces,
+            "resolved_model_id": options.model_id,
         },
         notes=notes,
     )

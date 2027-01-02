@@ -170,6 +170,8 @@ def apply_polish(
     film_grain: float = 0.0,
     exposure: float = 0.0,  # -1..1 stops
     contrast: float = 0.0,  # -1..1
+    shadows: float = 0.0,  # -1..1 smooth shadow recovery
+    highlights: float = 0.0,  # -1..1 smooth highlight recovery
     vibrance: float = 0.0,  # -1..1
     seed: int = 42,
 ) -> np.ndarray:
@@ -179,6 +181,21 @@ def apply_polish(
     if abs(exposure) > 0.005:
         gain = float(2.0 ** np.clip(exposure, -2.0, 2.0))
         out = out * gain
+
+    # Smooth luminance-weighted Shadows & Highlights recovery (zero midtone crush)
+    if abs(shadows) > 0.005 or abs(highlights) > 0.005:
+        out = np.clip(out, 0.0, 1.0)
+        lum = 0.2126 * out[..., 0:1] + 0.7152 * out[..., 1:2] + 0.0722 * out[..., 2:3]
+        delta_t = np.zeros_like(lum)
+        if abs(shadows) > 0.005:
+            sh = float(np.clip(shadows, -1.0, 1.0))
+            w_sh = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.2)
+            delta_t += sh * 0.28 * w_sh
+        if abs(highlights) > 0.005:
+            hi = float(np.clip(highlights, -1.0, 1.0))
+            w_hi = np.power(np.clip(lum, 0.0, 1.0), 2.2)
+            delta_t += hi * 0.28 * w_hi
+        out = out + delta_t
 
     # Contrast around mid-grey
     if abs(contrast) > 0.005:

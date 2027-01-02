@@ -11,6 +11,9 @@ import {
   Layers,
   ChevronDown,
   ChevronUp,
+  Undo2,
+  Redo2,
+  RotateCcw,
 } from "lucide-react";
 import {
   api,
@@ -154,6 +157,10 @@ export default function App() {
   const [bridgeInput, setBridgeInput] = useState<string>(() => getBridgeState().url);
   const [bridgeBusy, setBridgeBusy] = useState(false);
   const [bridgeNote, setBridgeNote] = useState<string | null>(null);
+  const [undoStack, setUndoStack] = useState<PipelineOptions[]>([]);
+  const [redoStack, setRedoStack] = useState<PipelineOptions[]>([]);
+  const [displayScalePct, setDisplayScalePct] = useState<number>(100);
+  const prevEdgeViewRef = useRef<ViewMode>("split");
 
   const activeItem = useMemo(
     () => items.find((it) => it.record.id === activeId) ?? null,
@@ -191,6 +198,11 @@ export default function App() {
     } catch {
       // ignore
     }
+  }, []);
+
+  // Expose crossOriginIsolated on <html> for clean diagnostics/audits
+  useEffect(() => {
+    document.documentElement.dataset.coi = String(Boolean(window.crossOriginIsolated));
   }, []);
 
   // Boot load: probe /api/system first so edgeMode is known before models/presets/samples load
@@ -374,15 +386,78 @@ export default function App() {
     return () => window.removeEventListener("paste", onPaste);
   }, [handleFiles]);
 
+  const commitOptions = useCallback((updater: (prev: PipelineOptions) => PipelineOptions) => {
+    setOptions((prev) => {
+      const next = updater(prev);
+      if (next === prev) return prev;
+      setUndoStack((st) => [...st.slice(-29), prev]);
+      setRedoStack([]);
+      return next;
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((st) => {
+      if (!st.length) return st;
+      const prev = st[st.length - 1];
+      setRedoStack((rs) => [...rs.slice(-29), options]);
+      setOptions(prev);
+      return st.slice(0, -1);
+    });
+  }, [options]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((rs) => {
+      if (!rs.length) return rs;
+      const next = rs[rs.length - 1];
+      setUndoStack((st) => [...st.slice(-29), options]);
+      setOptions(next);
+      return rs.slice(0, -1);
+    });
+  }, [options]);
+
+  // Global keyboard shortcuts: Ctrl+Z / Ctrl+Y undo-redo, 1-6 view modes
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const map: Record<string, ViewMode> = {
+          "1": "split",
+          "2": "side_by_side",
+          "3": "loupe",
+          "4": "heatmap",
+          "5": "enhanced",
+          "6": "original",
+        };
+        if (map[e.key] && activeItem) setViewMode(map[e.key]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [handleUndo, handleRedo, activeItem]);
+
   const updateOpt = <K extends keyof PipelineOptions>(key: K, value: PipelineOptions[K]) => {
-    setOptions((prev) => ({ ...prev, [key]: value }));
+    commitOptions((prev) => ({ ...prev, [key]: value }));
   };
 
   const applyPreset = (name: string) => {
     setSelectedPreset(name);
     const p = presets.find((x) => x.name === name);
     if (p) {
-      setOptions((prev) => ({ ...prev, ...p.options, target_width: null, target_height: null }));
+      commitOptions((prev) => ({ ...prev, ...p.options, target_width: null, target_height: null }));
     }
   };
 
@@ -515,7 +590,15 @@ export default function App() {
 
   // Real-time live optical slider preview (WebGPU WGSL / Worker off-main-thread, 140ms debounce)
   useEffect(() => {
-    if (!edgeReady || !livePreviewOn || !activeItem || options.model_id !== "none" || options.deblur_mode === "ai") {
+    const autoPicksOptical =
+      options.model_id === "auto" && activeItem?.diagnostics?.recommended_pipeline?.model_id === "none";
+    if (
+      !edgeReady ||
+      !livePreviewOn ||
+      !activeItem ||
+      (options.model_id !== "none" && !autoPicksOptical) ||
+      options.deblur_mode === "ai"
+    ) {
       return;
     }
     const isRunningNow = activeJob?.status === "queued" || activeJob?.status === "running";
@@ -542,6 +625,7 @@ export default function App() {
     edgeReady,
     livePreviewOn,
     activeItem?.record.id,
+    activeItem?.diagnostics?.recommended_pipeline?.model_id,
     activeJob?.status,
     options.model_id,
     options.deblur_mode,
@@ -556,6 +640,9 @@ export default function App() {
     options.luminance_only,
     options.exposure,
     options.contrast,
+    options.shadows,
+    options.highlights,
+    options.vibrance,
   ]);
 
   const handleBatchAll = async () => {
@@ -642,7 +729,10 @@ export default function App() {
       } else {
         setShowBridgePopover(false);
         setLivePreviewUrl(null);
-        setViewMode("split");
+        if (target === "local") {
+          prevEdgeViewRef.current = viewMode;
+          setViewMode("split");
+        }
         await refreshModels();
         await refreshPresets();
         // Seamless Browser -> Local handoff: upload any open browser-only images to the local workstation
@@ -701,6 +791,7 @@ export default function App() {
             })
           );
           if (restoredActive) setActiveId(restoredActive);
+          setViewMode(prevEdgeViewRef.current || "split");
         }
       }
     } finally {
@@ -918,6 +1009,7 @@ export default function App() {
             onToolModeChange={setToolMode}
             zoom={zoom}
             onZoomChange={setZoom}
+            onDisplayScaleChange={setDisplayScalePct}
             heatmapOpacity={heatmapOpacity}
             onHeatmapOpacityChange={setHeatmapOpacity}
             loupePower={loupePower}
@@ -988,7 +1080,9 @@ export default function App() {
                   )}
                 </>
               ) : (
-                <span className="tabular">{t(lang, "zoom")} {Math.round(zoom * 100)}%</span>
+                <span className="tabular">
+                  {Math.abs(zoom - 1) < 0.05 ? `${t(lang, "fit")} (${displayScalePct}%)` : `${t(lang, "zoom")} ${displayScalePct}%`}
+                </span>
               )}
             </div>
           </div>
@@ -1050,7 +1144,38 @@ export default function App() {
             <section className="section">
               <div className="section-header">
                 <h2 className="section-title">{t(lang, "preset")}</h2>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <button
+                    className="link-btn"
+                    onClick={handleUndo}
+                    disabled={!undoStack.length}
+                    style={{ opacity: undoStack.length ? 1 : 0.35 }}
+                    title={t(lang, "tipUndo")}
+                    aria-label={t(lang, "undo")}
+                  >
+                    <Undo2 size={13} />
+                  </button>
+                  <button
+                    className="link-btn"
+                    onClick={handleRedo}
+                    disabled={!redoStack.length}
+                    style={{ opacity: redoStack.length ? 1 : 0.35 }}
+                    title={t(lang, "tipRedo")}
+                    aria-label={t(lang, "redo")}
+                  >
+                    <Redo2 size={13} />
+                  </button>
+                  <button
+                    className="link-btn"
+                    onClick={() => {
+                      setSelectedPreset("");
+                      commitOptions(() => ({ ...DEFAULT_OPTIONS }));
+                    }}
+                    title={t(lang, "resetSettings")}
+                    aria-label={t(lang, "resetSettings")}
+                  >
+                    <RotateCcw size={12} />
+                  </button>
                   <button className="link-btn" onClick={saveCurrentPreset} title={t(lang, "tipSavePreset")}>
                     <Save size={13} /> {t(lang, "save")}
                   </button>
@@ -1094,6 +1219,7 @@ export default function App() {
                   value={options.model_id}
                   onChange={(e) => updateOpt("model_id", e.target.value)}
                 >
+                  <option value="auto">{t(lang, "autoBestModel")}</option>
                   {pickerModels.map((m) => (
                     <option key={m.id} value={m.id}>
                       {translateModelName(lang, m.id, m.name)} ({m.scale}×){m.installed ? "" : ` - ${t(lang, "mmDownload")}`}
@@ -1101,7 +1227,53 @@ export default function App() {
                   ))}
                   <option value="none">{t(lang, "opticalOnlyModel")}</option>
                 </select>
-                {currentModel && !currentModel.installed && (
+                {options.model_id === "auto" && diag && (
+                  <div
+                    style={{
+                      marginTop: 7,
+                      padding: "7px 9px",
+                      borderRadius: 6,
+                      background: "var(--bg-canvas)",
+                      border: "1px solid var(--border-subtle)",
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <strong style={{ color: "var(--accent)" }}>
+                        {t(lang, "autoPickedPrefix")}{" "}
+                        {translateModelName(
+                          lang,
+                          String(diag.recommended_pipeline.model_id || "general"),
+                          diag.recommended_pipeline.model_id === "none"
+                            ? t(lang, "opticalShort")
+                            : models.find((m) => m.id === diag.recommended_pipeline.model_id)?.name ||
+                              String(diag.recommended_pipeline.model_id || "general")
+                        )}{" "}
+                        ({diag.recommended_pipeline.scale_factor ?? (diag.recommended_pipeline.model_id === "none" ? 1 : 4)}×)
+                      </strong>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => {
+                          setSelectedPreset("");
+                          commitOptions((prev) => ({
+                            ...prev,
+                            ...diag.recommended_pipeline,
+                            model_id: String(diag.recommended_pipeline.model_id || "general"),
+                          }));
+                        }}
+                      >
+                        {t(lang, "customize")}
+                      </button>
+                    </div>
+                    {diag.reasons[0] && (
+                      <div style={{ marginTop: 3, color: "var(--ink-secondary)", lineHeight: 1.35 }}>
+                        {translateDiagReason(lang, diag.reasons[0])}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {options.model_id !== "auto" && currentModel && !currentModel.installed && (
                   <p className="diag-reason" style={{ marginTop: 6, color: "var(--accent)" }}>
                     {t(lang, "notInstalledPrompt")}{" "}
                     <button className="link-btn" onClick={() => setShowModels(true)}>
@@ -1111,37 +1283,54 @@ export default function App() {
                 )}
               </div>
 
-              <div className="field">
-                <div className="field-label">
-                  <span>{t(lang, "scaleFactor")}</span>
-                  <span className="field-value tabular">
-                    {options.target_width || options.target_height
-                      ? `${options.target_width || "auto"} × ${options.target_height || "auto"}`
-                      : `${options.scale_factor}×`}
-                  </span>
-                </div>
-                <div className="segmented" style={{ width: "100%" }}>
-                  {[1, 2, 4, 8].map((sf) => (
-                    <button
-                      key={sf}
-                      className={`segmented-btn tabular ${
-                        !options.target_width && !options.target_height && Math.abs(Number(options.scale_factor) - sf) < 0.01 ? "active" : ""
-                      }`}
-                      style={{ flex: 1 }}
-                      onClick={() =>
-                        setOptions((prev) => ({
-                          ...prev,
-                          scale_factor: sf,
-                          target_width: null,
-                          target_height: null,
-                        }))
-                      }
-                    >
-                      {sf}×
-                    </button>
-                  ))}
-                </div>
-              </div>
+              {(() => {
+                const effectiveScale =
+                  options.model_id === "auto" && diag?.recommended_pipeline
+                    ? Number(
+                        diag.recommended_pipeline.scale_factor ??
+                          (diag.recommended_pipeline.model_id === "none" ? 1 : options.scale_factor)
+                      )
+                    : Number(options.scale_factor);
+                return (
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "scaleFactor")}</span>
+                      <span className="field-value tabular">
+                        {options.target_width || options.target_height
+                          ? `${options.target_width || "auto"} × ${options.target_height || "auto"}`
+                          : `${effectiveScale}×`}
+                      </span>
+                    </div>
+                    <div className="segmented" style={{ width: "100%" }}>
+                      {[1, 2, 4, 8].map((sf) => (
+                        <button
+                          key={sf}
+                          className={`segmented-btn tabular ${
+                            !options.target_width && !options.target_height && Math.abs(effectiveScale - sf) < 0.01 ? "active" : ""
+                          }`}
+                          style={{ flex: 1 }}
+                          onClick={() =>
+                            commitOptions((prev) => ({
+                              ...prev,
+                              model_id:
+                                prev.model_id === "auto" && diag?.recommended_pipeline
+                                  ? diag.recommended_pipeline.model_id === "none" && sf > 1
+                                    ? "general"
+                                    : String(diag.recommended_pipeline.model_id || "general")
+                                  : prev.model_id,
+                              scale_factor: sf,
+                              target_width: null,
+                              target_height: null,
+                            }))
+                          }
+                        >
+                          {sf}×
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="two-col field">
                 <div>
@@ -1588,6 +1777,51 @@ export default function App() {
                       onChange={(e) => updateOpt("contrast", Number(e.target.value))}
                     />
                   </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "shadows")}</span>
+                      <span className="field-value tabular">{Math.round(options.shadows * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={-1}
+                      max={1}
+                      step={0.02}
+                      value={options.shadows}
+                      onChange={(e) => updateOpt("shadows", Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "highlights")}</span>
+                      <span className="field-value tabular">{Math.round(options.highlights * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={-1}
+                      max={1}
+                      step={0.02}
+                      value={options.highlights}
+                      onChange={(e) => updateOpt("highlights", Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "vibrance")}</span>
+                      <span className="field-value tabular">{Math.round(options.vibrance * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={-1}
+                      max={1}
+                      step={0.02}
+                      value={options.vibrance}
+                      onChange={(e) => updateOpt("vibrance", Number(e.target.value))}
+                    />
+                  </div>
                 </>
               )}
             </section>
@@ -1623,7 +1857,7 @@ export default function App() {
                   <button
                     className="tool-btn"
                     onClick={() => setShowExport((v) => !v)}
-                    title="Export options"
+                    title={t(lang, "tipExportOptions")}
                   >
                     {t(lang, "options")}
                   </button>
@@ -1699,8 +1933,10 @@ export default function App() {
       {/* Arena Modal */}
       {showArena && activeItem && (
         <ArenaModal
+          lang={lang}
           imageId={activeItem.record.id}
           models={models}
+          recommendedModelId={String(activeItem.diagnostics?.recommended_pipeline?.model_id || "")}
           scaleFactor={options.scale_factor}
           crop={options.crop}
           dejpeg={options.dejpeg}

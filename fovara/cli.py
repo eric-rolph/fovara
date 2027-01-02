@@ -50,6 +50,8 @@ def _cmd_upscale(args: argparse.Namespace) -> int:
 
     if args.model:
         opts_dict["model_id"] = args.model
+    elif not args.preset:
+        opts_dict["model_id"] = "auto"
     if args.scale is not None:
         opts_dict["scale_factor"] = args.scale
     if args.width is not None:
@@ -214,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     p_up = sub.add_parser("upscale", help="Upscale/restore a single image")
     p_up.add_argument("input")
     p_up.add_argument("-o", "--output")
-    p_up.add_argument("--model")
+    p_up.add_argument("--model", default=None, help="Model ID or 'auto' (default when no preset given)")
     p_up.add_argument("--preset")
     p_up.add_argument("--scale", type=float)
     p_up.add_argument("--width", type=int)

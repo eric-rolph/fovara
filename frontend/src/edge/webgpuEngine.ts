@@ -730,9 +730,80 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
   const lapVar = computeSharpness(rgba, pw, ph);
   const sharpnessScore = Math.max(0, Math.min(100, (Math.log1p(lapVar) / Math.log1p(2500)) * 100));
 
+  // Hard-edge & background-dominance check for text_ui parity with backend diagnostics.py
+  let hardEdgeCnt = 0;
+  let bgDomCnt = 0;
+  for (let y = 1; y < ph - 1; y++) {
+    for (let x = 1; x < pw - 1; x++) {
+      const p = y * pw + x;
+      if (rgba[p * 4 + 3] < 200) continue;
+      if (gray[p] > 0.90 || gray[p] < 0.12) bgDomCnt++;
+      const gx = Math.abs(gray[p + 1] - gray[p - 1]);
+      const gy = Math.abs(gray[p + pw] - gray[p - pw]);
+      if (Math.hypot(gx, gy) > 0.22) hardEdgeCnt++;
+    }
+  }
+  const bgDominant = opaqueCount > 0 ? bgDomCnt / opaqueCount > 0.45 : false;
+  const hardEdgeRatio = opaqueCount > 0 ? hardEdgeCnt / opaqueCount : 0;
+
+  // Blur profile estimation (sharp | defocus | motion) on proxy
+  let jxx = 0, jyy = 0, jxy = 0, lapP = 0, gradP = 0;
+  const gs: number[] = [];
+  const ls: number[] = [];
+  const bStep = Math.max(1, Math.floor(Math.sqrt((pw * ph) / 14000)));
+  for (let y = 1; y < ph - 1; y += bStep) {
+    for (let x = 1; x < pw - 1; x += bStep) {
+      const p = y * pw + x;
+      if (rgba[p * 4 + 3] < 200 || rgba[(p + 1) * 4 + 3] < 200 || rgba[(p - 1) * 4 + 3] < 200 || rgba[(p + pw) * 4 + 3] < 200 || rgba[(p - pw) * 4 + 3] < 200) continue;
+      const gx = -gray[p - pw - 1] + gray[p - pw + 1] - 2 * gray[p - 1] + 2 * gray[p + 1] - gray[p + pw - 1] + gray[p + pw + 1];
+      const gy = -gray[p - pw - 1] - 2 * gray[p - pw] - gray[p - pw + 1] + gray[p + pw - 1] + 2 * gray[p + pw] + gray[p + pw + 1];
+      const g = Math.hypot(gx, gy);
+      const lv = Math.abs(gray[p - pw] + gray[p + pw] + gray[p - 1] + gray[p + 1] - 4 * gray[p]);
+      gs.push(g);
+      ls.push(lv);
+      if (g > 0.12) {
+        jxx += gx * gx;
+        jyy += gy * gy;
+        jxy += gx * gy;
+      }
+    }
+  }
+  if (gs.length > 20) {
+    gs.sort((a, b) => a - b);
+    ls.sort((a, b) => a - b);
+    gradP = gs[Math.floor(gs.length * 0.98)] + 1e-5;
+    lapP = ls[Math.floor(ls.length * 0.98)];
+  }
+  const edgeRatio = Math.max(0, gradP > 0 ? lapP / gradP - (noiseSigma / 255) * 6.0 : 0.45);
+  const tr = jxx + jyy + 1e-9;
+  const det = Math.sqrt(Math.max(0, (jxx - jyy) ** 2 + 4 * jxy * jxy));
+  const l1 = 0.5 * (tr + det);
+  const l2 = Math.max(1e-9, 0.5 * (tr - det));
+  const aniso = (l1 - l2) / (l1 + l2);
+  let motDeg = ((0.5 * Math.atan2(2 * jxy, jxx - jyy) + Math.PI * 0.5) * 180) / Math.PI;
+  while (motDeg > 90) motDeg -= 180;
+  while (motDeg < -90) motDeg += 180;
+  const estDef = Math.max(0.5, Math.min(2.5, 2.05 - edgeRatio * 3.4));
+  const blurType: "sharp" | "defocus" | "motion" =
+    edgeRatio < 0.36 && aniso >= 0.48 ? "motion" : edgeRatio < 0.34 ? "defocus" : "sharp";
+  const blurProfile = {
+    blur_type: blurType,
+    defocus_radius: Math.round(estDef * 100) / 100,
+    motion_angle_deg: blurType === "motion" ? Math.round(motDeg * 10) / 10 : 0,
+    motion_length_px: blurType === "motion" ? Math.round(Math.max(3, Math.min(13, 3 + (0.4 - edgeRatio) * 32)) * 10) / 10 : 0,
+    anisotropy: Math.round(aniso * 1000) / 1000,
+    confidence: Math.round(Math.min(1, blurType === "motion" ? aniso * 1.1 : blurType === "defocus" ? (0.38 - edgeRatio) * 3 : (edgeRatio - 0.3) * 3.2) * 100) / 100,
+  };
+
   let contentType: ImageDiagnostics["content_type"] = "photo";
   const reasons: string[] = [];
-  if (isGrayscale) {
+  if (isGrayscale && bgDominant && flatRatio > 0.62 && hardEdgeRatio > 0.012) {
+    contentType = "text_ui";
+    reasons.push("High-contrast monochrome document or text scan detected");
+  } else if (bgDominant && flatRatio > 0.56 && uniqueRatio < 0.16 && hardEdgeRatio > 0.012) {
+    contentType = "text_ui";
+    reasons.push("Flat UI background with crisp typography edges detected");
+  } else if (isGrayscale) {
     contentType = "scanned_vintage";
     reasons.push("Monochrome image detected in browser diagnostics.");
   } else if (blockiness >= 18) {
@@ -749,7 +820,37 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
     reasons.push("Ready for client-side WebGPU super-resolution.");
   }
 
-  const recModel = contentType === "web_photo" && blockiness >= 25 ? "web_photo" : "general";
+  // Smart cache- & resolution-aware model routing
+  const balancedCached = await isEdgeModelCached("/api/edge-model/balanced_2x");
+  let recModel = "general";
+  let recScale = maxSideScale(w, h);
+  let useOptical1x = false;
+
+  if (Math.max(w, h) >= 1600 && blockiness < 20) {
+    recModel = "none";
+    recScale = 1;
+    useOptical1x = true;
+    reasons.unshift("High-resolution clean image — Optical Sharpen 1x preserves native detail with zero AI hallucination");
+  } else if (contentType === "text_ui") {
+    recModel = "text";
+    recScale = 2;
+  } else if (contentType === "web_photo" && blockiness >= 22) {
+    recModel = "web_photo";
+    recScale = 4;
+  } else if (contentType === "art_anime" || Math.max(w, h) < 800) {
+    recModel = "general";
+    recScale = 4;
+  } else if (Math.max(w, h) >= 800) {
+    recModel = balancedCached ? "balanced_2x" : "general";
+    recScale = 2;
+  }
+
+  if (blurType === "motion") {
+    reasons.push(`Directional motion blur detected (${blurProfile.motion_angle_deg >= 0 ? "+" : ""}${Math.round(blurProfile.motion_angle_deg)} deg, ~${Math.round(blurProfile.motion_length_px)} px)`);
+  } else if (blurType === "defocus") {
+    reasons.push(`Lens defocus softness detected (est. r=${blurProfile.defocus_radius.toFixed(1)})`);
+  }
+
   return {
     width: w,
     height: h,
@@ -762,15 +863,53 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
     content_type: contentType,
     faces: [],
     scratch_score: 0,
+    blur_profile: blurProfile,
     recommended_pipeline: {
       model_id: recModel,
-      scale_factor: maxSideScale(w, h),
+      scale_factor: recScale,
       dejpeg: false,
-      color_lock: isGrayscale ? 0 : 0.4,
-      sharpen_amount: sharpnessScore < 35 ? 0.16 : 0.08,
+      color_lock: useOptical1x || isGrayscale ? 0 : contentType === "text_ui" ? 0.6 : 0.4,
+      deblur_mode: useOptical1x ? (blurType === "motion" ? "motion" : blurType === "defocus" ? "defocus" : "auto") : "off",
+      deblur_radius: blurType === "motion" ? blurProfile.motion_length_px : blurProfile.defocus_radius,
+      deblur_angle: blurProfile.motion_angle_deg,
+      sharpen_amount: useOptical1x ? 0.45 : sharpnessScore < 35 ? 0.16 : 0.12,
+      micro_detail: useOptical1x ? 0.3 : 0,
+      clarity: useOptical1x ? 0.15 : 0,
+      edge_masking: 0.015,
+      halo_guard: useOptical1x ? 0.92 : 0.88,
+      luminance_only: true,
     },
     reasons,
   };
+}
+
+export async function resolveEdgeAutoOptions(
+  imageId: string,
+  options: PipelineOptions,
+  existingDiag?: ImageDiagnostics | null
+): Promise<{ resolved: PipelineOptions; diag: ImageDiagnostics | null; autoUsed: boolean }> {
+  if (options.model_id !== "auto") {
+    return { resolved: options, diag: existingDiag ?? null, autoUsed: false };
+  }
+  const diag = existingDiag ?? (await analyzeEdgeImage(imageId));
+  const rec = diag.recommended_pipeline;
+  const resolved: PipelineOptions = {
+    ...options,
+    model_id: rec.model_id ?? "general",
+    scale_factor:
+      options.target_width || options.target_height
+        ? options.scale_factor
+        : (rec.scale_factor ?? (rec.model_id === "none" ? 1 : 4)),
+    deblur_mode: options.deblur_mode === "off" ? (rec.deblur_mode ?? "off") : options.deblur_mode,
+    deblur_radius: options.deblur_mode === "off" ? (rec.deblur_radius ?? options.deblur_radius) : options.deblur_radius,
+    deblur_angle: options.deblur_mode === "off" ? (rec.deblur_angle ?? options.deblur_angle) : options.deblur_angle,
+    sharpen_amount: options.sharpen_amount <= 0.15 ? (rec.sharpen_amount ?? options.sharpen_amount) : options.sharpen_amount,
+    micro_detail: options.micro_detail <= 0.01 ? (rec.micro_detail ?? options.micro_detail) : options.micro_detail,
+    clarity: options.clarity <= 0.01 ? (rec.clarity ?? options.clarity) : options.clarity,
+    halo_guard: rec.halo_guard ?? options.halo_guard,
+    color_lock: rec.color_lock ?? options.color_lock,
+  };
+  return { resolved, diag, autoUsed: true };
 }
 
 function maxSideScale(w: number, h: number): number {
@@ -1103,6 +1242,9 @@ async function applyPolishCanvasAsync(
 
   const gain = Math.abs(opts.exposure) > 0.005 ? Math.pow(2, opts.exposure) : 1;
   const cFactor = 1 + opts.contrast * 0.75;
+  const shAmt = Math.abs(opts.shadows ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.shadows)) * 0.28 : 0;
+  const hiAmt = Math.abs(opts.highlights ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.highlights)) * 0.28 : 0;
+  const vibAmt = Math.abs(opts.vibrance ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.vibrance)) : 0;
 
   let shiftR = 0, shiftG = 0, shiftB = 0;
   if (bData) {
@@ -1117,14 +1259,23 @@ async function applyPolishCanvasAsync(
     shiftB = ((bb - eb) / n) * opts.color_lock;
   }
 
-  if (bData || gain !== 1 || cFactor !== 1) {
+  if (bData || gain !== 1 || cFactor !== 1 || shAmt !== 0 || hiAmt !== 0) {
     for (let i = 0; i < d.length; i += 4) {
-      let r = (d[i] + shiftR) / 255;
-      let g = (d[i + 1] + shiftG) / 255;
-      let b = (d[i + 2] + shiftB) / 255;
-      r = ((r * gain) - 0.5) * cFactor + 0.5;
-      g = ((g * gain) - 0.5) * cFactor + 0.5;
-      b = ((b * gain) - 0.5) * cFactor + 0.5;
+      let r = Math.max(0, Math.min(1, ((d[i] + shiftR) / 255) * gain));
+      let g = Math.max(0, Math.min(1, ((d[i + 1] + shiftG) / 255) * gain));
+      let b = Math.max(0, Math.min(1, ((d[i + 2] + shiftB) / 255) * gain));
+      if (shAmt !== 0 || hiAmt !== 0) {
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const dt =
+          (shAmt !== 0 ? shAmt * Math.pow(Math.max(0, 1 - lum), 2.2) : 0) +
+          (hiAmt !== 0 ? hiAmt * Math.pow(Math.max(0, lum), 2.2) : 0);
+        r += dt;
+        g += dt;
+        b += dt;
+      }
+      r = (r - 0.5) * cFactor + 0.5;
+      g = (g - 0.5) * cFactor + 0.5;
+      b = (b - 0.5) * cFactor + 0.5;
       d[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
       d[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
       d[i + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
@@ -1133,6 +1284,22 @@ async function applyPolishCanvasAsync(
 
   const { data: outBytes, meta } = await runOpticalBestBackend(d, w, h, opts, subjectMask);
   id.data.set(outBytes);
+
+  if (vibAmt !== 0) {
+    for (let i = 0; i < id.data.length; i += 4) {
+      const r = id.data[i] / 255;
+      const g = id.data[i + 1] / 255;
+      const b = id.data[i + 2] / 255;
+      const mx = Math.max(r, g, b);
+      const mn = Math.min(r, g, b);
+      const sat = mx - mn;
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const boost = 1 + vibAmt * (1 - sat) * 0.8;
+      id.data[i] = Math.round(Math.max(0, Math.min(1, lum + (r - lum) * boost)) * 255);
+      id.data[i + 1] = Math.round(Math.max(0, Math.min(1, lum + (g - lum) * boost)) * 255);
+      id.data[i + 2] = Math.round(Math.max(0, Math.min(1, lum + (b - lum) * boost)) * 255);
+    }
+  }
 
   if (opts.film_grain > 0.005) {
     const amp = opts.film_grain * 10.2;
@@ -1174,10 +1341,12 @@ function preserveAlphaChannel(src: HTMLCanvasElement, dst: HTMLCanvasElement): v
 
 export async function runEdgeOpticalPreview(
   imageId: string,
-  options: PipelineOptions
+  rawOptions: PipelineOptions
 ): Promise<string | null> {
   const entry = EDGE_IMAGES.get(imageId);
   if (!entry) return null;
+  const { resolved: options } = await resolveEdgeAutoOptions(imageId, rawOptions);
+  if (options.model_id !== "none" && rawOptions.model_id !== "none") return null;
   let proxy = PREVIEW_PROXY_CACHE.get(imageId);
   if (!proxy) {
     const img = await loadHtmlImage(entry.url);
@@ -1203,7 +1372,7 @@ export async function runEdgeOpticalPreview(
 
 export async function runEdgeEnhance(
   imageId: string,
-  options: PipelineOptions,
+  rawOptions: PipelineOptions,
   onProgress?: (frac: number, msg: string) => void,
   onLivePreview?: (url: string) => void
 ): Promise<{ jobId: string; result: EnhanceResult }> {
@@ -1211,12 +1380,16 @@ export async function runEdgeEnhance(
   if (!entry) throw new Error("Image not found");
 
   const t0 = performance.now();
+  const { resolved: options, diag: autoDiag, autoUsed } = await resolveEdgeAutoOptions(imageId, rawOptions);
   const img = await loadHtmlImage(entry.url);
   const isOpticalOnly = options.model_id === "none";
   // Full native resolution (up to 8192px) for 1x optical sharpening; safe VRAM cap for neural 2x/4x upscaling
   const maxInSide = isOpticalOnly ? 8192 : options.scale_factor >= 4 ? 1536 : 2048;
   const rawCanvas = imageToCanvas(img, maxInSide);
   const notes: string[] = [];
+  if (autoUsed && autoDiag) {
+    notes.push(`Autopilot chose '${options.model_id}' (${options.scale_factor}×): ${autoDiag.reasons[0] || autoDiag.content_type}`);
+  }
   if (Math.max(img.naturalWidth, img.naturalHeight) > maxInSide) {
     notes.push(`Input clamped to ${rawCanvas.width}×${rawCanvas.height} for browser memory safety`);
   }
@@ -1342,6 +1515,7 @@ export async function runEdgeEnhance(
         sharpness_gain_pct: Math.round(gainPct * 10) / 10,
         mean_abs_diff: Math.round(mad * 10000) / 10000,
         faces_restored: 0,
+        resolved_model_id: options.model_id,
       },
       notes,
       result_url: resUrl,
@@ -1384,13 +1558,15 @@ export async function runEdgeArena(
   const entries = [];
   for (let i = 0; i < modelIds.length; i++) {
     const mid = modelIds[i];
-    const spec = EDGE_MODELS.find((m) => m.id === mid);
-    if (!spec) continue;
-    onProgress?.(`Comparing ${spec.name} (${i + 1}/${modelIds.length})...`);
+    const isOpt = mid === "none";
+    const spec = isOpt ? null : EDGE_MODELS.find((m) => m.id === mid);
+    if (!isOpt && !spec) continue;
+    const label = isOpt ? "Optical 1x (Zero Halo)" : spec!.name;
+    onProgress?.(`Comparing ${label} (${i + 1}/${modelIds.length})...`);
     try {
       const { result } = await runEdgeEnhance(imageId, {
         model_id: mid,
-        scale_factor: scaleFactor,
+        scale_factor: isOpt ? 1 : scaleFactor,
         target_width: null,
         target_height: null,
         dejpeg: false,
@@ -1411,17 +1587,17 @@ export async function runEdgeArena(
         straighten_deg: 0,
         flip_h: false,
         flip_v: false,
-        color_lock: 0.35,
-        deblur_mode: "off",
+        color_lock: isOpt ? 0 : 0.35,
+        deblur_mode: isOpt ? "auto" : "off",
         deblur_radius: 1.4,
         deblur_angle: 0,
         deblur_iterations: 7,
-        sharpen_amount: 0.1,
+        sharpen_amount: isOpt ? 0.45 : 0.1,
         sharpen_radius: 1.1,
-        micro_detail: 0,
-        clarity: 0,
+        micro_detail: isOpt ? 0.3 : 0,
+        clarity: isOpt ? 0.15 : 0,
         edge_masking: 0.015,
-        halo_guard: 0.9,
+        halo_guard: isOpt ? 0.92 : 0.9,
         luminance_only: true,
         ai_deblur: false,
         subject_mask_only: false,
@@ -1429,18 +1605,20 @@ export async function runEdgeArena(
         film_grain: 0,
         exposure: 0,
         contrast: 0,
+        shadows: 0,
+        highlights: 0,
         vibrance: 0,
       });
       entries.push({
         model_id: mid,
-        name: spec.name,
+        name: label,
         total_ms: result.total_ms,
         output_size: result.output_size,
         metrics: result.metrics,
         image_url: result.result_url,
       });
     } catch (err) {
-      entries.push({ model_id: mid, name: spec.name, error: err instanceof Error ? err.message : String(err) });
+      entries.push({ model_id: mid, name: label, error: err instanceof Error ? err.message : String(err) });
     }
   }
   return { entries, baseline_url: "", input_size: [0, 0] };

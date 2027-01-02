@@ -2,7 +2,7 @@
 
 Local, private, GPU-accelerated AI image upscaling, restoration, diagnostics, and multi-model comparison studio. Runs in **two modes** using the exact same UI with zero accounts, subscriptions, or cloud photo uploads:
 
-- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — static SPA (`COOP: same-origin` / `COEP: credentialless`, `crossOriginIsolated`) + streaming CORS model proxy (`5.77 KiB` Worker) with lazy-loaded `onnxruntime-web` (`368 kB` initial JS / `115 kB` gzip; `0` `.wasm`/`.onnx` bytes fetched at boot), full-resolution 1× WebGPU WGSL compute shaders with off-main-thread Web Worker fallback, end-to-end alpha preservation, live slider preview, `U²-Netp` subject-only bokeh protection, and client-side batch ZIP export.
+- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — static SPA (`COOP: same-origin` / `COEP: credentialless`, `crossOriginIsolated`) + streaming CORS model proxy (`5.77 KiB` Worker) with lazy-loaded `onnxruntime-web` (`383 kB` initial JS / `119 kB` gzip; `0` `.wasm`/`.onnx` bytes fetched at boot), full-resolution 1× WebGPU WGSL compute shaders with off-main-thread Web Worker fallback, end-to-end alpha preservation, live slider preview, `U²-Netp` subject-only bokeh protection, and client-side batch ZIP export.
 - **Hybrid Local Workstation Bridge (`http://127.0.0.1:8765`):** Connects the hosted Cloudflare Workers UI directly to a local workstation (`fovara bridge --port 8765` or `.\launch-bridge.ps1`) via Chrome Private Network Access (PNA) with automatic `Browser → Local` image handoff when you want top-25% workstation power: RTX/CUDA speed (`0.44 s` on `2048×1365` RGBA), 40 Spandrel architectures, `NAFNet` neural blind deblur, `U²-Netp` subject masking, Camera RAW (`rawpy`), true 16-bit RGB PNG/TIFF I/O, GFPGAN face restoration, LaMa scratch removal, SIGGRAPH17 colorization, HEIC, and FFmpeg video upscaling.
 
 ## Features
@@ -18,15 +18,19 @@ Local, private, GPU-accelerated AI image upscaling, restoration, diagnostics, an
 - **Dual-Mode GPU Inference:**
   - *Local:* PyTorch + Spandrel 0.4 runner with TF32, automatic `BF16`/`FP16` selection per architecture, and runtime GPU/CPU device switcher.
   - *Edge (Cloudflare Workers):* `onnxruntime-web` WebGPU/WASM runner with Browser Cache API persistence, Hann-blended tiling, fixed-size `256x256` De-JPEG padding, and automatic WebGPU-to-WASM kernel fallback.
+- **Autopilot 2.0 (`model_id="auto"`):**
+  - Default mode automatically routes each image individually (single, CLI `--model auto`, and mixed-folder batch queues) to the best model and scale factor: high-resolution clean images (`>= 1800 px` local / `>= 1600 px` browser) → `Optical Sharpen 1× (Zero Halo)`, text/UI screenshots → `Text & UI 2×`, anime/illustrations → `Art & Anime`, and compressed web photos → `Swin2SR` / `Web Photo`.
+  - Transparent inline readout (`Auto → ...`) explains the choice and lets you click **`Customize`** or pick any model/scale manually at any time — backed by 30-step **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`) and **Reset**.
 - **Auto-Pilot Diagnostics:** Inspects images for 8x8 JPEG macroblocking, noise (`sigma`), sharpness, grayscale status, dust/scratch spikes, and faces (`YuNet` + Haar fallback), then suggests a pipeline with one-click apply. Works both locally and in the browser.
-- **Multi-Model Arena:** Compare 2 to 4 models side by side on the same image or crop with synchronized hover zoom, runtime (`ms`), and sharpness gain.
+- **Multi-Model Arena (with Optical 1× Shootout):** Compare 2 to 4 models — including **`Optical Sharpen 1× (Zero Halo)`** head-to-head against AI models — on the same image or crop with synchronized `2.8×` hover zoom, **`Recommended`** winner badge, runtime (`ms`), and sharpness gain.
+- **Production Photo-Finishing & Shortcuts:** Smooth luminance-weighted **`Shadows`**, **`Highlights`**, and **`Vibrance`** recovery curves alongside Exposure, Contrast, Color Lock, and Film Grain, plus keyboard view shortcuts (`1–6`).
 - **Interactive Darkroom Viewport:**
   - View modes: Split wipe, Side by side, Dual magnifier Loupe (Before/After lens), Difference Heatmap (`|Enhanced - Bicubic|`), Enhanced, and Original (`Space` hold-to-peek).
   - Live progressive tile preview rendered directly on the canvas during multi-tile runs.
   - 8-handle resizable Crop box with rule-of-thirds overlay and aspect-ratio presets (`Free`, `Original`, `1:1`, `4:3`, `3:2`, `16:9`), plus rotate, flip, and straighten.
   - Scratch/Inpaint mask brush with 1-click Auto Detect backed by TorchScript LaMa (unmasked pixels stay bit-identical).
   - Protect mask brush to preserve logos, typography, and signatures against AI alteration.
-  - Built-in **English / Simplified Chinese (`EN / 中文`)** interface toggle.
+  - Full **English / Simplified Chinese (`EN / 中文`)** interface toggle across workspace, diagnostics, Model Manager, and Arena.
 - **Restoration & Integrity:**
   - Real-ESRGAN General v3 continuous WDN denoise interpolation, De-JPEG (`1xDeJPG RealPLKSR` / `FBCNN`), blind denoising (`SCUNet`), FFHQ-aligned face restoration (`GFPGAN v1.4`), monochrome colorization (`SIGGRAPH17`, preserving native CIE Lab luminance), Lab color-shift lock, adaptive sharpening, film grain, presets, and batch filmstrip export.
   - **Pinned SHA-256 verification** on curated model downloads (including `NAFNet-GoPro-width32.pth` and `u2netp.onnx`), free disk-space pre-checks, and explicit license-terms notice gate for non-commercial datasets (`GFPGAN`).
@@ -156,11 +160,15 @@ Engine verification checks:
 - LaMa unmasked pixel max diff: `0.000000`
 - SIGGRAPH17 Lab `L`-channel MAE: `0.089`
 
-## Tests
+## Tests & Live QA
 
 ```bash
 python -m pytest -p no:xonsh tests -v -s
 ```
+
+- **Backend suite:** `20/20 passed` (includes Autopilot archetype routing, tonal recovery, Arena `"none"` shootout, mixed-folder `model_id="auto"` batch routing, SHA-256 integrity, `12 MP` CPU optical latency, and legacy-brand scrub check).
+- **Governed RSI locks:** `Locks intact: 2 immutable, 1 held-out`.
+- **Live Chrome QA (Cloudflare Workers + RTX 5090 bridge):** **`59 / 60`** across Boot/COI/Lazy Bundle (`10/10`), Autopilot 2.0 & Full-Res Optical (`10/10`), Tonal Finishing & Arena Optical 1× (`10/10`), Hybrid Bridge `Browser → Local → Browser` Round-Trip (`10/10`), `中文` Localization (`9.5/10`), and Visual Polish & Layout (`9.5/10`).
 
 ## Model Licensing
 

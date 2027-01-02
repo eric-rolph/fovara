@@ -88,10 +88,10 @@ def test_api_end_to_end():
         assert client.get(f"/api/jobs/{jid}/result").status_code == 200
         assert client.get(f"/api/jobs/{jid}/heatmap").status_code == 200
 
-        # Arena API comparison
+        # Arena API comparison (including Optical 1x zero-halo head-to-head!)
         r_ar = client.post(
             "/api/arena",
-            json={"image_id": sid, "model_ids": ["general", "web_photo", "art"], "scale_factor": 2},
+            json={"image_id": sid, "model_ids": ["none", "general", "web_photo", "art"], "scale_factor": 2},
         )
         assert r_ar.status_code == 200
         ajid = r_ar.json()["job"]["id"]
@@ -101,7 +101,24 @@ def test_api_end_to_end():
                 break
             time.sleep(0.2)
         assert aj["status"] == "done", aj
-        assert len(aj["result"]["entries"]) == 3
+        assert len(aj["result"]["entries"]) == 4
+
+        # Mixed-folder batch per-image Autopilot (`model_id="auto"`)
+        batch_ids = [s["id"] for s in samples[:3]]
+        r_bat = client.post(
+            "/api/batch",
+            json={"image_ids": batch_ids, "options": {"model_id": "auto"}},
+        )
+        assert r_bat.status_code == 200
+        bjid = r_bat.json()["job"]["id"]
+        for _ in range(180):
+            bj = client.get(f"/api/jobs/{bjid}").json()["job"]
+            if bj["status"] in ("done", "error", "cancelled"):
+                break
+            time.sleep(0.25)
+        assert bj["status"] == "done", bj
+        assert len(bj["result"]["items"]) == len(batch_ids)
+        assert all("resolved_model_id" in item["metrics"] for item in bj["result"]["items"])
 
 
 def test_cli_commands(tmp_path: Path):

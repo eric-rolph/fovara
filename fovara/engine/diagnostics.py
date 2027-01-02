@@ -200,24 +200,54 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         rec_scale = 2
     elif content_type == "art_anime":
         rec_model = pick(["art", "general"])
-        rec_scale = 4
+        rec_scale = 4 if max(h, w) < 1600 else 1
     elif content_type == "web_photo":
-        rec_model = pick(["web_photo", "web_photo_dat2", "general"])
-        rec_scale = 4
+        if max(h, w) >= 1800 and blockiness < 18.0 and noise_sigma < 10.0:
+            rec_model = "none"
+            rec_scale = 1
+        else:
+            rec_model = pick(["web_photo", "web_photo_dat2", "general"])
+            rec_scale = 4
     elif content_type == "scanned_vintage":
         rec_model = pick(["photo_pro", "photo_fast", "web_photo", "general"])
         rec_scale = 4 if max(h, w) <= 1200 else 2
     else:
-        rec_model = pick(["photo_pro", "web_photo", "photo_fast", "general"])
-        rec_scale = 4 if max(h, w) <= 1200 else 2
+        if max(h, w) >= 1800 and blockiness < 18.0 and noise_sigma < 10.0:
+            rec_model = "none"
+            rec_scale = 1
+        else:
+            rec_model = pick(["photo_pro", "web_photo", "photo_fast", "general"])
+            rec_scale = 4 if max(h, w) <= 1200 else 2
 
-    dejpeg = blockiness >= 14.0 and is_model_installed("dejpeg")
+    # High-res photo routing: prefer optical 1x zero-halo sharpening (or NAFNet on confident motion blur)
+    use_optical_1x = rec_model == "none" and rec_scale == 1
+    dejpeg = (not use_optical_1x) and blockiness >= 14.0 and is_model_installed("dejpeg")
     denoise_strength = float(np.clip((noise_sigma - 3.5) / 14.0, 0.0, 0.85)) if rec_model == "general" else 0.0
     scunet_denoise = noise_sigma >= 8.5 and rec_model != "general" and is_model_installed("denoise")
     face_restore = len(faces) > 0 and content_type in ("photo", "web_photo", "scanned_vintage") and is_model_installed("face_restore")
     inpaint_auto = scratch_score >= 16.0 and is_model_installed("inpaint_lama")
     colorize = is_gray and content_type == "scanned_vintage" and is_model_installed("colorize")
 
+    rec_ai_deblur = False
+    rec_deblur_mode = "off"
+    rec_deblur_radius = 1.4
+    rec_deblur_angle = 0.0
+    if blur_profile["blur_type"] == "motion":
+        if use_optical_1x and float(blur_profile.get("confidence", 0.0)) >= 0.72 and is_model_installed("nafnet_deblur"):
+            rec_deblur_mode = "ai"
+            rec_ai_deblur = True
+        else:
+            rec_deblur_mode = "motion"
+            rec_deblur_radius = float(blur_profile["motion_length_px"])
+            rec_deblur_angle = float(blur_profile["motion_angle_deg"])
+    elif blur_profile["blur_type"] == "defocus":
+        rec_deblur_mode = "defocus"
+        rec_deblur_radius = float(blur_profile["defocus_radius"])
+    elif use_optical_1x:
+        rec_deblur_mode = "auto"
+
+    if use_optical_1x:
+        reasons.insert(0, "High-resolution clean image — Optical Sharpen 1x preserves native detail with zero AI hallucination")
     if len(faces) > 0:
         reasons.append(f"Detected {len(faces)} face{'s' if len(faces) != 1 else ''} — face restoration recommended")
     if noise_sigma >= 8.5:
@@ -228,23 +258,14 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         reasons.append("High-contrast dust/scratch spikes detected — auto LaMa repair recommended")
     if colorize:
         reasons.append("Optional B&W colorization available")
-    if blur_profile["blur_type"] == "motion":
+    if rec_ai_deblur:
+        reasons.append("Strong motion blur detected — NAFNet blind deblur recommended")
+    elif blur_profile["blur_type"] == "motion":
         reasons.append(
             f"Directional motion blur detected ({blur_profile['motion_angle_deg']:+.0f} deg, ~{blur_profile['motion_length_px']:.0f} px)"
         )
     elif blur_profile["blur_type"] == "defocus":
         reasons.append(f"Lens defocus softness detected (est. r={blur_profile['defocus_radius']:.1f})")
-
-    rec_deblur_mode = "off"
-    rec_deblur_radius = 1.4
-    rec_deblur_angle = 0.0
-    if blur_profile["blur_type"] == "motion":
-        rec_deblur_mode = "motion"
-        rec_deblur_radius = float(blur_profile["motion_length_px"])
-        rec_deblur_angle = float(blur_profile["motion_angle_deg"])
-    elif blur_profile["blur_type"] == "defocus":
-        rec_deblur_mode = "defocus"
-        rec_deblur_radius = float(blur_profile["defocus_radius"])
 
     rec = {
         "model_id": rec_model,
@@ -258,11 +279,17 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         "scratch_sensitivity": 0.55,
         "colorize": colorize,
         "colorize_vibrance": 1.0,
-        "color_lock": 0.45 if not is_gray and content_type in ("photo", "web_photo") else 0.0,
+        "color_lock": 0.0 if use_optical_1x else (0.45 if not is_gray and content_type in ("photo", "web_photo") else 0.0),
         "deblur_mode": rec_deblur_mode,
         "deblur_radius": rec_deblur_radius,
         "deblur_angle": rec_deblur_angle,
-        "sharpen_amount": 0.18 if sharpness < 35.0 else 0.08,
+        "ai_deblur": rec_ai_deblur,
+        "sharpen_amount": 0.45 if use_optical_1x else (0.18 if sharpness < 35.0 else 0.08),
+        "micro_detail": 0.30 if use_optical_1x else 0.0,
+        "clarity": 0.15 if use_optical_1x else 0.0,
+        "edge_masking": 0.015,
+        "halo_guard": 0.92 if use_optical_1x else 0.88,
+        "luminance_only": True,
     }
 
     return ImageDiagnostics(

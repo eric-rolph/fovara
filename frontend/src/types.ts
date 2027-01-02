@@ -139,6 +139,8 @@ export interface PipelineOptions {
   film_grain: number;
   exposure: number;
   contrast: number;
+  shadows: number;
+  highlights: number;
   vibrance: number;
 }
 
@@ -148,6 +150,7 @@ export interface EnhanceMetrics {
   sharpness_gain_pct: number;
   mean_abs_diff: number;
   faces_restored: number;
+  resolved_model_id?: string;
 }
 
 export interface EnhanceResult {
@@ -213,7 +216,7 @@ export interface SessionImageItem {
 }
 
 export const DEFAULT_OPTIONS: PipelineOptions = {
-  model_id: "general",
+  model_id: "auto",
   scale_factor: 4,
   target_width: null,
   target_height: null,
@@ -253,5 +256,7 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   film_grain: 0.0,
   exposure: 0.0,
   contrast: 0.0,
+  shadows: 0.0,
+  highlights: 0.0,
   vibrance: 0.0,
 };

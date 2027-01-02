@@ -29,6 +29,7 @@ interface ViewportCanvasProps {
   onToolModeChange: (m: ToolMode) => void;
   zoom: number;
   onZoomChange: (z: number) => void;
+  onDisplayScaleChange?: (pct: number) => void;
   heatmapOpacity: number;
   onHeatmapOpacityChange: (v: number) => void;
   loupePower: number;
@@ -69,6 +70,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onToolModeChange,
   zoom,
   onZoomChange,
+  onDisplayScaleChange,
   heatmapOpacity,
   onHeatmapOpacityChange,
   loupePower,
@@ -127,7 +129,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       w = h * aspect;
     }
     setPlaneSize({ w: Math.round(w), h: Math.round(h) });
-  }, [image]);
+    if (onDisplayScaleChange) {
+      onDisplayScaleChange(Math.max(1, Math.round((w / Math.max(1, image.width)) * zoom * 100)));
+    }
+  }, [image, zoom, onDisplayScaleChange]);
 
   useEffect(() => {
     computeFitSize();

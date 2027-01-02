@@ -505,7 +505,7 @@ def api_arena(req: ArenaRequest) -> dict[str, Any]:
     info = IMAGES.get(req.image_id)
     if not info:
         raise HTTPException(status_code=404, detail="Image not found")
-    model_ids = [m for m in req.model_ids if m in MODEL_SPECS or m.startswith("custom:")][:4]
+    model_ids = [m for m in req.model_ids if m == "none" or m in MODEL_SPECS or m.startswith("custom:")][:4]
     if not model_ids:
         raise HTTPException(status_code=400, detail="Select at least one valid model for Arena comparison")
 
@@ -524,17 +524,33 @@ def api_arena(req: ArenaRequest) -> dict[str, Any]:
             if job.cancel_event.is_set():
                 raise InterruptedError("Arena cancelled")
             spec = MODEL_SPECS.get(mid)
-            name = spec.name if spec else mid
-            if not is_model_installed(mid):
-                entries.append({"model_id": mid, "name": name, "error": "Model not installed"})
-                continue
+            if mid == "none":
+                name = "Optical 1x (Zero Halo)"
+            else:
+                name = spec.name if spec else mid
+                if not is_model_installed(mid):
+                    entries.append({"model_id": mid, "name": name, "error": "Model not installed"})
+                    continue
             progress_cb(idx / len(model_ids), f"Arena running {name} ({idx + 1}/{len(model_ids)})...")
-            opts = PipelineOptions(
-                model_id=mid,
-                scale_factor=req.scale_factor,
-                dejpeg=req.dejpeg,
-                color_lock=req.color_lock,
-            )
+            if mid == "none":
+                opts = PipelineOptions(
+                    model_id="none",
+                    scale_factor=1.0,
+                    deblur_mode="auto",
+                    sharpen_amount=0.45,
+                    micro_detail=0.30,
+                    clarity=0.15,
+                    edge_masking=0.015,
+                    halo_guard=0.92,
+                    luminance_only=True,
+                )
+            else:
+                opts = PipelineOptions(
+                    model_id=mid,
+                    scale_factor=req.scale_factor,
+                    dejpeg=req.dejpeg,
+                    color_lock=req.color_lock,
+                )
             res = run_pipeline(work, opts, cancel_event=job.cancel_event)
             out_path = cdir / f"{job.id}_arena_{idx}.jpg"
             array_to_pil(res.rgb, None).save(out_path, format="JPEG", quality=92)

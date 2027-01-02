@@ -954,9 +954,12 @@ input[type="range"].slider::-webkit-slider-thumb:hover {
 .filmstrip-controls {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 5px;
-  padding-right: 10px;
+  min-width: 82px;
+  padding-right: 14px;
   border-right: 1px solid var(--border-subtle);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
