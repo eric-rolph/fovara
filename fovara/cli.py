@@ -83,6 +83,14 @@ def _cmd_upscale(args: argparse.Namespace) -> int:
         opts_dict["temperature"] = args.temp
     if args.tint is not None:
         opts_dict["tint"] = args.tint
+    if args.bg_mode:
+        opts_dict["bg_mode"] = args.bg_mode
+    if args.bg_blur is not None:
+        opts_dict["bg_blur_radius"] = args.bg_blur
+    if args.bg_color:
+        opts_dict["bg_color"] = args.bg_color
+    if args.vignette is not None:
+        opts_dict["vignette"] = args.vignette
 
     opts = PipelineOptions.from_dict(opts_dict)
     in_path = Path(args.input)
@@ -243,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--defringe", type=float, help="Edge-guided chromatic aberration defringe (0..1)")
     p_up.add_argument("--temp", type=float, help="White balance temperature (-1..1)")
     p_up.add_argument("--tint", type=float, help="White balance tint (-1..1)")
+    p_up.add_argument("--bg-mode", choices=["keep", "remove", "blur", "solid"], help="AI Background Studio mode")
+    p_up.add_argument("--bg-blur", type=float, help="Studio bokeh blur radius (px)")
+    p_up.add_argument("--bg-color", help="Solid backdrop hex color (e.g. #ffffff)")
+    p_up.add_argument("--vignette", type=float, help="Radial studio vignette (-1..1)")
     p_up.add_argument("--format", default="png", choices=["png", "png16", "jpg", "webp", "tiff", "tiff16"])
     p_up.add_argument("--quality", type=int, default=92)
     p_up.add_argument("--strip-exif", action="store_true")

@@ -2,6 +2,7 @@ import {
   analyzeEdgeImage,
   buildBeforeAfterCardBlob,
   deleteEdgePreset,
+  estimateHorizonAngle,
   exportEdgeJob,
   fetchModelBytes,
   getEdgeHardwareInfo,
@@ -361,6 +362,7 @@ export const api = {
   },
   runEdgeOpticalPreview: (imageId: string, options: PipelineOptions): Promise<string | null> =>
     runEdgeOpticalPreview(imageId, options),
+  estimateHorizonAngle: (imageId: string): Promise<number> => estimateHorizonAngle(imageId),
   runEdgeBatchZip: (
     imageIds: string[],
     options: PipelineOptions,
@@ -416,10 +418,14 @@ export const api = {
     }),
   getJob: (jobId: string) =>
     jsonFetch<{ job: JobRecord }>(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}`)),
-  cancelJob: (jobId: string) =>
-    jsonFetch<{ cancelled: boolean }>(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/cancel`), {
+  cancelJob: (jobId: string) => {
+    if (edgeMode || jobId.startsWith("edge_")) {
+      return Promise.resolve({ cancelled: true });
+    }
+    return jsonFetch<{ cancelled: boolean }>(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/cancel`), {
       method: "POST",
-    }),
+    });
+  },
   exportJob: async (
     jobId: string,
     payload: {

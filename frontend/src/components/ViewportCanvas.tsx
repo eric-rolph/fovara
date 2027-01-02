@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { getImageSrc, getThumbSrc } from "../api";
-import { t, translateRuntimeStatus, type Lang } from "../i18n";
+import { t, translateRuntimeStatus, translateSampleName, type Lang } from "../i18n";
 import type { CropRect, EnhanceResult, ImageRecord, JobRecord, ToolMode, ViewMode } from "../types";
 
 interface ViewportCanvasProps {
@@ -50,6 +50,7 @@ interface ViewportCanvasProps {
   onFlipV: () => void;
   straightenDeg: number;
   onStraightenChange: (d: number) => void;
+  onAutoLevel?: () => void;
   onAutoScratchMask: () => Promise<string | null>;
   edgeMode?: boolean;
   inpaintCanvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -92,6 +93,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onFlipV,
   straightenDeg,
   onStraightenChange,
+  onAutoLevel,
   onAutoScratchMask,
   edgeMode,
   inpaintCanvasRef,
@@ -434,7 +436,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 if (toolMode === "crop") {
                   onToolModeChange("inspect");
                 } else {
-                  if (!crop) onCropChange({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+                  if (!crop) onCropChange({ x: 0, y: 0, w: 1, h: 1 });
                   onToolModeChange("crop");
                 }
               }}
@@ -461,7 +463,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           <div className="canvas-toolbar-group">
             {(toolMode === "paint_inpaint" || toolMode === "paint_protect") && (
               <>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>Size</span>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "brushSize")}</span>
                 <input
                   type="range"
                   className="slider"
@@ -474,7 +476,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 <button
                   className={`tool-btn ${eraser ? "active" : ""}`}
                   onClick={() => setEraser((v) => !v)}
-                  title="Toggle eraser"
+                  title={t(lang, "tipEraser")}
                 >
                   <Eraser size={14} />
                 </button>
@@ -483,12 +485,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                     className="tool-btn"
                     onClick={runAutoScratch}
                     disabled={busyScratch}
-                    title="Auto-detect film dust and scratches"
+                    title={t(lang, "tipAutoScratch")}
                   >
                     <Wand2 size={14} /> {busyScratch ? t(lang, "scanning") : t(lang, "autoDetect")}
                   </button>
                 )}
-                <button className="tool-btn" onClick={clearActiveMask} title="Clear active mask">
+                <button className="tool-btn" onClick={clearActiveMask} title={t(lang, "tipClearMask")}>
                   <Trash2 size={14} />
                 </button>
               </>
@@ -497,7 +499,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             {toolMode === "crop" && (
               <>
                 <select
-                  aria-label="Crop aspect ratio"
+                  aria-label={t(lang, "aspect")}
                   className="select-input"
                   style={{ width: 78, height: 28, fontSize: 12, padding: "0 6px" }}
                   value={cropAspect}
@@ -510,10 +512,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   <option value="3:2">3:2</option>
                   <option value="16:9">16:9</option>
                 </select>
+                {onAutoLevel && (
+                  <button className="tool-btn" style={{ padding: "0 8px", height: 28 }} onClick={onAutoLevel} title={t(lang, "tipAutoLevel")}>
+                    <Wand2 size={13} /> {t(lang, "autoLevel")}
+                  </button>
+                )}
                 <input
                   type="range"
                   className="slider"
-                  aria-label="Straighten angle"
+                  aria-label={t(lang, "straighten")}
                   style={{ width: 62 }}
                   min={-20}
                   max={20}
@@ -524,16 +531,16 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 <span className="tabular" style={{ fontSize: 12, minWidth: 34 }}>
                   {straightenDeg.toFixed(1)}°
                 </span>
-                <button className="tool-btn" style={{ padding: "0 7px", height: 28 }} onClick={onRotate} title="Rotate 90 degrees">
+                <button className="tool-btn" style={{ padding: "0 7px", height: 28 }} onClick={onRotate} title={t(lang, "tipRotate90")}>
                   <RotateCw size={13} />
                 </button>
-                <button className={`tool-btn ${flipH ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipH} title="Flip horizontal">
+                <button className={`tool-btn ${flipH ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipH} title={t(lang, "tipFlipH")}>
                   <FlipHorizontal size={13} />
                 </button>
-                <button className={`tool-btn ${flipV ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipV} title="Flip vertical">
+                <button className={`tool-btn ${flipV ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipV} title={t(lang, "tipFlipV")}>
                   <FlipVertical size={13} />
                 </button>
-                <button className="tool-btn" style={{ padding: "0 8px", height: 28 }} onClick={() => onCropChange(null)} title="Reset crop">
+                <button className="tool-btn" style={{ padding: "0 8px", height: 28 }} onClick={() => onCropChange(null)} title={t(lang, "tipResetCrop")}>
                   <X size={13} /> {t(lang, "reset")}
                 </button>
               </>
@@ -619,8 +626,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                         onClick={() => onPickSample(s)}
                         title={s.name}
                       >
-                        <img src={getThumbSrc(s)} alt={s.name} />
-                        <span>{s.name.replace(/\.[^.]+$/, "").replace(/_/g, " ")}</span>
+                        <img src={getThumbSrc(s)} alt={translateSampleName(lang, s.name)} />
+                        <span>{translateSampleName(lang, s.name)}</span>
                       </button>
                     ))}
                   </div>

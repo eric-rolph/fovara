@@ -15,7 +15,7 @@ from .diagnostics import analyze_image
 from .face_restore import restore_faces
 from .generative import run_generative_imagesr
 from .inpaint import detect_dust_and_scratches, inpaint_lama
-from .subject_mask import compute_subject_mask
+from .subject_mask import apply_background_studio, compute_subject_mask
 from .postprocess import (
     apply_color_lock,
     apply_detail_protect_mask,
@@ -73,6 +73,9 @@ class PipelineOptions:
     ai_deblur: bool = False
     subject_mask_only: bool = False
     subject_feather: float = 8.0
+    bg_mode: str = "keep"  # "keep" | "remove" | "blur" | "solid"
+    bg_blur_radius: float = 14.0
+    bg_color: str = "#ffffff"
     film_grain: float = 0.0
     temperature: float = 0.0
     tint: float = 0.0
@@ -84,6 +87,8 @@ class PipelineOptions:
     shadows: float = 0.0
     highlights: float = 0.0
     vibrance: float = 0.0
+    vignette: float = 0.0
+    tone_curve: list[list[float]] | None = None
     # Runtime
     tile_size: int | None = None
     overlap: int = 48
@@ -433,7 +438,16 @@ def run_pipeline(
         else:
             eff_deblur_mode = "off"
 
-    pre_polish = work if options.subject_mask_only else None
+    need_subject_mask = options.subject_mask_only or (options.bg_mode and options.bg_mode != "keep")
+    s_mask: np.ndarray | None = None
+    if need_subject_mask:
+        if is_model_installed("subject_mask"):
+            _emit(progress_cb, 0.92, "Running U2-Netp background studio...")
+            s_mask = compute_subject_mask(work, feather_px=options.subject_feather)
+        else:
+            notes.append("Skipped subject mask / background studio (u2netp not installed)")
+
+    pre_polish = work if (options.subject_mask_only and s_mask is not None) else None
     work = apply_polish(
         work,
         sharpen_amount=options.sharpen_amount,
@@ -457,15 +471,25 @@ def run_pipeline(
         shadows=options.shadows,
         highlights=options.highlights,
         vibrance=options.vibrance,
+        vignette=options.vignette,
+        tone_curve=options.tone_curve,
     )
-    if options.subject_mask_only and pre_polish is not None:
-        if is_model_installed("subject_mask"):
-            s_mask = compute_subject_mask(pre_polish, feather_px=options.subject_feather)
-            sm3 = s_mask[:, :, None]
-            work = np.ascontiguousarray(np.clip(pre_polish * (1.0 - sm3) + work * sm3, 0.0, 1.0), dtype=np.float32)
-            notes.append(f"Subject-only mask applied ({float(np.mean(s_mask > 0.5) * 100.0):.0f}% foreground)")
-        else:
-            notes.append("Skipped subject-only mask (u2netp not installed)")
+    if options.subject_mask_only and pre_polish is not None and s_mask is not None:
+        sm3 = s_mask[:, :, None]
+        work = np.ascontiguousarray(np.clip(pre_polish * (1.0 - sm3) + work * sm3, 0.0, 1.0), dtype=np.float32)
+        notes.append(f"Subject-only mask applied ({float(np.mean(s_mask > 0.5) * 100.0):.0f}% foreground)")
+
+    if options.bg_mode and options.bg_mode != "keep" and s_mask is not None:
+        _emit(progress_cb, 0.96, "Applying studio background...")
+        work, work_alpha = apply_background_studio(
+            work,
+            work_alpha,
+            s_mask,
+            bg_mode=options.bg_mode,
+            bg_blur_radius=options.bg_blur_radius,
+            bg_color=options.bg_color,
+        )
+        notes.append(f"Background Studio applied ({options.bg_mode})")
     timings["polish"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
     # 11. Metrics & difference heatmap

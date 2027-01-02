@@ -530,3 +530,57 @@ def test_white_balance_and_auto_tone_correct_dark_warm_cast():
     lum_out = float((0.2126 * balanced[..., 0] + 0.7152 * balanced[..., 1] + 0.0722 * balanced[..., 2]).mean())
     assert abs(lum_out - lum_in) < 0.01, "White balance should preserve luminance"
     assert abs(float(balanced[..., 0].mean() - balanced[..., 2].mean())) < abs(float(scene[..., 0].mean() - scene[..., 2].mean()))
+
+
+def test_tone_curve_and_vignette_transform_accurately():
+    from fovara.engine.postprocess import apply_tone_curve, apply_vignette, eval_tone_curve_lut
+
+    # Identity curve returns None LUT
+    assert eval_tone_curve_lut([[0, 0], [0.5, 0.5], [1, 1]]) is None
+
+    # Soft S-curve darkens shadows and brightens highlights while keeping midtones anchored
+    grad = np.tile(np.linspace(0.0, 1.0, 256, dtype=np.float32)[None, :, None], (32, 1, 3))
+    s_pts = [[0.0, 0.0], [0.25, 0.16], [0.5, 0.5], [0.75, 0.84], [1.0, 1.0]]
+    curved = apply_tone_curve(grad, s_pts)
+    assert float(curved[:, 64, 0].mean()) < 0.20
+    assert abs(float(curved[:, 128, 0].mean()) - 0.5) < 0.02
+    assert float(curved[:, 192, 0].mean()) > 0.80
+
+    # Negative vignette darkens corners relative to center
+    flat = np.full((128, 128, 3), 0.65, dtype=np.float32)
+    vig = apply_vignette(flat, strength=-0.6)
+    center_val = float(vig[60:68, 60:68].mean())
+    corner_val = float(vig[:12, :12].mean())
+    assert abs(center_val - 0.65) < 0.01
+    assert corner_val < center_val - 0.15
+
+
+def test_background_studio_remove_blur_and_solid():
+    from fovara.engine.subject_mask import apply_background_studio
+
+    scene = np.full((128, 128, 3), 0.25, dtype=np.float32)
+    # High-frequency background grid so blur measurably lowers variance
+    scene[::4, :, :] = 0.85
+    scene[:, ::4, :] = 0.85
+    # Solid foreground disc in center
+    mask = np.zeros((128, 128), dtype=np.float32)
+    cv2.circle(mask, (64, 64), 30, 1.0, -1)
+    scene[mask > 0.5] = (0.75, 0.35, 0.25)
+
+    # Remove mode writes transparent alpha outside subject and opaque inside
+    _, rm_alpha = apply_background_studio(scene, None, mask, bg_mode="remove")
+    assert rm_alpha is not None
+    assert float(rm_alpha[60:68, 60:68].mean()) > 0.98
+    assert float(rm_alpha[:16, :16].mean()) < 0.02
+
+    # Blur mode softens background while preserving sharp center
+    bl_rgb, bl_alpha = apply_background_studio(scene, None, mask, bg_mode="blur", bg_blur_radius=12.0)
+    assert bl_alpha is None
+    assert float(bl_rgb[:24, :24].std()) < float(scene[:24, :24].std()) * 0.5
+    assert float(np.abs(bl_rgb[60:68, 60:68] - scene[60:68, 60:68]).max()) < 0.01
+
+    # Solid mode paints exact backdrop hex color outside subject
+    so_rgb, _ = apply_background_studio(scene, None, mask, bg_mode="solid", bg_color="#102030")
+    assert abs(float(so_rgb[:12, :12, 0].mean()) - (0x10 / 255.0)) < 0.01
+    assert abs(float(so_rgb[:12, :12, 2].mean()) - (0x30 / 255.0)) < 0.01
+    assert float(np.abs(so_rgb[60:68, 60:68] - scene[60:68, 60:68]).max()) < 0.01

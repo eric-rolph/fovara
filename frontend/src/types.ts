@@ -140,6 +140,9 @@ export interface PipelineOptions {
   ai_deblur: boolean;
   subject_mask_only: boolean;
   subject_feather: number;
+  bg_mode: "keep" | "remove" | "blur" | "solid";
+  bg_blur_radius: number;
+  bg_color: string;
   film_grain: number;
   temperature: number;
   tint: number;
@@ -151,6 +154,8 @@ export interface PipelineOptions {
   shadows: number;
   highlights: number;
   vibrance: number;
+  vignette: number;
+  tone_curve: [number, number][] | null;
 }
 
 export interface EnhanceMetrics {
@@ -212,11 +217,19 @@ export interface Preset {
 export type ViewMode = "split" | "side_by_side" | "loupe" | "heatmap" | "enhanced" | "original";
 export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect";
 
+export interface LookSnapshot {
+  id: string;
+  name: string;
+  options: PipelineOptions;
+}
+
 export interface SessionImageItem {
   record: ImageRecord;
   edgeRecord?: ImageRecord;
   edgeResult?: EnhanceResult | null;
   edgeJobId?: string | null;
+  savedOptions?: PipelineOptions;
+  snapshots?: LookSnapshot[];
   diagnostics: ImageDiagnostics | null;
   result: EnhanceResult | null;
   jobId: string | null;
@@ -262,6 +275,9 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   ai_deblur: false,
   subject_mask_only: false,
   subject_feather: 8,
+  bg_mode: "keep",
+  bg_blur_radius: 14,
+  bg_color: "#ffffff",
   film_grain: 0.0,
   temperature: 0.0,
   tint: 0.0,
@@ -273,4 +289,6 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   shadows: 0.0,
   highlights: 0.0,
   vibrance: 0.0,
+  vignette: 0.0,
+  tone_curve: null,
 };

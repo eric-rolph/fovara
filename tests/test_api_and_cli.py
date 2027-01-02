@@ -151,6 +151,31 @@ def test_api_end_to_end():
         assert pj["status"] == "done", pj
         assert any("Auto-Tone" in n for n in pj["result"]["notes"])
 
+        # Fovara 3.0 Background Studio + Vignette + Spline Tone Curve via /api/enhance
+        r_v3 = client.post(
+            "/api/enhance",
+            json={
+                "image_id": samples[0]["id"],
+                "options": {
+                    "model_id": "none",
+                    "scale_factor": 1.0,
+                    "bg_mode": "blur",
+                    "bg_blur_radius": 10.0,
+                    "vignette": -0.3,
+                    "tone_curve": [[0.0, 0.0], [0.25, 0.18], [0.5, 0.52], [0.75, 0.82], [1.0, 1.0]],
+                },
+            },
+        )
+        assert r_v3.status_code == 200
+        v3id = r_v3.json()["job"]["id"]
+        for _ in range(120):
+            v3j = client.get(f"/api/jobs/{v3id}").json()["job"]
+            if v3j["status"] in ("done", "error", "cancelled"):
+                break
+            time.sleep(0.2)
+        assert v3j["status"] == "done", v3j
+        assert any("Background Studio" in n for n in v3j["result"]["notes"])
+
 
 def test_cli_commands(tmp_path: Path):
     py = sys.executable

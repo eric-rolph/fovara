@@ -202,6 +202,41 @@ const DICT = {
     qualityScorecard: "Scorecard",
     dynamicRange: "DR",
     haloSafe: "Zero-Halo",
+    toneCurve: "Tone curve",
+    curveLinear: "Linear",
+    curveSoftS: "Soft S",
+    curvePunchy: "Punchy",
+    curveMatte: "Matte",
+    curveLift: "Lift",
+    vignette: "Vignette",
+    bgStudio: "Background studio",
+    bgKeep: "Keep",
+    bgRemove: "Remove",
+    bgBlur: "Bokeh",
+    bgSolid: "Solid",
+    bgBlurAmount: "Bokeh blur",
+    bgColor: "Backdrop color",
+    snapshots: "Snapshots",
+    saveSnapshot: "+ Save look",
+    syncAll: "Sync all",
+    syncedAll: "Synced settings to queue",
+    autoLevel: "Auto-level",
+    estSize: "Est. size",
+    removeItem: "Remove",
+    preset4k: "4K",
+    presetIg: "IG 4:5",
+    presetYt: "YT 16:9",
+    presetSquare: "2K 1:1",
+    presetPrint: "8×10 Print",
+    brushSize: "Size",
+    tipAutoLevel: "Detect horizon and straighten automatically",
+    tipEraser: "Toggle eraser",
+    tipAutoScratch: "Auto-detect film dust and scratches",
+    tipClearMask: "Clear active mask",
+    tipRotate90: "Rotate 90 degrees",
+    tipFlipH: "Flip horizontal",
+    tipFlipV: "Flip vertical",
+    tipResetCrop: "Reset crop",
   },
   zh: {
     open: "打开",
@@ -404,6 +439,41 @@ const DICT = {
     qualityScorecard: "质量评分",
     dynamicRange: "动态范围",
     haloSafe: "零光晕",
+    toneCurve: "影调曲线",
+    curveLinear: "线性",
+    curveSoftS: "柔 S",
+    curvePunchy: "强反差",
+    curveMatte: "哑光",
+    curveLift: "提亮",
+    vignette: "暗角",
+    bgStudio: "背景工作室",
+    bgKeep: "保留",
+    bgRemove: "抠图透明",
+    bgBlur: "大光圈虚化",
+    bgSolid: "纯色背景",
+    bgBlurAmount: "虚化强度",
+    bgColor: "背景颜色",
+    snapshots: "造型快照",
+    saveSnapshot: "+ 保存造型",
+    syncAll: "同步全部",
+    syncedAll: "已同步参数至队列",
+    autoLevel: "自动水平",
+    estSize: "预计大小",
+    removeItem: "移除",
+    preset4k: "4K",
+    presetIg: "IG 4:5",
+    presetYt: "YT 16:9",
+    presetSquare: "2K 方图",
+    presetPrint: "8×10 打印",
+    brushSize: "大小",
+    tipAutoLevel: "自动检测地平线并拉直",
+    tipEraser: "切换橡皮擦",
+    tipAutoScratch: "自动检测胶片灰尘与划痕",
+    tipClearMask: "清除当前遮罩",
+    tipRotate90: "顺时针旋转 90°",
+    tipFlipH: "水平翻转",
+    tipFlipV: "垂直翻转",
+    tipResetCrop: "重置裁剪",
   },
 } as const;
 
@@ -430,6 +500,18 @@ const PRESET_ZH: Record<string, string> = {
 
 export function translatePresetName(lang: Lang, name: string): string {
   return lang === "zh" ? PRESET_ZH[name] ?? name : name;
+}
+
+const SAMPLE_ZH: Record<string, string> = {
+  compressed_landscape: "压缩风景图",
+  soft_ui_screenshot: "模糊界面截图",
+  cel_illustration: "赛璐珞插画",
+  vintage_scratched_bw: "老照片划痕黑白",
+};
+
+export function translateSampleName(lang: Lang, filename: string): string {
+  const stem = filename.replace(/\.[^.]+$/, "");
+  return lang === "zh" ? SAMPLE_ZH[stem] ?? stem.replace(/_/g, " ") : stem.replace(/_/g, " ");
 }
 
 const MODEL_NAME_ZH: Record<string, string> = {
@@ -531,6 +613,8 @@ export function translateRuntimeStatus(lang: Lang, msg: string): string {
   if (sl.includes("running webgpu / worker optical sharpen")) return "正在运行 WebGPU / 光学锐化...";
   if (sl.includes("computing heatmap and polish")) return "正在生成差异热力图与微调...";
   if (sl.includes("isolating foreground subject")) return "正在分割前景主体 (U²-Netp)...";
+  if (sl.includes("running u2-netp background studio")) return "正在运行 U²-Netp 背景工作室...";
+  if (sl.includes("applying studio background")) return "正在合成工作室背景...";
   if (sl.includes("running nafnet neural blind deblur")) return "正在运行 NAFNet 神经盲去模糊...";
   if (sl.includes("inpainting masked regions in browser")) return "正在浏览器中修复划痕遮罩...";
   if (sl.includes("starting browser batch zip")) return "正在启动浏览器批量 ZIP 导出...";

@@ -286,6 +286,106 @@ def estimate_auto_tone(rgb: np.ndarray) -> dict[str, float]:
     }
 
 
+def eval_tone_curve_lut(points: list[list[float]] | list[tuple[float, float]] | None) -> np.ndarray | None:
+    """Evaluate a smooth monotone-cubic (Fritsch-Carlson) 256-entry LUT in [0, 1]."""
+    if not points or len(points) < 2:
+        return None
+    pts = sorted(
+        [(float(np.clip(p[0], 0.0, 1.0)), float(np.clip(p[1], 0.0, 1.0))) for p in points if len(p) >= 2],
+        key=lambda p: p[0],
+    )
+    # Deduplicate close x coordinates
+    dedup: list[tuple[float, float]] = []
+    for x, y in pts:
+        if dedup and abs(x - dedup[-1][0]) < 1e-4:
+            dedup[-1] = (x, y)
+        else:
+            dedup.append((x, y))
+    if len(dedup) < 2:
+        return None
+    if dedup[0][0] > 0.0:
+        dedup.insert(0, (0.0, dedup[0][1]))
+    if dedup[-1][0] < 1.0:
+        dedup.append((1.0, dedup[-1][1]))
+
+    xs = np.array([p[0] for p in dedup], dtype=np.float64)
+    ys = np.array([p[1] for p in dedup], dtype=np.float64)
+    n = len(xs)
+    dx = np.diff(xs)
+    dy = np.diff(ys)
+    m = dy / np.maximum(dx, 1e-6)
+
+    tangents = np.zeros(n, dtype=np.float64)
+    tangents[0] = m[0]
+    tangents[-1] = m[-1]
+    for i in range(1, n - 1):
+        if m[i - 1] * m[i] <= 0.0:
+            tangents[i] = 0.0
+        else:
+            tangents[i] = 0.5 * (m[i - 1] + m[i])
+
+    for i in range(n - 1):
+        if abs(m[i]) < 1e-9:
+            tangents[i] = 0.0
+            tangents[i + 1] = 0.0
+        else:
+            a = tangents[i] / m[i]
+            b = tangents[i + 1] / m[i]
+            s = a * a + b * b
+            if s > 9.0:
+                t = 3.0 / math.sqrt(s)
+                tangents[i] = t * a * m[i]
+                tangents[i + 1] = t * b * m[i]
+
+    grid = np.linspace(0.0, 1.0, 256, dtype=np.float64)
+    lut = np.empty(256, dtype=np.float32)
+    seg = 0
+    for idx, x in enumerate(grid):
+        while seg < n - 2 and x > xs[seg + 1]:
+            seg += 1
+        h = max(dx[seg], 1e-6)
+        u = (x - xs[seg]) / h
+        u2 = u * u
+        u3 = u2 * u
+        h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+        h10 = u3 - 2.0 * u2 + u
+        h01 = -2.0 * u3 + 3.0 * u2
+        h11 = u3 - u2
+        y = h00 * ys[seg] + h10 * h * tangents[seg] + h01 * ys[seg + 1] + h11 * h * tangents[seg + 1]
+        lut[idx] = float(np.clip(y, 0.0, 1.0))
+
+    if float(np.max(np.abs(lut - grid.astype(np.float32)))) < 1e-3:
+        return None
+    return lut
+
+
+def apply_tone_curve(rgb: np.ndarray, points: list[list[float]] | list[tuple[float, float]] | None) -> np.ndarray:
+    """Apply a monotone-cubic RGB tone curve via 256-entry interpolated LUT."""
+    lut = eval_tone_curve_lut(points)
+    if lut is None:
+        return rgb
+    scaled = np.clip(rgb.astype(np.float32), 0.0, 1.0) * 255.0
+    i0 = np.floor(scaled).astype(np.int32)
+    i1 = np.minimum(i0 + 1, 255)
+    frac = scaled - i0
+    out = lut[i0] * (1.0 - frac) + lut[i1] * frac
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_vignette(rgb: np.ndarray, strength: float = 0.0) -> np.ndarray:
+    """Smooth radial studio vignette (negative darkens corners, positive lifts optical falloff)."""
+    s = float(np.clip(strength, -1.0, 1.0))
+    if abs(s) <= 0.005:
+        return rgb
+    h, w = rgb.shape[:2]
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    r2 = 0.5 * (xx * xx + yy * yy)  # 0 at center, 1.0 at corners
+    falloff = np.clip((r2 - 0.12) / 0.88, 0.0, 1.0)
+    gain = np.clip(1.0 + s * 0.65 * falloff, 0.15, 1.85)[:, :, None]
+    return np.ascontiguousarray(np.clip(rgb.astype(np.float32) * gain, 0.0, 1.0), dtype=np.float32)
+
+
 def apply_polish(
     rgb: np.ndarray,
     *,
@@ -310,6 +410,8 @@ def apply_polish(
     shadows: float = 0.0,  # -1..1 smooth shadow recovery
     highlights: float = 0.0,  # -1..1 smooth highlight recovery
     vibrance: float = 0.0,  # -1..1
+    vignette: float = 0.0,  # -1..1 radial studio vignette
+    tone_curve: list[list[float]] | list[tuple[float, float]] | None = None,
     seed: int = 42,
 ) -> np.ndarray:
     out = rgb.astype(np.float32)
@@ -382,6 +484,14 @@ def apply_polish(
         lum = (0.299 * out[..., 0:1] + 0.587 * out[..., 1:2] + 0.114 * out[..., 2:3])
         boost = 1.0 + v * (1.0 - sat) * 0.8
         out = lum + (out - lum) * boost
+
+    # Spline Tone Curve LUT
+    if tone_curve and len(tone_curve) >= 2:
+        out = apply_tone_curve(np.clip(out, 0.0, 1.0), tone_curve)
+
+    # Smooth Radial Studio Vignette
+    if abs(vignette) > 0.005:
+        out = apply_vignette(np.clip(out, 0.0, 1.0), strength=vignette)
 
     # Subtle organic luminance film grain
     if film_grain > 0.005:

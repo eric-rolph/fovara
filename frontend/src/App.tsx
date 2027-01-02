@@ -37,6 +37,7 @@ import { ArenaModal } from "./components/ArenaModal";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { HistogramPanel } from "./components/HistogramPanel";
 import { ModelManagerModal } from "./components/ModelManagerModal";
+import { ToneCurvePanel } from "./components/ToneCurvePanel";
 import { ViewportCanvas } from "./components/ViewportCanvas";
 import {
   t,
@@ -165,7 +166,7 @@ export default function App() {
   const [showBridgePopover, setShowBridgePopover] = useState(false);
   const [bridgeInput, setBridgeInput] = useState<string>(() => getBridgeState().url);
   const [bridgeBusy, setBridgeBusy] = useState(false);
-  const [bridgeNote, setBridgeNote] = useState<string | null>(null);
+  const [bridgeNoteKey, setBridgeNoteKey] = useState<{ key: "handedOffToLocal" | "autoToneApplied" | "syncedAll"; count?: number } | null>(null);
   const [undoStack, setUndoStack] = useState<PipelineOptions[]>([]);
   const [redoStack, setRedoStack] = useState<PipelineOptions[]>([]);
   const [displayScalePct, setDisplayScalePct] = useState<number>(100);
@@ -174,6 +175,7 @@ export default function App() {
   const [showCustomSize, setShowCustomSize] = useState<boolean>(false);
   const [copiedPng, setCopiedPng] = useState<boolean>(false);
   const prevEdgeViewRef = useRef<ViewMode>("split");
+  const desiredLocalViewRef = useRef<ViewMode | null>(null);
 
   const activeItem = useMemo(
     () => items.find((it) => it.record.id === activeId) ?? null,
@@ -299,6 +301,10 @@ export default function App() {
                         : it
                     )
                   );
+                  if (desiredLocalViewRef.current) {
+                    setViewMode(desiredLocalViewRef.current);
+                    desiredLocalViewRef.current = null;
+                  }
                 } else if (job.status === "error" || job.status === "cancelled") {
                   setLivePreviewUrl(null);
                   if (job.status === "error") {
@@ -592,6 +598,10 @@ export default function App() {
                   : it
               )
             );
+            if (desiredLocalViewRef.current) {
+              setViewMode(desiredLocalViewRef.current);
+              desiredLocalViewRef.current = null;
+            }
           } else if (cur.status === "error") {
             setLivePreviewUrl(null);
             setItems((prev) =>
@@ -678,6 +688,8 @@ export default function App() {
     options.shadows,
     options.highlights,
     options.vibrance,
+    options.vignette,
+    options.tone_curve,
   ]);
 
   const handleBatchAll = async () => {
@@ -782,8 +794,8 @@ export default function App() {
         dehaze: recipe.dehaze ?? prev.dehaze,
         vibrance: recipe.vibrance ?? prev.vibrance,
       }));
-      setBridgeNote(t(lang, "autoToneApplied"));
-      window.setTimeout(() => setBridgeNote(null), 2200);
+      setBridgeNoteKey({ key: "autoToneApplied" });
+      window.setTimeout(() => setBridgeNoteKey(null), 2200);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -814,7 +826,8 @@ export default function App() {
   const handleSwitchEngine = async (target: "edge" | "local", customUrl?: string) => {
     setBridgeBusy(true);
     setErrorMsg(null);
-    setBridgeNote(null);
+    setBridgeNoteKey(null);
+    setActiveJob((cur) => (cur && (cur.status === "queued" || cur.status === "running") ? null : cur));
     try {
       const prevItems = items;
       const prevActiveId = activeId;
@@ -830,7 +843,10 @@ export default function App() {
         setLivePreviewUrl(null);
         if (target === "local") {
           prevEdgeViewRef.current = viewMode;
+          desiredLocalViewRef.current = viewMode === "heatmap" ? "heatmap" : null;
           setViewMode("split");
+        } else {
+          desiredLocalViewRef.current = null;
         }
         await refreshModels();
         await refreshPresets();
@@ -870,7 +886,7 @@ export default function App() {
             if (prevActiveId && idMap.has(prevActiveId)) {
               setActiveId(idMap.get(prevActiveId)!.id);
             }
-            setBridgeNote(`${t(lang, "handedOffToLocal")} (${moved})`);
+            setBridgeNoteKey({ key: "handedOffToLocal", count: moved });
           }
         } else if (target === "edge") {
           // Restore original browser-local ImageRecords synchronously so activeId never clears to null
@@ -896,6 +912,89 @@ export default function App() {
     } finally {
       setBridgeBusy(false);
     }
+  };
+
+  const handleSaveSnapshot = () => {
+    if (!activeItem) return;
+    const count = (activeItem.snapshots?.length ?? 0) + 1;
+    const snap = {
+      id: `snap_${Date.now().toString(36)}`,
+      name: `Look ${count}`,
+      options: { ...options, tone_curve: options.tone_curve ? options.tone_curve.map(([x, y]): [number, number] => [x, y]) : null },
+    };
+    setItems((prev) =>
+      prev.map((it) =>
+        it.record.id === activeItem.record.id
+          ? { ...it, snapshots: [...(it.snapshots ?? []).slice(-7), snap] }
+          : it
+      )
+    );
+  };
+
+  const handleSyncAll = () => {
+    if (items.length < 2) return;
+    const snapOpts: PipelineOptions = {
+      ...options,
+      crop: null,
+      rotate_deg: 0,
+      straighten_deg: 0,
+      flip_h: false,
+      flip_v: false,
+      tone_curve: options.tone_curve ? options.tone_curve.map(([x, y]): [number, number] => [x, y]) : null,
+    };
+    setItems((prev) => prev.map((it) => ({ ...it, savedOptions: { ...snapOpts } })));
+    setBridgeNoteKey({ key: "syncedAll" });
+    window.setTimeout(() => setBridgeNoteKey(null), 1800);
+  };
+
+  const handleSelectQueueItem = (targetId: string) => {
+    if (targetId === activeId) return;
+    const curId = activeId;
+    const targetItem = items.find((it) => it.record.id === targetId);
+    setItems((prev) =>
+      prev.map((it) => (it.record.id === curId ? { ...it, savedOptions: { ...options } } : it))
+    );
+    setActiveId(targetId);
+    setZoom(1);
+    setLivePreviewUrl(null);
+    if (targetItem?.savedOptions) {
+      setOptions({ ...targetItem.savedOptions });
+    }
+  };
+
+  const handleRemoveItem = (remId: string) => {
+    setItems((prev) => {
+      const kept = prev.filter((it) => it.record.id !== remId);
+      if (activeId === remId) {
+        setActiveId(kept[0]?.record.id ?? null);
+      }
+      return kept;
+    });
+  };
+
+  const handleAutoLevel = async () => {
+    if (!activeItem) return;
+    try {
+      const angle = await api.estimateHorizonAngle(activeItem.record.id);
+      updateOpt("straighten_deg", angle);
+    } catch {
+      // ignore
+    }
+  };
+
+  const estimateExportSizeLabel = (outW: number, outH: number, fmt: string, qual: number): string => {
+    const px = Math.max(1, outW * outH);
+    let bpp = 1.65;
+    if (fmt === "png") bpp = 1.75;
+    else if (fmt === "png16") bpp = 3.8;
+    else if (fmt === "tiff") bpp = 2.4;
+    else if (fmt === "tiff16") bpp = 5.4;
+    else if (fmt === "jpg") bpp = 0.08 + Math.pow(Math.max(0.3, qual / 100), 2.8) * 0.42;
+    else if (fmt === "webp") bpp = 0.05 + Math.pow(Math.max(0.3, qual / 100), 2.6) * 0.28;
+    const bytes = px * bpp;
+    return bytes >= 1024 * 1024
+      ? `~${(bytes / (1024 * 1024)).toFixed(1)} MB`
+      : `~${Math.max(1, Math.round(bytes / 1024))} KB`;
   };
 
   const isRunning = activeJob?.status === "queued" || activeJob?.status === "running";
@@ -1085,7 +1184,7 @@ export default function App() {
             <Cpu size={13} />
             {!edgeReady && hardware?.available_devices && hardware.available_devices.length > 1 ? (
               <select
-                aria-label="Compute device"
+                aria-label={t(lang, "tipActiveDevice")}
                 className="device-select"
                 value={hardware.device}
                 onChange={async (e) => {
@@ -1132,7 +1231,10 @@ export default function App() {
             onLoupePowerChange={setLoupePower}
             showClipping={showClipping}
             activeJob={activeJob}
-            onCancelJob={() => activeJob && api.cancelJob(activeJob.id)}
+            onCancelJob={() => {
+              if (activeJob) void api.cancelJob(activeJob.id).catch(() => {});
+              setActiveJob(null);
+            }}
             onFilesDropped={handleFiles}
             onPickSample={(s) => addImageRecord(s)}
             onOpenFileDialog={() => fileInputRef.current?.click()}
@@ -1146,6 +1248,7 @@ export default function App() {
             onFlipV={() => updateOpt("flip_v", !options.flip_v)}
             straightenDeg={options.straighten_deg}
             onStraightenChange={(d) => updateOpt("straighten_deg", d)}
+            onAutoLevel={edgeReady ? handleAutoLevel : undefined}
             onAutoScratchMask={async () => {
               if (!activeItem) return null;
               const r = await api.autoScratchMask(activeItem.record.id, {
@@ -1333,6 +1436,23 @@ export default function App() {
                   </option>
                 ))}
               </select>
+              {activeItem && (
+                <div className="snapshot-strip">
+                  <button type="button" className="snap-chip" onClick={handleSaveSnapshot}>
+                    {t(lang, "saveSnapshot")}
+                  </button>
+                  {(activeItem.snapshots ?? []).map((snap) => (
+                    <button
+                      key={snap.id}
+                      type="button"
+                      className="snap-chip"
+                      onClick={() => commitOptions(() => ({ ...snap.options }))}
+                    >
+                      {lang === "zh" ? snap.name.replace(/^Look /, "造型 ") : snap.name}
+                    </button>
+                  ))}
+                </div>
+              )}
             </section>
 
             {/* Upscale & Sizing */}
@@ -1472,34 +1592,61 @@ export default function App() {
                 </button>
               </div>
               {(showCustomSize || options.target_width || options.target_height) && (
-                <div className="two-col field">
-                  <div>
-                    <div className="field-label"><span>{t(lang, "exactWidth")}</span></div>
-                    <input
-                      id="target-width"
-                      name="target_width"
-                      type="number"
-                      className="num-input tabular"
-                      placeholder={t(lang, "autoPlaceholder")}
-                      value={options.target_width ?? ""}
-                      onChange={(e) =>
-                        updateOpt("target_width", e.target.value ? Number(e.target.value) : null)
-                      }
-                    />
+                <div className="field">
+                  <div className="size-preset-row">
+                    {[
+                      { label: t(lang, "preset4k"), w: 3840, h: 2160 },
+                      { label: t(lang, "presetIg"), w: 1080, h: 1350 },
+                      { label: t(lang, "presetYt"), w: 1920, h: 1080 },
+                      { label: t(lang, "presetSquare"), w: 2048, h: 2048 },
+                      { label: t(lang, "presetPrint"), w: 2400, h: 3000 },
+                    ].map((sp) => (
+                      <button
+                        key={sp.label}
+                        type="button"
+                        className="curve-chip"
+                        onClick={() =>
+                          commitOptions((prev) => ({
+                            ...prev,
+                            model_id: prev.model_id === "auto" ? "general" : prev.model_id,
+                            target_width: sp.w,
+                            target_height: sp.h,
+                          }))
+                        }
+                      >
+                        {sp.label}
+                      </button>
+                    ))}
                   </div>
-                  <div>
-                    <div className="field-label"><span>{t(lang, "exactHeight")}</span></div>
-                    <input
-                      id="target-height"
-                      name="target_height"
-                      type="number"
-                      className="num-input tabular"
-                      placeholder={t(lang, "autoPlaceholder")}
-                      value={options.target_height ?? ""}
-                      onChange={(e) =>
-                        updateOpt("target_height", e.target.value ? Number(e.target.value) : null)
-                      }
-                    />
+                  <div className="two-col">
+                    <div>
+                      <div className="field-label"><span>{t(lang, "exactWidth")}</span></div>
+                      <input
+                        id="target-width"
+                        name="target_width"
+                        type="number"
+                        className="num-input tabular"
+                        placeholder={t(lang, "autoPlaceholder")}
+                        value={options.target_width ?? ""}
+                        onChange={(e) =>
+                          updateOpt("target_width", e.target.value ? Number(e.target.value) : null)
+                        }
+                      />
+                    </div>
+                    <div>
+                      <div className="field-label"><span>{t(lang, "exactHeight")}</span></div>
+                      <input
+                        id="target-height"
+                        name="target_height"
+                        type="number"
+                        className="num-input tabular"
+                        placeholder={t(lang, "autoPlaceholder")}
+                        value={options.target_height ?? ""}
+                        onChange={(e) =>
+                          updateOpt("target_height", e.target.value ? Number(e.target.value) : null)
+                        }
+                      />
+                    </div>
                   </div>
                 </div>
               )}
@@ -1846,6 +1993,69 @@ export default function App() {
                       onChange={setLivePreviewOn}
                     />
                   )}
+                  <div className="field" style={{ marginTop: 8 }}>
+                    <div className="field-label">
+                      <span>{t(lang, "bgStudio")}</span>
+                    </div>
+                    <div className="segmented" style={{ width: "100%" }}>
+                      {(
+                        [
+                          { id: "keep", label: t(lang, "bgKeep") },
+                          { id: "remove", label: t(lang, "bgRemove") },
+                          { id: "blur", label: t(lang, "bgBlur") },
+                          { id: "solid", label: t(lang, "bgSolid") },
+                        ] as const
+                      ).map((bm) => (
+                        <button
+                          key={bm.id}
+                          type="button"
+                          className={`segmented-btn ${options.bg_mode === bm.id ? "active" : ""}`}
+                          style={{ flex: 1, fontSize: 11, padding: "4px 4px" }}
+                          onClick={() => updateOpt("bg_mode", bm.id)}
+                        >
+                          {bm.label}
+                        </button>
+                      ))}
+                    </div>
+                    {options.bg_mode === "blur" && (
+                      <div className="sub-control" style={{ marginTop: 6 }}>
+                        <div className="field-label">
+                          <span>{t(lang, "bgBlurAmount")}</span>
+                          <span className="field-value tabular">{Math.round(options.bg_blur_radius)} px</span>
+                        </div>
+                        <input
+                          type="range"
+                          className="slider"
+                          min={4}
+                          max={40}
+                          step={1}
+                          value={options.bg_blur_radius}
+                          onChange={(e) => updateOpt("bg_blur_radius", Number(e.target.value))}
+                        />
+                      </div>
+                    )}
+                    {options.bg_mode === "solid" && (
+                      <div className="bg-swatch-row">
+                        {["#ffffff", "#14161b", "#e8edf5", "#d9c7b2", "#264653"].map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            className={`bg-swatch ${options.bg_color.toLowerCase() === hex ? "active" : ""}`}
+                            style={{ background: hex }}
+                            aria-label={`${t(lang, "bgColor")} ${hex}`}
+                            onClick={() => updateOpt("bg_color", hex)}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          aria-label={t(lang, "bgColor")}
+                          value={options.bg_color}
+                          onChange={(e) => updateOpt("bg_color", e.target.value)}
+                          style={{ width: 28, height: 24, border: 0, background: "transparent", cursor: "pointer" }}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
             </section>
@@ -2037,20 +2247,47 @@ export default function App() {
                       onChange={(e) => updateOpt("vibrance", Number(e.target.value))}
                     />
                   </div>
+                  <div className="field">
+                    <div className="field-label">
+                      <span>{t(lang, "vignette")}</span>
+                      <span className="field-value tabular">{Math.round((options.vignette ?? 0) * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      className="slider"
+                      min={-1}
+                      max={1}
+                      step={0.02}
+                      value={options.vignette ?? 0}
+                      onChange={(e) => updateOpt("vignette", Number(e.target.value))}
+                    />
+                  </div>
+                  <ToneCurvePanel
+                    lang={lang}
+                    points={options.tone_curve}
+                    onChange={(pts) => updateOpt("tone_curve", pts)}
+                  />
                 </>
               )}
             </section>
           </div>
 
           <div className="inspector-footer">
-            {bridgeNote && (
+            {bridgeNoteKey && (
               <div style={{ fontSize: 11.5, color: "var(--success)", padding: "4px 6px", borderRadius: 5, background: "rgba(70,181,124,0.1)" }}>
-                {translateRuntimeStatus(lang, bridgeNote)}
+                {t(lang, bridgeNoteKey.key)}
+                {bridgeNoteKey.count ? ` (${bridgeNoteKey.count})` : ""}
               </div>
             )}
             {errorMsg && <div className="error-banner">{errorMsg}</div>}
             {isRunning ? (
-              <button className="primary-btn danger-btn" onClick={() => activeJob && api.cancelJob(activeJob.id)}>
+              <button
+                className="primary-btn danger-btn"
+                onClick={() => {
+                  if (activeJob) void api.cancelJob(activeJob.id).catch(() => {});
+                  setActiveJob(null);
+                }}
+              >
                 {t(lang, "cancelProcessing")}
               </button>
             ) : (
@@ -2112,10 +2349,14 @@ export default function App() {
                     </div>
                     <Toggle title={t(lang, "keepExif")} checked={preserveExif} onChange={setPreserveExif} />
                     <Toggle title={t(lang, "keepMtime")} checked={preserveMtime} onChange={setPreserveMtime} />
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--ink-muted)", margin: "6px 0" }}>
+                      <span>{t(lang, "estSize")}</span>
+                      <span className="tabular">{estimateExportSizeLabel(res.output_size[0], res.output_size[1], exportFmt, exportQuality)}</span>
+                    </div>
                     <button
                       type="button"
                       className="tool-btn"
-                      style={{ width: "100%", justifyContent: "center", marginTop: 6 }}
+                      style={{ width: "100%", justifyContent: "center", marginTop: 4 }}
                       onClick={handleExportSplitCard}
                     >
                       <ImageIcon size={14} /> {t(lang, "exportSplitCard")}
@@ -2135,28 +2376,44 @@ export default function App() {
             <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
               {t(lang, "queue")} ({items.length})
             </span>
-            <button
-              className="link-btn"
-              disabled={isRunning || items.length < 1}
-              style={{ opacity: items.length < 1 ? 0.4 : 1 }}
-              onClick={handleBatchAll}
-            >
-              {edgeReady ? t(lang, "exportZip") : t(lang, "exportAll")}
-            </button>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <button
+                className="link-btn"
+                disabled={isRunning || items.length < 1}
+                style={{ opacity: items.length < 1 ? 0.4 : 1 }}
+                onClick={handleBatchAll}
+              >
+                {edgeReady ? t(lang, "exportZip") : t(lang, "exportAll")}
+              </button>
+              {items.length >= 2 && (
+                <button className="link-btn" style={{ color: "var(--ink-secondary)" }} onClick={handleSyncAll}>
+                  {t(lang, "syncAll")}
+                </button>
+              )}
+            </div>
           </div>
           {items.map((it) => (
-            <button
-              key={it.record.id}
-              className={`film-item ${it.record.id === activeId ? "active" : ""}`}
-              onClick={() => {
-                setActiveId(it.record.id);
-                setZoom(1);
-              }}
-              title={it.record.name}
-            >
-              <img src={getThumbSrc(it.record)} alt={it.record.name} />
-              {it.status !== "idle" && <span className={`film-dot ${it.status}`} />}
-            </button>
+            <div key={it.record.id} className="film-item-wrap">
+              <button
+                className={`film-item ${it.record.id === activeId ? "active" : ""}`}
+                onClick={() => handleSelectQueueItem(it.record.id)}
+                title={it.record.name}
+              >
+                <img src={getThumbSrc(it.record)} alt={it.record.name} />
+                {it.status !== "idle" && <span className={`film-dot ${it.status}`} />}
+              </button>
+              <button
+                type="button"
+                className="film-remove"
+                aria-label={t(lang, "removeItem")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleRemoveItem(it.record.id);
+                }}
+              >
+                ×
+              </button>
+            </div>
           ))}
         </footer>
       )}
@@ -2187,6 +2444,15 @@ export default function App() {
             if (activeItem) {
               list.push({ id: "enhance", group: t(lang, "enhanceImage"), label: t(lang, "enhanceImage"), run: () => void handleEnhance() });
               list.push({ id: "auto-tone", group: t(lang, "colorPolish"), label: t(lang, "autoTone"), run: () => void handleAutoTone() });
+              list.push({ id: "bg-rm", group: t(lang, "bgStudio"), label: t(lang, "bgRemove"), run: () => updateOpt("bg_mode", "remove") });
+              list.push({ id: "bg-blur", group: t(lang, "bgStudio"), label: t(lang, "bgBlur"), run: () => updateOpt("bg_mode", "blur") });
+              list.push({ id: "snap", group: t(lang, "snapshots"), label: t(lang, "saveSnapshot"), run: handleSaveSnapshot });
+              if (edgeReady) {
+                list.push({ id: "auto-level", group: t(lang, "crop"), label: t(lang, "autoLevel"), run: () => void handleAutoLevel() });
+              }
+              if (items.length >= 2) {
+                list.push({ id: "sync-all", group: t(lang, "queue"), label: t(lang, "syncAll"), run: handleSyncAll });
+              }
               list.push({ id: "clip", group: t(lang, "histogram"), label: t(lang, "clippingOverlay"), shortcut: "J", run: () => setShowClipping((v) => !v) });
               list.push({ id: "arena", group: t(lang, "arena"), label: t(lang, "multiModelArena"), run: () => setShowArena(true) });
             }

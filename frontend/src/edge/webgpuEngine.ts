@@ -1,7 +1,7 @@
 import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
 import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
-import { runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
+import { buildToneCurveLut, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
 import { buildZipBlob, type ZipEntry } from "./zipStore";
 import type {
   ArenaResult,
@@ -86,6 +86,130 @@ async function runOpticalBestBackend(
   // 3. Final synchronous fallback (rare legacy env without Worker)
   const meta = applyOpticalSharpenImageData(data, w, h, opts, subjectMask);
   return { data, meta };
+}
+
+const SUBJECT_MASK_CACHE = new Map<string, Float32Array>();
+
+function parseHexColor(hex: string): [number, number, number] {
+  const s = (hex || "").trim().replace(/^#/, "");
+  const full = s.length === 3 ? s.split("").map((c) => c + c).join("") : s;
+  if (full.length !== 6) return [255, 255, 255];
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return [
+    Number.isFinite(r) ? r : 255,
+    Number.isFinite(g) ? g : 255,
+    Number.isFinite(b) ? b : 255,
+  ];
+}
+
+function applyEdgeBackgroundStudio(
+  canvas: HTMLCanvasElement,
+  mask: Float32Array,
+  bgMode: "keep" | "remove" | "blur" | "solid",
+  bgBlurRadius: number,
+  bgColor: string
+): boolean {
+  if (bgMode === "keep") return false;
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext("2d")!;
+  const id = ctx.getImageData(0, 0, w, h);
+  const d = id.data;
+
+  if (bgMode === "remove") {
+    for (let i = 0; i < w * h; i++) {
+      const m = Math.max(0, Math.min(1, mask[i]));
+      d[i * 4 + 3] = Math.round((d[i * 4 + 3] / 255) * m * 255);
+    }
+    ctx.putImageData(id, 0, 0);
+    return true;
+  }
+
+  if (bgMode === "blur") {
+    const bgCv = document.createElement("canvas");
+    bgCv.width = w; bgCv.height = h;
+    const bCtx = bgCv.getContext("2d")!;
+    bCtx.filter = `blur(${Math.max(1, bgBlurRadius * 0.75).toFixed(1)}px)`;
+    bCtx.drawImage(canvas, 0, 0);
+    const bgData = bCtx.getImageData(0, 0, w, h).data;
+    for (let i = 0; i < w * h; i++) {
+      const m = Math.max(0, Math.min(1, mask[i]));
+      const inv = 1 - m;
+      const i4 = i * 4;
+      d[i4] = Math.round(d[i4] * m + bgData[i4] * inv);
+      d[i4 + 1] = Math.round(d[i4 + 1] * m + bgData[i4 + 1] * inv);
+      d[i4 + 2] = Math.round(d[i4 + 2] * m + bgData[i4 + 2] * inv);
+    }
+    ctx.putImageData(id, 0, 0);
+    return true;
+  }
+
+  if (bgMode === "solid") {
+    const [cr, cg, cb] = parseHexColor(bgColor);
+    for (let i = 0; i < w * h; i++) {
+      const m = Math.max(0, Math.min(1, mask[i]));
+      const inv = 1 - m;
+      const i4 = i * 4;
+      d[i4] = Math.round(d[i4] * m + cr * inv);
+      d[i4 + 1] = Math.round(d[i4 + 1] * m + cg * inv);
+      d[i4 + 2] = Math.round(d[i4 + 2] * m + cb * inv);
+    }
+    ctx.putImageData(id, 0, 0);
+    return true;
+  }
+  return false;
+}
+
+export async function estimateHorizonAngle(imageId: string): Promise<number> {
+  const entry = EDGE_IMAGES.get(imageId);
+  if (!entry) return 0;
+  const img = await loadHtmlImage(entry.url);
+  const maxS = 256;
+  const sc = Math.min(1, maxS / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(24, Math.round(img.naturalWidth * sc));
+  const h = Math.max(24, Math.round(img.naturalHeight * sc));
+  const cv = document.createElement("canvas");
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext("2d")!;
+  ctx.drawImage(img, 0, 0, w, h);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const lum = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    lum[i] = (0.2126 * rgba[i * 4] + 0.7152 * rgba[i * 4 + 1] + 0.0722 * rgba[i * 4 + 2]) / 255;
+  }
+  // Weighted histogram of edge deviations within +-15 deg of horizontal/vertical axes
+  const bins = new Float32Array(61); // -15..+15 in 0.5 deg steps
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const p = y * w + x;
+      const gx = lum[p + 1] - lum[p - 1];
+      const gy = lum[p + w] - lum[p - w];
+      const mag = Math.hypot(gx, gy);
+      if (mag < 0.08) continue;
+      let ang = (Math.atan2(gy, gx) * 180) / Math.PI;
+      // Fold to closest horizontal/vertical normal within [-45, 45]
+      while (ang > 45) ang -= 90;
+      while (ang < -45) ang += 90;
+      if (Math.abs(ang) <= 15) {
+        const bi = Math.round((ang + 15) * 2);
+        if (bi >= 0 && bi < bins.length) bins[bi] += mag;
+      }
+    }
+  }
+  let bestIdx = 30;
+  let bestScore = 0;
+  for (let i = 0; i < bins.length; i++) {
+    const sm = (bins[Math.max(0, i - 1)] + bins[i] * 2 + bins[Math.min(60, i + 1)]) * 0.25;
+    if (sm > bestScore) {
+      bestScore = sm;
+      bestIdx = i;
+    }
+  }
+  const detected = bestIdx * 0.5 - 15;
+  if (Math.abs(detected) < 0.4) return 0;
+  return Math.round(-detected * 2) / 2;
 }
 
 const AI_BASE_CACHE = new Map<
@@ -693,8 +817,10 @@ function computeSharpness(rgba: Uint8ClampedArray, w: number, h: number): number
   let sum = 0;
   let sumSq = 0;
   let count = 0;
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
+  // Subsample stride 2 above 1 MP for 4x faster metric computation with identical variance behavior
+  const step = w * h > 1_000_000 ? 2 : 1;
+  for (let y = 1; y < h - 1; y += step) {
+    for (let x = 1; x < w - 1; x += step) {
       const i = (y * w + x) * 4;
       // Ignore transparent pixels and the 1px alpha-boundary step so cutouts report real interior sharpness
       if (
@@ -1473,6 +1599,33 @@ async function applyPolishCanvasAsync(
       id.data[i + 2] = Math.round(Math.max(0, Math.min(255, id.data[i + 2] + n)));
     }
   }
+  const curveInfo = buildToneCurveLut(opts.tone_curve);
+  if (!curveInfo.isIdentity) {
+    const lut = curveInfo.lut;
+    for (let i = 0; i < id.data.length; i += 4) {
+      if (id.data[i + 3] === 0) continue;
+      id.data[i] = Math.round(lut[id.data[i]] * 255);
+      id.data[i + 1] = Math.round(lut[id.data[i + 1]] * 255);
+      id.data[i + 2] = Math.round(lut[id.data[i + 2]] * 255);
+    }
+  }
+  const vig = Math.max(-1, Math.min(1, opts.vignette ?? 0));
+  if (Math.abs(vig) > 0.005) {
+    for (let y = 0; y < h; y++) {
+      const ny = (y / Math.max(1, h - 1)) * 2 - 1;
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        if (id.data[i + 3] === 0) continue;
+        const nx = (x / Math.max(1, w - 1)) * 2 - 1;
+        const r2 = 0.5 * (nx * nx + ny * ny);
+        const fall = Math.max(0, Math.min(1, (r2 - 0.12) / 0.88));
+        const g = Math.max(0.15, Math.min(1.85, 1 + vig * 0.65 * fall));
+        id.data[i] = Math.round(Math.max(0, Math.min(255, id.data[i] * g)));
+        id.data[i + 1] = Math.round(Math.max(0, Math.min(255, id.data[i + 1] * g)));
+        id.data[i + 2] = Math.round(Math.max(0, Math.min(255, id.data[i + 2] * g)));
+      }
+    }
+  }
   ctx.putImageData(id, 0, 0);
   return meta;
 }
@@ -1786,28 +1939,63 @@ export async function runEdgeEnhance(
     if (applied) notes.push("Protect mask applied (original detail preserved)");
   }
 
-  if (effOpts.subject_mask_only) {
-    onProgress?.(0.76, "Isolating foreground subject (U2-Netp)...");
-    subjectMask = await computeEdgeSubjectMask(enhCv, effOpts.subject_feather ?? 8, onProgress);
-    notes.push("Subject-only mask applied (bokeh protected)");
+  const needSubj = effOpts.subject_mask_only || (effOpts.bg_mode && effOpts.bg_mode !== "keep");
+  if (needSubj) {
+    const maskKey = `${imageId}|${enhCv.width}x${enhCv.height}|${Math.round(effOpts.subject_feather ?? 8)}`;
+    const cachedMask = SUBJECT_MASK_CACHE.get(maskKey);
+    if (cachedMask) {
+      subjectMask = cachedMask;
+    } else {
+      onProgress?.(0.76, "Running U2-Netp background studio...");
+      subjectMask = await computeEdgeSubjectMask(enhCv, effOpts.subject_feather ?? 8, onProgress);
+      SUBJECT_MASK_CACHE.set(maskKey, subjectMask);
+    }
+    if (effOpts.subject_mask_only) {
+      notes.push("Subject-only mask applied (bokeh protected)");
+    }
   }
 
   onProgress?.(0.86, isOpticalOnly ? "Running WebGPU / Worker optical sharpen..." : "Computing heatmap and polish...");
   const optOpts: PipelineOptions = effOpts.deblur_mode === "ai" ? { ...effOpts, deblur_mode: "off" } : effOpts;
-  const opticalMeta = await applyPolishCanvasAsync(enhCv, baseCv, optOpts, subjectMask, `enh_${imageId}_${baseSig}`);
+  const opticalMeta = await applyPolishCanvasAsync(
+    enhCv,
+    baseCv,
+    optOpts,
+    effOpts.subject_mask_only ? subjectMask : null,
+    `enh_${imageId}_${baseSig}`
+  );
+
+  // Apply AI Background Studio composite (remove / studio bokeh blur / solid color backdrop)
+  if (effOpts.bg_mode && effOpts.bg_mode !== "keep" && subjectMask) {
+    onProgress?.(0.94, "Applying studio background...");
+    applyEdgeBackgroundStudio(enhCv, subjectMask, effOpts.bg_mode, effOpts.bg_blur_radius ?? 14, effOpts.bg_color ?? "#ffffff");
+    notes.push(`Background Studio applied (${effOpts.bg_mode})`);
+  }
 
   const sharpBefore = computeSharpness(baseCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
   const sharpAfter = computeSharpness(enhCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
   const gainPct = ((sharpAfter - sharpBefore) / Math.max(1e-4, sharpBefore)) * 100;
   const { url: heatmapUrl, mad } = makeHeatmapDataUrl(enhCv, baseCv);
 
-  // Encode result lossless PNG; encode baseline JPEG 0.90 when opaque for 2-3x faster turnaround
-  const [resBlob, baseBlob] = await Promise.all([
-    canvasToBlob(enhCv, "image/png"),
-    entry.record.has_alpha ? canvasToBlob(baseCv, "image/png") : canvasToBlob(baseCv, "image/jpeg", 0.9),
-  ]);
+  // Fast baseline reuse when 1x unedited optical sharpen matches native source directly (skips 2nd 2.8M-px PNG encode)
+  const canReuseBaseline =
+    isOpticalOnly &&
+    targetW === rawCanvas.width &&
+    targetH === rawCanvas.height &&
+    !effOpts.crop &&
+    !effOpts.rotate_deg &&
+    Math.abs(effOpts.straighten_deg) < 0.05 &&
+    !effOpts.flip_h &&
+    !effOpts.flip_v &&
+    !masks?.inpaintMaskDataUrl;
+
+  const resBlob = await canvasToBlob(enhCv, "image/png");
   const resUrl = URL.createObjectURL(resBlob);
-  const baseUrl = URL.createObjectURL(baseBlob);
+  let baseUrl = entry.url;
+  if (!canReuseBaseline) {
+    const baseBlob = entry.record.has_alpha ? await canvasToBlob(baseCv, "image/png") : await canvasToBlob(baseCv, "image/jpeg", 0.9);
+    baseUrl = URL.createObjectURL(baseBlob);
+  }
   const jobId = `edgejob_${Date.now().toString(36)}`;
   edgeArtifacts.set(jobId, { blob: resBlob, filename: `${entry.record.name.replace(/\.[^.]+$/, "")}_${effOpts.model_id}.png` });
 
@@ -1937,6 +2125,11 @@ export async function runEdgeArena(
         dehaze: 0,
         defringe: 0,
         auto_tone: false,
+        bg_mode: "keep",
+        bg_blur_radius: 14,
+        bg_color: "#ffffff",
+        vignette: 0,
+        tone_curve: null,
       });
       entries.push({
         model_id: mid,

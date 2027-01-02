@@ -350,13 +350,14 @@ struct GradeUniform {
   atmB: f32,
   vibrance: f32,
   grainAmp: f32,
-  pad0: f32,
-  pad1: f32,
+  vignette: f32,
+  useCurve: f32,
 }
 
 @group(0) @binding(0) var<uniform> tgU: GradeUniform;
 @group(0) @binding(1) var<storage, read> tgIn: array<u32>;
 @group(0) @binding(2) var<storage, read_write> tgOut: array<u32>;
+@group(0) @binding(3) var<storage, read> tgLut: array<f32>;
 
 fn hash12(x: u32, y: u32, s: u32) -> f32 {
   var h = x * 374761393u + y * 668265263u + s * 1442695041u;
@@ -448,6 +449,14 @@ fn tonalPreGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
   tgOut[i] = aByte | (bb << 16u) | (gb << 8u) | rb;
 }
 
+fn evalCurveLut(v: f32) -> f32 {
+  let s = clamp(v, 0.0, 1.0) * 255.0;
+  let i0 = u32(floor(s));
+  let i1 = min(i0 + 1u, 255u);
+  let f = s - f32(i0);
+  return clamp(tgLut[i0] * (1.0 - f) + tgLut[i1] * f, 0.0, 1.0);
+}
+
 @compute @workgroup_size(16, 16)
 fn tonalPostGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
   let w = i32(tgU.w);
@@ -477,6 +486,23 @@ fn tonalPostGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
     b = clamp(lum + (b - lum) * boost, 0.0, 1.0);
   }
 
+  if (tgU.useCurve > 0.5) {
+    r = evalCurveLut(r);
+    g = evalCurveLut(g);
+    b = evalCurveLut(b);
+  }
+
+  if (abs(tgU.vignette) > 0.005) {
+    let nx = (f32(x) / max(1.0, f32(w - 1))) * 2.0 - 1.0;
+    let ny = (f32(y) / max(1.0, f32(h - 1))) * 2.0 - 1.0;
+    let r2 = 0.5 * (nx * nx + ny * ny);
+    let fall = clamp((r2 - 0.12) / 0.88, 0.0, 1.0);
+    let gain = clamp(1.0 + tgU.vignette * 0.65 * fall, 0.15, 1.85);
+    r = clamp(r * gain, 0.0, 1.0);
+    g = clamp(g * gain, 0.0, 1.0);
+    b = clamp(b * gain, 0.0, 1.0);
+  }
+
   if (tgU.grainAmp > 0.0005) {
     let lum = 0.299 * r + 0.587 * g + 0.114 * b;
     let gw = clamp(1.0 - abs(lum - 0.5) * 1.4, 0.25, 1.0);
@@ -492,6 +518,76 @@ fn tonalPostGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
   tgOut[i] = aByte | (bb << 16u) | (gb << 8u) | rb;
 }
 `;
+
+export function buildToneCurveLut(points?: [number, number][] | null): { lut: Float32Array; isIdentity: boolean } {
+  const lut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) lut[i] = i / 255;
+  if (!points || points.length < 2) return { lut, isIdentity: true };
+  const pts = points
+    .map(([x, y]): [number, number] => [Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))])
+    .sort((a, b) => a[0] - b[0]);
+  const dedup: [number, number][] = [];
+  for (const [x, y] of pts) {
+    if (dedup.length && Math.abs(x - dedup[dedup.length - 1][0]) < 1e-4) {
+      dedup[dedup.length - 1] = [x, y];
+    } else {
+      dedup.push([x, y]);
+    }
+  }
+  if (dedup.length < 2) return { lut, isIdentity: true };
+  if (dedup[0][0] > 0) dedup.unshift([0, dedup[0][1]]);
+  if (dedup[dedup.length - 1][0] < 1) dedup.push([1, dedup[dedup.length - 1][1]]);
+  const n = dedup.length;
+  const xs = dedup.map((p) => p[0]);
+  const ys = dedup.map((p) => p[1]);
+  const dx: number[] = [];
+  const m: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const h = Math.max(1e-6, xs[i + 1] - xs[i]);
+    dx.push(h);
+    m.push((ys[i + 1] - ys[i]) / h);
+  }
+  const tang = new Array<number>(n).fill(0);
+  tang[0] = m[0];
+  tang[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    tang[i] = m[i - 1] * m[i] <= 0 ? 0 : 0.5 * (m[i - 1] + m[i]);
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(m[i]) < 1e-9) {
+      tang[i] = 0;
+      tang[i + 1] = 0;
+    } else {
+      const a = tang[i] / m[i];
+      const b = tang[i + 1] / m[i];
+      const s = a * a + b * b;
+      if (s > 9) {
+        const t = 3 / Math.sqrt(s);
+        tang[i] = t * a * m[i];
+        tang[i + 1] = t * b * m[i];
+      }
+    }
+  }
+  let maxDiff = 0;
+  let seg = 0;
+  for (let idx = 0; idx < 256; idx++) {
+    const x = idx / 255;
+    while (seg < n - 2 && x > xs[seg + 1]) seg++;
+    const h = dx[seg];
+    const u = (x - xs[seg]) / h;
+    const u2 = u * u, u3 = u2 * u;
+    const y =
+      (2 * u3 - 3 * u2 + 1) * ys[seg] +
+      (u3 - 2 * u2 + u) * h * tang[seg] +
+      (-2 * u3 + 3 * u2) * ys[seg + 1] +
+      (u3 - u2) * h * tang[seg + 1];
+    const c = Math.max(0, Math.min(1, y));
+    lut[idx] = c;
+    const diff = Math.abs(c - x);
+    if (diff > maxDiff) maxDiff = diff;
+  }
+  return { lut, isIdentity: maxDiff < 1e-3 };
+}
 
 let cachedDevice: GpuDeviceLike | null | false = null;
 let cachedPipelines: Record<string, GpuPipelineLike> | null = null;
@@ -651,8 +747,12 @@ export async function runWebGpuFullGradeAndSharpen(
     (opts.sharpen_amount ?? 0) > 0.005 ||
     (opts.micro_detail ?? 0) > 0.005 ||
     (opts.clarity ?? 0) > 0.005;
+  const curveInfo = buildToneCurveLut(opts.tone_curve);
   const hasPostGrade =
-    Math.abs(opts.vibrance ?? 0) > 0.005 || (opts.film_grain ?? 0) > 0.005;
+    Math.abs(opts.vibrance ?? 0) > 0.005 ||
+    (opts.film_grain ?? 0) > 0.005 ||
+    Math.abs(opts.vignette ?? 0) > 0.005 ||
+    !curveInfo.isIdentity;
 
   const toDestroy: GpuBufferLike[] = [];
   const mkParams = (rad: number, p0 = 0, p1 = 0, p2 = 0, p3 = 0) => {
@@ -744,6 +844,8 @@ export async function runWebGpuFullGradeAndSharpen(
       fv[15] = atmB;
       fv[16] = Math.max(-1, Math.min(1, opts.vibrance ?? 0));
       fv[17] = Math.max(0, Math.min(1, opts.film_grain ?? 0)) * 0.04;
+      fv[18] = Math.max(-1, Math.min(1, opts.vignette ?? 0));
+      fv[19] = curveInfo.isIdentity ? 0 : 1;
       const b = device.createBuffer({ size: 80, usage: USAGE_UNIFORM | USAGE_COPY_DST });
       device.queue.writeBuffer(b, 0, new Uint8Array(ab));
       toDestroy.push(b);
@@ -861,7 +963,8 @@ export async function runWebGpuFullGradeAndSharpen(
 
     if (hasPostGrade && gUni) {
       const postOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC);
-      dispatch("tonalPostGrade", [gUni, curBuf, postOut]);
+      const lutBuf = mkDataBuf(curveInfo.lut);
+      dispatch("tonalPostGrade", [gUni, curBuf, postOut, lutBuf]);
       curBuf = postOut;
     }
 
