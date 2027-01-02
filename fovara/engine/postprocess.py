@@ -839,6 +839,137 @@ def apply_vignette(rgb: np.ndarray, strength: float = 0.0) -> np.ndarray:
     return np.ascontiguousarray(np.clip(rgb.astype(np.float32) * gain, 0.0, 1.0), dtype=np.float32)
 
 
+def _wheel_to_rgb_delta(
+    wheel: list[float] | tuple[float, float, float] | None,
+    chroma_scale: float = 0.28,
+    luma_scale: float = 0.28,
+) -> np.ndarray:
+    """Convert `[hue_deg, sat, luma]` into zero-luma chromaticity shift + master luma offset."""
+    if not wheel or len(wheel) < 3:
+        return np.zeros(3, dtype=np.float32)
+    hue_rad = math.radians(float(wheel[0]))
+    sat = float(np.clip(wheel[1], 0.0, 1.0))
+    luma = float(np.clip(wheel[2], -1.0, 1.0))
+    chroma = np.array(
+        [
+            math.cos(hue_rad),
+            math.cos(hue_rad - 2.0 * math.pi / 3.0),
+            math.cos(hue_rad - 4.0 * math.pi / 3.0),
+        ],
+        dtype=np.float32,
+    )
+    mean_l = float(0.2126 * chroma[0] + 0.7152 * chroma[1] + 0.0722 * chroma[2])
+    chroma = chroma - mean_l
+    return luma * luma_scale + chroma * (sat * chroma_scale)
+
+
+def apply_color_wheels(
+    rgb: np.ndarray,
+    wheel_lift: list[float] | tuple[float, float, float] | None = None,
+    wheel_gamma: list[float] | tuple[float, float, float] | None = None,
+    wheel_gain: list[float] | tuple[float, float, float] | None = None,
+) -> np.ndarray:
+    """3-Way Lift/Gamma/Gain color wheels matching the WebGPU WGSL `colorWheelsGrade` shader."""
+    def _active(w: list[float] | tuple[float, float, float] | None) -> bool:
+        return bool(w and len(w) >= 3 and (abs(float(w[1])) > 0.004 or abs(float(w[2])) > 0.004))
+
+    if not (_active(wheel_lift) or _active(wheel_gamma) or _active(wheel_gain)):
+        return rgb
+    d_lift = _wheel_to_rgb_delta(wheel_lift, 0.24, 0.24)[None, None, :]
+    d_gamma = _wheel_to_rgb_delta(wheel_gamma, 0.55, 0.65)[None, None, :]
+    d_gain = _wheel_to_rgb_delta(wheel_gain, 0.35, 0.42)[None, None, :]
+
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    out = out + d_lift * (1.0 - out)
+    out = out * (1.0 + d_gain)
+    out = np.clip(out, 0.0, 1.0)
+    p = np.exp(-d_gamma * 1.15).astype(np.float32)
+    out = np.where(out > 0.0, np.power(np.maximum(out, 1e-8), p), 0.0)
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_local_masks(
+    rgb: np.ndarray,
+    local_masks: list[dict[str, Any]] | None,
+) -> np.ndarray:
+    """Vectorized Radial Spotlight & Linear Grad ND local adjustments (up to 4 active masks)."""
+    if not local_masks:
+        return rgb
+    active = []
+    for m in local_masks:
+        if not m or not m.get("enabled", True):
+            continue
+        if any(
+            abs(float(m.get(k, 0.0) or 0.0)) > 0.004
+            for k in ("exposure", "contrast", "highlights", "shadows", "temperature", "saturation")
+        ):
+            active.append(m)
+    if not active:
+        return rgb
+    active = active[:4]
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    h, w = out.shape[:2]
+    ny = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    nx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+
+    for m in active:
+        kind = str(m.get("kind", "radial"))
+        invert = bool(m.get("invert", False))
+        mx = float(m.get("x", 0.5))
+        my = float(m.get("y", 0.5))
+        mrx = float(m.get("rx", 0.35))
+        mry = float(m.get("ry", 0.35))
+        ang = math.radians(float(m.get("angle", 0.0)))
+        feather = float(np.clip(m.get("feather", 0.55), 0.05, 1.0))
+
+        if kind == "linear":
+            vx = mrx - mx
+            vy = mry - my
+            denom = max(1e-4, vx * vx + vy * vy)
+            t = np.clip(((nx - mx) * vx + (ny - my) * vy) / denom, 0.0, 1.0)
+            w_mask = 1.0 - t * t * (3.0 - 2.0 * t)
+        else:
+            dx = nx - mx
+            dy = ny - my
+            cos_a, sin_a = math.cos(ang), math.sin(ang)
+            rx_rot = dx * cos_a + dy * sin_a
+            ry_rot = -dx * sin_a + dy * cos_a
+            d = np.sqrt((rx_rot / max(0.01, mrx)) ** 2 + (ry_rot / max(0.01, mry)) ** 2)
+            inner = max(0.0, 1.0 - feather)
+            t = np.clip((d - inner) / max(1e-3, 1.0 - inner), 0.0, 1.0)
+            w_mask = np.where(d <= inner, 1.0, np.where(d < 1.0, 0.5 * (1.0 + np.cos(t * math.pi)), 0.0))
+
+        if invert:
+            w_mask = 1.0 - w_mask
+        w3 = w_mask.astype(np.float32)[:, :, None]
+
+        m_exp = float(m.get("exposure", 0.0) or 0.0)
+        m_temp = float(m.get("temperature", 0.0) or 0.0)
+        m_sh = float(m.get("shadows", 0.0) or 0.0)
+        m_hi = float(m.get("highlights", 0.0) or 0.0)
+        m_con = float(m.get("contrast", 0.0) or 0.0)
+        m_sat = float(m.get("saturation", 0.0) or 0.0)
+
+        if abs(m_exp) > 0.004:
+            out = np.clip(out * np.power(2.0, m_exp * w3), 0.0, 1.0)
+        if abs(m_temp) > 0.004:
+            out = out.copy()
+            out[:, :, 0] = np.clip(out[:, :, 0] * (1.0 + m_temp * 0.22 * w_mask), 0.0, 1.0)
+            out[:, :, 2] = np.clip(out[:, :, 2] * (1.0 - m_temp * 0.22 * w_mask), 0.0, 1.0)
+        if abs(m_sh) > 0.004 or abs(m_hi) > 0.004:
+            lum = 0.2126 * out[..., 0:1] + 0.7152 * out[..., 1:2] + 0.0722 * out[..., 2:3]
+            dt = (m_sh * 0.28 * np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.2) + m_hi * 0.28 * np.power(np.clip(lum, 0.0, 1.0), 2.2)) * w3
+            out = np.clip(out + dt, 0.0, 1.0)
+        if abs(m_con) > 0.004:
+            cf = 1.0 + m_con * 0.72 * w3
+            out = np.clip((out - 0.5) * cf + 0.5, 0.0, 1.0)
+        if abs(m_sat) > 0.004:
+            lum = 0.2126 * out[..., 0:1] + 0.7152 * out[..., 1:2] + 0.0722 * out[..., 2:3]
+            out = np.clip(lum + (out - lum) * np.maximum(0.0, 1.0 + m_sat * w3), 0.0, 1.0)
+
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
 def apply_polish(
     rgb: np.ndarray,
     *,
@@ -876,6 +1007,10 @@ def apply_polish(
     tone_curve_r: list[list[float]] | list[tuple[float, float]] | None = None,
     tone_curve_g: list[list[float]] | list[tuple[float, float]] | None = None,
     tone_curve_b: list[list[float]] | list[tuple[float, float]] | None = None,
+    wheel_lift: list[float] | tuple[float, float, float] | None = None,
+    wheel_gamma: list[float] | tuple[float, float, float] | None = None,
+    wheel_gain: list[float] | tuple[float, float, float] | None = None,
+    local_masks: list[dict[str, Any]] | None = None,
     halation: float = 0.0,
     bloom: float = 0.0,
     lut3d: dict[str, Any] | None = None,
@@ -933,6 +1068,10 @@ def apply_polish(
     if abs(contrast) > 0.005:
         factor = 1.0 + float(np.clip(contrast, -0.8, 0.8)) * 0.75
         out = (out - 0.5) * factor + 0.5
+
+    # Local Masks (Radial Spotlight & Linear Grad ND)
+    if local_masks:
+        out = apply_local_masks(np.clip(out, 0.0, 1.0), local_masks)
 
     # Optical Sharpen & Deconvolution
     if (
@@ -1003,6 +1142,10 @@ def apply_polish(
             g_points=tone_curve_g,
             b_points=tone_curve_b,
         )
+
+    # 3-Way Color Wheels (Lift / Gamma / Gain)
+    if wheel_lift or wheel_gamma or wheel_gain:
+        out = apply_color_wheels(np.clip(out, 0.0, 1.0), wheel_lift, wheel_gamma, wheel_gain)
 
     # 3D .cube LUT
     if lut3d and lut_strength > 0.005:

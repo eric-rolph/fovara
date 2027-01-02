@@ -32,6 +32,7 @@ import type {
   ModelInfo,
   PipelineOptions,
   Preset,
+  SamPromptPoint,
 } from "./types";
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -383,15 +384,16 @@ export const api = {
     imageId: string,
     rx: number,
     ry: number,
-    onProgress?: (frac: number, msg: string) => void
+    onProgress?: (frac: number, msg: string) => void,
+    points?: SamPromptPoint[]
   ): Promise<{ maskCanvas: HTMLCanvasElement; iou: number }> => {
-    if (edgeMode) return runEdgeSamClickMask(imageId, rx, ry, onProgress);
+    if (edgeMode) return runEdgeSamClickMask(imageId, rx, ry, onProgress, points);
     const res = await jsonFetch<{ mask_data_url: string; iou: number; width: number; height: number }>(
       apiUrl(`/api/images/${encodeURIComponent(imageId)}/sam-select`),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rx, ry }),
+        body: JSON.stringify({ rx, ry, ...(points && points.length > 0 ? { points } : {}) }),
       }
     );
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {

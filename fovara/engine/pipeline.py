@@ -106,6 +106,10 @@ class PipelineOptions:
     tone_curve_r: list[list[float]] | None = None
     tone_curve_g: list[list[float]] | None = None
     tone_curve_b: list[list[float]] | None = None
+    wheel_lift: list[float] | None = None
+    wheel_gamma: list[float] | None = None
+    wheel_gain: list[float] | None = None
+    local_masks: list[dict[str, Any]] | None = None
     halation: float = 0.0
     bloom: float = 0.0
     lut3d: dict[str, Any] | None = None
@@ -551,6 +555,10 @@ def run_pipeline(
         tone_curve_r=None if "curve" in bypass else options.tone_curve_r,
         tone_curve_g=None if "curve" in bypass else options.tone_curve_g,
         tone_curve_b=None if "curve" in bypass else options.tone_curve_b,
+        wheel_lift=None if "color_wheels" in bypass else options.wheel_lift,
+        wheel_gamma=None if "color_wheels" in bypass else options.wheel_gamma,
+        wheel_gain=None if "color_wheels" in bypass else options.wheel_gain,
+        local_masks=None if "local_masks" in bypass else options.local_masks,
         halation=0.0 if "halation" in bypass else options.halation,
         bloom=0.0 if "halation" in bypass else options.bloom,
         lut3d=None if "lut3d" in bypass else options.lut3d,

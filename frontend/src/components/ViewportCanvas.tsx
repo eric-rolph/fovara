@@ -13,11 +13,16 @@ import {
   Shield,
   MousePointer2,
   Pipette,
+  Undo2,
+  Grid,
+  CircleDot,
   X,
 } from "lucide-react";
 import { getImageSrc, getThumbSrc, resolveApiUrl } from "../api";
 import { t, translateRuntimeStatus, translateSampleName, type Lang } from "../i18n";
-import type { CropRect, EnhanceResult, ImageRecord, JobRecord, ToolMode, ViewMode } from "../types";
+import type { CropRect, EnhanceResult, ImageRecord, JobRecord, LocalMask, SamPromptPoint, ToolMode, ViewMode } from "../types";
+
+export type GuideMode = "off" | "thirds" | "golden" | "spiral" | "cinema";
 
 interface ViewportCanvasProps {
   lang?: Lang;
@@ -36,6 +41,12 @@ interface ViewportCanvasProps {
   loupePower: number;
   onLoupePowerChange: (v: number) => void;
   showClipping?: boolean;
+  softProofCmyk?: boolean;
+  guideMode?: GuideMode;
+  onGuideModeChange?: (g: GuideMode) => void;
+  localMasks?: LocalMask[];
+  activeMaskId?: string | null;
+  onLocalMasksChange?: (next: LocalMask[]) => void;
   activeJob: JobRecord | null;
   onCancelJob: () => void;
   onFilesDropped: (files: FileList | File[]) => void;
@@ -53,7 +64,7 @@ interface ViewportCanvasProps {
   onStraightenChange: (d: number) => void;
   onAutoLevel?: () => void;
   onAutoScratchMask: () => Promise<string | null>;
-  onSamClick?: (rx: number, ry: number) => Promise<{ maskCanvas: HTMLCanvasElement; iou: number } | null>;
+  onSamClick?: (rx: number, ry: number, points?: SamPromptPoint[]) => Promise<{ maskCanvas: HTMLCanvasElement; iou: number } | null>;
   onEraseMaskNow?: () => void;
   hasInpaintMask?: boolean;
   onPickWhiteBalance?: (temperature: number, tint: number) => void;
@@ -84,6 +95,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   loupePower,
   onLoupePowerChange,
   showClipping = false,
+  softProofCmyk = false,
+  guideMode = "off",
+  onGuideModeChange,
+  localMasks = [],
+  activeMaskId = null,
+  onLocalMasksChange,
   activeJob,
   onCancelJob,
   onFilesDropped,
@@ -123,9 +140,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [maskTool, setMaskTool] = useState<"brush" | "magic" | "sam">("brush");
   const [magicTolerance, setMagicTolerance] = useState(28);
   const [samBusy, setSamBusy] = useState(false);
+  const [samPoints, setSamPoints] = useState<SamPromptPoint[]>([]);
+  const [maskUndoDepth, setMaskUndoDepth] = useState(0);
   const [focusReticle, setFocusReticle] = useState<{ rx: number; ry: number } | null>(null);
   const [cursorStage, setCursorStage] = useState<{ x: number; y: number; rx: number; ry: number } | null>(null);
-  const [pixelInfo, setPixelInfo] = useState<{ x: number; y: number; r: number; g: number; b: number; hex: string; lstar: number } | null>(null);
+  const [pixelInfo, setPixelInfo] = useState<{ x: number; y: number; r: number; g: number; b: number; hex: string; lstar: number; c: number; m: number; yk: number; k: number } | null>(null);
   const [planeSize, setPlaneSize] = useState({ w: 800, h: 600 });
   const [busyScratch, setBusyScratch] = useState(false);
   const [cropAspect, setCropAspect] = useState<string>("free");
@@ -133,6 +152,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   const lastMouse = useRef({ x: 0, y: 0 });
   const isDrawing = useRef(false);
+  const maskHistoryRef = useRef<{ inpaint: ImageData[]; protect: ImageData[] }>({ inpaint: [], protect: [] });
+  const maskDragRef = useRef<{ id: string; handle: "move" | "rx" | "ry" | "start" | "end"; orig: LocalMask; startX: number; startY: number } | null>(null);
   const cropDrag = useRef<{ handle: CropHandle; startX: number; startY: number; orig: CropRect } | null>(null);
   const clipCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleCanvasRef = useRef<{ src: string; canvas: HTMLCanvasElement } | null>(null);
@@ -258,10 +279,17 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     };
     const yLin = 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
     const lstar = Math.round(yLin > 0.008856 ? 116 * Math.cbrt(yLin) - 16 : 903.3 * yLin);
+    const rn = r / 255, gn = g / 255, bn = b / 255;
+    const kf = 1 - Math.max(rn, gn, bn);
+    const denom = Math.max(1e-5, 1 - kf);
+    const cPct = Math.round(kf >= 0.999 ? 0 : ((1 - rn - kf) / denom) * 100);
+    const mPct = Math.round(kf >= 0.999 ? 0 : ((1 - gn - kf) / denom) * 100);
+    const yPct = Math.round(kf >= 0.999 ? 0 : ((1 - bn - kf) / denom) * 100);
+    const kPct = Math.round(kf * 100);
     return {
       x: Math.max(0, Math.min(image.width - 1, Math.round(rx * image.width))),
       y: Math.max(0, Math.min(image.height - 1, Math.round(ry * image.height))),
-      r, g, b, hex, lstar,
+      r, g, b, hex, lstar, c: cPct, m: mPct, yk: yPct, k: kPct,
     };
   };
 
@@ -319,10 +347,24 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           continue;
         }
         const r = d[i], g = d[i + 1], b = d[i + 2];
-        if (r >= 253 || g >= 253 || b >= 253) {
+        const rn = r / 255, gn = g / 255, bn = b / 255;
+        const mx = Math.max(rn, gn, bn);
+        const mn = Math.min(rn, gn, bn);
+        const sat = mx > 0.01 ? (mx - mn) / mx : 0;
+        const outOfCmyk =
+          softProofCmyk &&
+          sat > 0.68 &&
+          mx > 0.42 &&
+          ((gn > rn * 1.25 && gn > bn * 1.15) ||
+            (bn > rn * 1.38 && gn > rn * 1.12) ||
+            (bn > rn * 1.45 && bn > gn * 1.25) ||
+            (rn > 0.88 && gn > 0.35 && bn < 0.14));
+        if (showClipping && (r >= 253 || g >= 253 || b >= 253)) {
           d[i] = 239; d[i + 1] = 68; d[i + 2] = 68; d[i + 3] = 195;
-        } else if (r <= 2 && g <= 2 && b <= 2) {
+        } else if (showClipping && r <= 2 && g <= 2 && b <= 2) {
           d[i] = 59; d[i + 1] = 130; d[i + 2] = 246; d[i + 3] = 195;
+        } else if (outOfCmyk) {
+          d[i] = 236; d[i + 1] = 72; d[i + 2] = 153; d[i + 3] = 165;
         } else {
           d[i + 3] = 0;
         }
@@ -333,7 +375,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     return () => {
       alive = false;
     };
-  }, [showClipping, image, enhancedSrc, origSrc, effectiveView]);
+  }, [showClipping, softProofCmyk, image, enhancedSrc, origSrc, effectiveView]);
 
   const handleWheel = (e: React.WheelEvent) => {
     if (!image) return;
@@ -368,6 +410,34 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   };
 
   const handleStageMouseMove = (e: React.MouseEvent) => {
+    if (maskDragRef.current && onLocalMasksChange) {
+      const { id, handle, orig, startX, startY } = maskDragRef.current;
+      const dx = (e.clientX - startX) / Math.max(1, planeSize.w * zoom);
+      const dy = (e.clientY - startY) / Math.max(1, planeSize.h * zoom);
+      const next = localMasks.map((m) => {
+        if (m.id !== id) return m;
+        if (m.kind === "radial") {
+          if (handle === "move") return { ...m, x: Math.max(0, Math.min(1, orig.x + dx)), y: Math.max(0, Math.min(1, orig.y + dy)) };
+          if (handle === "rx") return { ...m, rx: Math.max(0.04, Math.min(0.95, orig.rx + dx)) };
+          if (handle === "ry") return { ...m, ry: Math.max(0.04, Math.min(0.95, orig.ry + dy)) };
+        } else {
+          if (handle === "start") return { ...m, x: Math.max(0, Math.min(1, orig.x + dx)), y: Math.max(0, Math.min(1, orig.y + dy)) };
+          if (handle === "end") return { ...m, rx: Math.max(0, Math.min(1, orig.rx + dx)), ry: Math.max(0, Math.min(1, orig.ry + dy)) };
+          if (handle === "move") {
+            return {
+              ...m,
+              x: Math.max(0, Math.min(1, orig.x + dx)),
+              y: Math.max(0, Math.min(1, orig.y + dy)),
+              rx: Math.max(0, Math.min(1, orig.rx + dx)),
+              ry: Math.max(0, Math.min(1, orig.ry + dy)),
+            };
+          }
+        }
+        return m;
+      });
+      onLocalMasksChange(next);
+      return;
+    }
     if (cropDrag.current && image) {
       const { handle, startX, startY, orig } = cropDrag.current;
       const dx = (e.clientX - startX) / Math.max(1, planeSize.w * zoom);
@@ -438,6 +508,31 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     setIsDraggingSplit(false);
     isDrawing.current = false;
     cropDrag.current = null;
+    maskDragRef.current = null;
+  };
+
+  const pushMaskUndo = (which: "inpaint" | "protect") => {
+    const cv = which === "inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
+    if (!cv || cv.width === 0 || cv.height === 0) return;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const snap = ctx.getImageData(0, 0, cv.width, cv.height);
+    const arr = maskHistoryRef.current[which];
+    arr.push(snap);
+    if (arr.length > 10) arr.shift();
+    setMaskUndoDepth(arr.length);
+  };
+
+  const undoActiveMask = () => {
+    const which: "inpaint" | "protect" = toolMode === "paint_inpaint" ? "inpaint" : "protect";
+    const cv = which === "inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
+    const arr = maskHistoryRef.current[which];
+    if (!cv || !arr.length) return;
+    const snap = arr.pop()!;
+    cv.getContext("2d")?.putImageData(snap, 0, 0);
+    setMaskUndoDepth(arr.length);
+    if (samPoints.length > 0 && maskTool === "sam") setSamPoints((prev) => prev.slice(0, -1));
+    onMaskChanged();
   };
 
   const paintAtEvent = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -515,15 +610,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
   };
 
-  const samSelectAtEvent = async (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const samSelectAtEvent = async (e: React.MouseEvent<HTMLCanvasElement>, labelOverride?: 1 | 0) => {
     const cv = toolMode === "paint_inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
     if (!cv || !onSamClick || samBusy) return;
+    const which: "inpaint" | "protect" = toolMode === "paint_inpaint" ? "inpaint" : "protect";
     const rect = cv.getBoundingClientRect();
     const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const label: 1 | 0 = labelOverride ?? (e.button === 2 || e.altKey ? 0 : 1);
+    const nextPts: SamPromptPoint[] = [...samPoints.slice(-11), { x: rx, y: ry, label }];
+    pushMaskUndo(which);
+    setSamPoints(nextPts);
     setSamBusy(true);
     try {
-      const res = await onSamClick(rx, ry);
+      const res = await onSamClick(rx, ry, nextPts);
       if (!res) return;
       const mc = res.maskCanvas;
       const mCtx = mc.getContext("2d");
@@ -544,7 +644,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       const ctx = cv.getContext("2d");
       if (ctx) {
         ctx.save();
-        ctx.globalCompositeOperation = eraser ? "destination-out" : "source-over";
+        if (nextPts.length > 1) {
+          ctx.clearRect(0, 0, cv.width, cv.height);
+          ctx.globalCompositeOperation = "source-over";
+        } else {
+          ctx.globalCompositeOperation = eraser ? "destination-out" : "source-over";
+        }
         ctx.drawImage(mc, 0, 0, cv.width, cv.height);
         ctx.restore();
         onMaskChanged();
@@ -555,10 +660,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   };
 
   const clearActiveMask = () => {
-    const cv = toolMode === "paint_inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
+    const which: "inpaint" | "protect" = toolMode === "paint_inpaint" ? "inpaint" : "protect";
+    const cv = which === "inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
     if (!cv) return;
+    pushMaskUndo(which);
     const ctx = cv.getContext("2d");
     ctx?.clearRect(0, 0, cv.width, cv.height);
+    setSamPoints([]);
     onMaskChanged();
   };
 
@@ -687,6 +795,27 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 <Pipette size={14} /> {t(lang, "eyedropper")}
               </button>
             )}
+            {onLocalMasksChange && (
+              <button
+                className={`tool-btn ${toolMode === "local_mask" ? "active" : ""}`}
+                onClick={() => onToolModeChange(toolMode === "local_mask" ? "inspect" : "local_mask")}
+                title={t(lang, "tipLocalMaskTool")}
+              >
+                <CircleDot size={14} /> {t(lang, "localMaskTool")}
+              </button>
+            )}
+            {onGuideModeChange && (
+              <button
+                className={`tool-btn ${guideMode !== "off" ? "active" : ""}`}
+                onClick={() => {
+                  const seq: GuideMode[] = ["off", "thirds", "golden", "spiral", "cinema"];
+                  onGuideModeChange(seq[(seq.indexOf(guideMode) + 1) % seq.length]);
+                }}
+                title={`${t(lang, "guidesLabel")} (G)`}
+              >
+                <Grid size={14} /> {guideMode === "off" ? t(lang, "guidesOff") : t(lang, guideMode === "thirds" ? "guideThirds" : guideMode === "golden" ? "guideGolden" : guideMode === "spiral" ? "guideSpiral" : "guideCinema")}
+              </button>
+            )}
           </div>
 
           <div className="canvas-toolbar-group">
@@ -767,6 +896,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                     <Wand2 size={14} /> {busyScratch ? t(lang, "scanning") : t(lang, "autoDetect")}
                   </button>
                 )}
+                <button
+                  className="tool-btn"
+                  onClick={undoActiveMask}
+                  disabled={maskUndoDepth === 0}
+                  title={t(lang, "tipUndoMask")}
+                >
+                  <Undo2 size={14} />
+                </button>
                 <button className="tool-btn" onClick={clearActiveMask} title={t(lang, "tipClearMask")}>
                   <Trash2 size={14} />
                 </button>
@@ -774,7 +911,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   <button
                     type="button"
                     className="tool-btn erase-now-btn"
-                    onClick={onEraseMaskNow}
+                    onClick={() => {
+                      setSamPoints([]);
+                      onEraseMaskNow();
+                    }}
                     title={t(lang, "tipEraseNow")}
                   >
                     <Wand2 size={13} /> {t(lang, "eraseNow")}
@@ -1056,8 +1196,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 />
               )}
 
-              {/* Highlight/shadow clipping warning overlay (J) */}
-              {showClipping && (
+              {/* Highlight/shadow clipping & CMYK soft-proof warning overlay */}
+              {(showClipping || softProofCmyk) && (
                 <canvas
                   ref={clipCanvasRef}
                   style={{
@@ -1072,6 +1212,95 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 />
               )}
 
+              {/* Composition guides overlay (G) */}
+              {guideMode !== "off" && (
+                <svg
+                  className="guide-overlay-svg"
+                  viewBox={`0 0 ${planeSize.w} ${planeSize.h}`}
+                  width={planeSize.w}
+                  height={planeSize.h}
+                >
+                  {guideMode === "thirds" && (
+                    <g stroke="rgba(229,169,60,0.68)" strokeWidth="1">
+                      <line x1={planeSize.w / 3} y1={0} x2={planeSize.w / 3} y2={planeSize.h} />
+                      <line x1={(planeSize.w * 2) / 3} y1={0} x2={(planeSize.w * 2) / 3} y2={planeSize.h} />
+                      <line x1={0} y1={planeSize.h / 3} x2={planeSize.w} y2={planeSize.h / 3} />
+                      <line x1={0} y1={(planeSize.h * 2) / 3} x2={planeSize.w} y2={(planeSize.h * 2) / 3} />
+                    </g>
+                  )}
+                  {guideMode === "golden" && (
+                    <g stroke="rgba(229,169,60,0.68)" strokeWidth="1">
+                      <line x1={planeSize.w * 0.382} y1={0} x2={planeSize.w * 0.382} y2={planeSize.h} />
+                      <line x1={planeSize.w * 0.618} y1={0} x2={planeSize.w * 0.618} y2={planeSize.h} />
+                      <line x1={0} y1={planeSize.h * 0.382} x2={planeSize.w} y2={planeSize.h * 0.382} />
+                      <line x1={0} y1={planeSize.h * 0.618} x2={planeSize.w} y2={planeSize.h * 0.618} />
+                    </g>
+                  )}
+                  {guideMode === "spiral" && (
+                    <g fill="none" stroke="rgba(229,169,60,0.72)" strokeWidth="1.2">
+                      <rect x={0.5} y={0.5} width={planeSize.w - 1} height={planeSize.h - 1} />
+                      <line x1={planeSize.w * 0.618} y1={0} x2={planeSize.w * 0.618} y2={planeSize.h} strokeOpacity="0.45" />
+                      <line x1={planeSize.w * 0.618} y1={planeSize.h * 0.618} x2={planeSize.w} y2={planeSize.h * 0.618} strokeOpacity="0.45" />
+                      <path
+                        d={`M 0 ${planeSize.h} A ${planeSize.w * 0.618} ${planeSize.h} 0 0 1 ${planeSize.w * 0.618} 0 A ${planeSize.w * 0.382} ${planeSize.h * 0.618} 0 0 1 ${planeSize.w} ${planeSize.h * 0.618} A ${planeSize.w * 0.382} ${planeSize.h * 0.382} 0 0 1 ${planeSize.w * 0.618} ${planeSize.h}`}
+                      />
+                    </g>
+                  )}
+                  {guideMode === "cinema" && (() => {
+                    const barH = Math.max(0, (planeSize.h - planeSize.w / 2.39) / 2);
+                    return (
+                      <g fill="rgba(0,0,0,0.68)">
+                        <rect x={0} y={0} width={planeSize.w} height={barH} />
+                        <rect x={0} y={planeSize.h - barH} width={planeSize.w} height={barH} />
+                        <line x1={0} y1={barH} x2={planeSize.w} y2={barH} stroke="rgba(229,169,60,0.55)" strokeWidth="1" />
+                        <line x1={0} y1={planeSize.h - barH} x2={planeSize.w} y2={planeSize.h - barH} stroke="rgba(229,169,60,0.55)" strokeWidth="1" />
+                      </g>
+                    );
+                  })()}
+                </svg>
+              )}
+
+              {/* Interactive Local Mask handles (Radial / Linear Grad ND) */}
+              {toolMode === "local_mask" && localMasks.filter((m) => m.id === activeMaskId && m.enabled).map((m) => {
+                const cx = m.x * planeSize.w;
+                const cy = m.y * planeSize.h;
+                if (m.kind === "radial") {
+                  const rxPx = m.rx * planeSize.w;
+                  const ryPx = m.ry * planeSize.h;
+                  return (
+                    <svg key={m.id} className="local-mask-svg" viewBox={`0 0 ${planeSize.w} ${planeSize.h}`} width={planeSize.w} height={planeSize.h}>
+                      <ellipse cx={cx} cy={cy} rx={rxPx} ry={ryPx} fill="rgba(229,169,60,0.06)" stroke="#e5a93c" strokeWidth="1.5" strokeDasharray="5 4" />
+                      <circle cx={cx} cy={cy} r={6} className="lm-handle" onMouseDown={(e) => { e.stopPropagation(); maskDragRef.current = { id: m.id, handle: "move", orig: { ...m }, startX: e.clientX, startY: e.clientY }; }} />
+                      <circle cx={cx + rxPx} cy={cy} r={5} className="lm-handle edge" onMouseDown={(e) => { e.stopPropagation(); maskDragRef.current = { id: m.id, handle: "rx", orig: { ...m }, startX: e.clientX, startY: e.clientY }; }} />
+                      <circle cx={cx} cy={cy + ryPx} r={5} className="lm-handle edge" onMouseDown={(e) => { e.stopPropagation(); maskDragRef.current = { id: m.id, handle: "ry", orig: { ...m }, startX: e.clientX, startY: e.clientY }; }} />
+                    </svg>
+                  );
+                }
+                const ex = m.rx * planeSize.w;
+                const ey = m.ry * planeSize.h;
+                const mx = (cx + ex) / 2;
+                const my = (cy + ey) / 2;
+                return (
+                  <svg key={m.id} className="local-mask-svg" viewBox={`0 0 ${planeSize.w} ${planeSize.h}`} width={planeSize.w} height={planeSize.h}>
+                    <line x1={cx} y1={cy} x2={ex} y2={ey} stroke="#e5a93c" strokeWidth="1.5" strokeDasharray="5 4" />
+                    <circle cx={cx} cy={cy} r={6} className="lm-handle" onMouseDown={(e) => { e.stopPropagation(); maskDragRef.current = { id: m.id, handle: "start", orig: { ...m }, startX: e.clientX, startY: e.clientY }; }} />
+                    <circle cx={mx} cy={my} r={5} className="lm-handle edge" onMouseDown={(e) => { e.stopPropagation(); maskDragRef.current = { id: m.id, handle: "move", orig: { ...m }, startX: e.clientX, startY: e.clientY }; }} />
+                    <circle cx={ex} cy={ey} r={6} className="lm-handle end" onMouseDown={(e) => { e.stopPropagation(); maskDragRef.current = { id: m.id, handle: "end", orig: { ...m }, startX: e.clientX, startY: e.clientY }; }} />
+                  </svg>
+                );
+              })}
+
+              {/* Multi-point AI SAM prompt pins (+ green include, - red exclude) */}
+              {maskTool === "sam" && (toolMode === "paint_inpaint" || toolMode === "paint_protect") && samPoints.map((pt, idx) => (
+                <div
+                  key={`${idx}-${pt.x}-${pt.y}`}
+                  className={`sam-pin ${pt.label === 1 ? "pos" : "neg"}`}
+                  style={{ left: `${pt.x * 100}%`, top: `${pt.y * 100}%` }}
+                >
+                  {pt.label === 1 ? "+" : "−"}
+                </div>
+              ))}
+
               {/* Inpaint mask overlay canvas */}
               <canvas
                 ref={inpaintCanvasRef}
@@ -1080,14 +1309,23 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   opacity: toolMode === "paint_inpaint" ? 0.62 : 0.28,
                   pointerEvents: toolMode === "paint_inpaint" ? "auto" : "none",
                 }}
+                onContextMenu={(e) => {
+                  if (toolMode === "paint_inpaint" && maskTool === "sam") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void samSelectAtEvent(e, 0);
+                  }
+                }}
                 onMouseDown={(e) => {
                   if (toolMode !== "paint_inpaint") return;
                   e.stopPropagation();
                   if (maskTool === "sam") {
-                    void samSelectAtEvent(e);
+                    void samSelectAtEvent(e, e.button === 2 || e.altKey ? 0 : 1);
                   } else if (maskTool === "magic") {
+                    pushMaskUndo("inpaint");
                     magicSelectAtEvent(e);
                   } else {
+                    pushMaskUndo("inpaint");
                     isDrawing.current = true;
                     paintAtEvent(e);
                   }
@@ -1108,14 +1346,23 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   opacity: toolMode === "paint_protect" ? 0.62 : 0.24,
                   pointerEvents: toolMode === "paint_protect" ? "auto" : "none",
                 }}
+                onContextMenu={(e) => {
+                  if (toolMode === "paint_protect" && maskTool === "sam") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void samSelectAtEvent(e, 0);
+                  }
+                }}
                 onMouseDown={(e) => {
                   if (toolMode !== "paint_protect") return;
                   e.stopPropagation();
                   if (maskTool === "sam") {
-                    void samSelectAtEvent(e);
+                    void samSelectAtEvent(e, e.button === 2 || e.altKey ? 0 : 1);
                   } else if (maskTool === "magic") {
+                    pushMaskUndo("protect");
                     magicSelectAtEvent(e);
                   } else {
+                    pushMaskUndo("protect");
                     isDrawing.current = true;
                     paintAtEvent(e);
                   }
@@ -1219,6 +1466,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             <span>{pixelInfo.hex}</span>
             <span className="pixel-sep">·</span>
             <span>L* {pixelInfo.lstar}</span>
+            <span className="pixel-sep">·</span>
+            <span>C{pixelInfo.c} M{pixelInfo.m} Y{pixelInfo.yk} K{pixelInfo.k}</span>
           </div>
         )}
 

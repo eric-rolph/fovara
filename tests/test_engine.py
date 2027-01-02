@@ -1069,3 +1069,71 @@ def test_cube_3d_lut_parse_and_trilinear_apply():
     assert np.allclose(swapped[0, 0], [0.1, 0.3, 0.8], atol=1e-3)
     half = apply_lut3d(img, lut, strength=0.5)
     assert np.allclose(half[0, 0], [0.45, 0.3, 0.45], atol=1e-3)
+
+
+def test_color_wheels_lift_gamma_gain():
+    from fovara.engine.postprocess import apply_color_wheels
+
+    ramp = np.array([[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]]], dtype=np.float32)
+    # Lift raises black while keeping white anchored at 1.0
+    lifted = apply_color_wheels(ramp, wheel_lift=[0.0, 0.0, 0.6], wheel_gamma=[0, 0, 0], wheel_gain=[0, 0, 0])
+    assert float(lifted[0, 0].mean()) > 0.12
+    assert np.allclose(lifted[0, 2], [1.0, 1.0, 1.0], atol=1e-4)
+
+    # Gain boosts white/midtones while keeping black anchored at 0.0
+    gained = apply_color_wheels(ramp, wheel_lift=[0, 0, 0], wheel_gamma=[0, 0, 0], wheel_gain=[0.0, 0.0, 0.5])
+    assert np.allclose(gained[0, 0], [0.0, 0.0, 0.0], atol=1e-4)
+    assert float(gained[0, 1].mean()) > 0.58
+
+    # Zero-luma chromatic Gamma preserves neutral luminance while warming midtones
+    warm_mid = apply_color_wheels(ramp, wheel_lift=[0, 0, 0], wheel_gamma=[0.0, 0.7, 0.0], wheel_gain=[0, 0, 0])
+    assert float(warm_mid[0, 1, 0]) > float(warm_mid[0, 1, 2]) + 0.08
+    lum_mid = float(0.2126 * warm_mid[0, 1, 0] + 0.7152 * warm_mid[0, 1, 1] + 0.0722 * warm_mid[0, 1, 2])
+    assert abs(lum_mid - 0.5) < 0.06
+
+
+def test_local_masks_radial_and_linear():
+    from fovara.engine.postprocess import apply_local_masks
+
+    base = np.full((64, 64, 3), 0.35, dtype=np.float32)
+    # Radial spotlight brightens center while leaving far corner untouched
+    radial = [{
+        "kind": "radial", "enabled": True, "invert": False,
+        "x": 0.5, "y": 0.5, "rx": 0.25, "ry": 0.25, "angle": 0.0, "feather": 0.5,
+        "exposure": 0.8, "contrast": 0.0, "highlights": 0.0, "shadows": 0.0, "temperature": 0.0, "saturation": 0.0,
+    }]
+    spot = apply_local_masks(base, radial)
+    assert float(spot[32, 32].mean()) > 0.55
+    assert abs(float(spot[0, 0].mean()) - 0.35) < 1e-3
+
+    # Inverted radial darkens corners while preserving center
+    radial_inv = [{**radial[0], "invert": True, "exposure": -0.8}]
+    vig = apply_local_masks(base, radial_inv)
+    assert abs(float(vig[32, 32].mean()) - 0.35) < 1e-3
+    assert float(vig[0, 0].mean()) < 0.25
+
+    # Linear Grad ND darkens top while leaving bottom untouched
+    grad = [{
+        "kind": "linear", "enabled": True, "invert": False,
+        "x": 0.5, "y": 0.0, "rx": 0.5, "ry": 0.65, "angle": 0.0, "feather": 0.5,
+        "exposure": -1.0, "contrast": 0.0, "highlights": 0.0, "shadows": 0.0, "temperature": 0.0, "saturation": 0.0,
+    }]
+    nd = apply_local_masks(base, grad)
+    assert float(nd[2, 32].mean()) < 0.20
+    assert abs(float(nd[60, 32].mean()) - 0.35) < 1e-3
+
+
+def test_multi_point_sam_prompt_normalization():
+    from fovara.engine.sam_select import normalize_sam_points
+
+    c1, l1 = normalize_sam_points(0.42, 0.77, None)
+    assert len(c1) == 1 and l1 == [1]
+    assert abs(c1[0][0] - 0.42) < 1e-6 and abs(c1[0][1] - 0.77) < 1e-6
+
+    c2, l2 = normalize_sam_points(0.5, 0.5, [
+        {"x": -0.2, "y": 0.3, "label": 1},
+        {"x": 1.4, "y": 0.8, "label": 0},
+    ])
+    assert c2 == [(0.0, 0.3), (1.0, 0.8)]
+    assert l2 == [1, 0]
+

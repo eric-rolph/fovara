@@ -110,12 +110,36 @@ def _embed_cache_key(rgb: np.ndarray, image_key: str) -> str:
     return f"{w}x{h}:{hashlib.blake2b(sample, digest_size=8).hexdigest()}"
 
 
+def normalize_sam_points(
+    rx: float,
+    ry: float,
+    points: list[dict[str, Any]] | None = None,
+) -> tuple[list[tuple[float, float]], list[int]]:
+    """Normalize single or multi-point foreground(1)/background(0) SAM prompts into clamped lists."""
+    coords: list[tuple[float, float]] = []
+    labels: list[int] = []
+    if points:
+        for p in points[:12]:
+            if not isinstance(p, dict):
+                continue
+            px = float(np.clip(float(p.get("x", rx)), 0.0, 1.0))
+            py = float(np.clip(float(p.get("y", ry)), 0.0, 1.0))
+            lbl = 0 if int(p.get("label", 1)) == 0 else 1
+            coords.append((px, py))
+            labels.append(lbl)
+    if not coords:
+        coords.append((float(np.clip(rx, 0.0, 1.0)), float(np.clip(ry, 0.0, 1.0))))
+        labels.append(1)
+    return coords, labels
+
+
 def compute_sam_point_mask(
     rgb: np.ndarray,
     rx: float,
     ry: float,
     *,
     image_key: str = "",
+    points: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, float]:
     """Run SlimSAM-77 on a normalized foreground click `(rx, ry)` in [0, 1].
 
@@ -144,10 +168,10 @@ def compute_sam_point_mask(
                 _EMBED_CACHE.popitem(last=False)
 
     emb, pos, res_w, res_h = cached
-    px = float(np.clip(rx, 0.0, 1.0)) * float(res_w)
-    py = float(np.clip(ry, 0.0, 1.0)) * float(res_h)
-    pts = np.array([[[[px, py]]]], dtype=np.float32)
-    lbl = np.array([[[1]]], dtype=np.int64)
+    norm_coords, norm_labels = normalize_sam_points(rx, ry, points)
+    pts_scaled = [[px * float(res_w), py * float(res_h)] for px, py in norm_coords]
+    pts = np.array([[pts_scaled]], dtype=np.float32)
+    lbl = np.array([[norm_labels]], dtype=np.int64)
     iou_scores, pred_masks = dec.run(
         None,
         {

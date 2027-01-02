@@ -39,14 +39,22 @@ import {
   type BridgeState,
 } from "./api";
 import { type CommandItem } from "./components/CommandPalette";
+import { ColorWheelsPanel } from "./components/ColorWheelsPanel";
 import { HistogramPanel } from "./components/HistogramPanel";
 import { HslMixerPanel } from "./components/HslMixerPanel";
 import { RelightOrb } from "./components/RelightOrb";
 import { ResettableSlider } from "./components/ResettableSlider";
 import { ToneCurvePanel } from "./components/ToneCurvePanel";
-import { ViewportCanvas } from "./components/ViewportCanvas";
+import { ViewportCanvas, type GuideMode } from "./components/ViewportCanvas";
 import { extractPngRecipe } from "./edge/pngRecipe";
-import { evalLut3dPixel, generateCubeLutText, parseCubeLut } from "./edge/lut3d";
+import {
+  BUILTIN_STUDIO_LUTS,
+  evalLut3dPixel,
+  generateCubeLutText,
+  getBuiltinStudioLut,
+  parseCubeLut,
+  wheelToRgbDelta,
+} from "./edge/lut3d";
 import { getCachedDepthMap } from "./edge/webgpuEngine";
 import { buildToneCurveLut, computeCanvasLabProfile } from "./edge/webgpuOptical";
 
@@ -68,6 +76,7 @@ import {
   type HardwareInfo,
   type ImageRecord,
   type JobRecord,
+  type LocalMask,
   type ModelInfo,
   type PipelineOptions,
   type Preset,
@@ -191,6 +200,10 @@ export default function App() {
   const [redoStack, setRedoStack] = useState<PipelineOptions[]>([]);
   const [displayScalePct, setDisplayScalePct] = useState<number>(100);
   const [showClipping, setShowClipping] = useState<boolean>(false);
+  const [softProofCmyk, setSoftProofCmyk] = useState<boolean>(false);
+  const [guideMode, setGuideMode] = useState<GuideMode>("off");
+  const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
+  const [showTelemetry, setShowTelemetry] = useState<boolean>(false);
   const [showCmdPalette, setShowCmdPalette] = useState<boolean>(false);
   const [showCustomSize, setShowCustomSize] = useState<boolean>(false);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
@@ -545,6 +558,11 @@ export default function App() {
           setShowClipping((v) => !v);
           return;
         }
+        if (e.key.toLowerCase() === "g" && activeItem) {
+          const seq: GuideMode[] = ["off", "thirds", "golden", "spiral", "cinema"];
+          setGuideMode((prev) => seq[(seq.indexOf(prev) + 1) % seq.length]);
+          return;
+        }
         const map: Record<string, ViewMode> = {
           "1": "split",
           "2": "side_by_side",
@@ -608,8 +626,8 @@ export default function App() {
     }));
   };
 
-  const handleEnhance = async (overrideOpts?: Partial<PipelineOptions>) => {
-    if (!activeItem) return;
+  const handleEnhance = async (overrideOpts?: Partial<PipelineOptions>): Promise<EnhanceResult | null> => {
+    if (!activeItem) return null;
     const runOpts: PipelineOptions = overrideOpts ? { ...options, ...overrideOpts } : options;
     setErrorMsg(null);
     setLivePreviewUrl(null);
@@ -645,6 +663,7 @@ export default function App() {
         if (runOpts.model_id !== "none") {
           refreshModels();
         }
+        return result;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setLivePreviewUrl(null);
@@ -653,8 +672,8 @@ export default function App() {
         setItems((prev) =>
           prev.map((it) => (it.record.id === activeItem.record.id ? { ...it, status: "error", error: msg } : it))
         );
+        return null;
       }
-      return;
     }
 
     const inpaintUrl = exportMaskDataUrl(inpaintCanvasRef.current);
@@ -711,6 +730,7 @@ export default function App() {
         prev.map((it) => (it.record.id === activeItem.record.id ? { ...it, status: "error", error: msg } : it))
       );
     }
+    return null;
   };
 
   // Real-time live GPU grade & optical slider preview across ALL controls & upscaled showcase images (45ms debounce)
@@ -816,6 +836,15 @@ export default function App() {
     const lutR = buildToneCurveLut(options.tone_curve_r).lut;
     const lutG = buildToneCurveLut(options.tone_curve_g).lut;
     const lutB = buildToneCurveLut(options.tone_curve_b).lut;
+    const dLift = wheelToRgbDelta(options.wheel_lift, 0.24, 0.24);
+    const dGamma = wheelToRgbDelta(options.wheel_gamma, 0.55, 0.65);
+    const dGain = wheelToRgbDelta(options.wheel_gain, 0.35, 0.42);
+    const hasWh = [options.wheel_lift, options.wheel_gamma, options.wheel_gain].some(
+      (wh) => wh && (Math.abs(wh[1] ?? 0) > 0.004 || Math.abs(wh[2] ?? 0) > 0.004)
+    );
+    const pGamR = Math.exp(-dGamma[0] * 1.15);
+    const pGamG = Math.exp(-dGamma[1] * 1.15);
+    const pGamB = Math.exp(-dGamma[2] * 1.15);
     const tWb = Math.max(-1, Math.min(1, options.temperature ?? 0)) * 0.25;
     const tiWb = Math.max(-1, Math.min(1, options.tint ?? 0)) * 0.2;
     const gr = 1 + tWb + 0.5 * tiWb;
@@ -871,6 +900,14 @@ export default function App() {
         r = lutR[Math.round(lutM[Math.round(r * 255)] * 255)];
         g = lutG[Math.round(lutM[Math.round(g * 255)] * 255)];
         b = lutB[Math.round(lutM[Math.round(b * 255)] * 255)];
+        if (hasWh) {
+          r = Math.max(0, Math.min(1, (r + dLift[0] * (1 - r)) * (1 + dGain[0])));
+          g = Math.max(0, Math.min(1, (g + dLift[1] * (1 - g)) * (1 + dGain[1])));
+          b = Math.max(0, Math.min(1, (b + dLift[2] * (1 - b)) * (1 + dGain[2])));
+          r = r > 0 ? Math.pow(r, pGamR) : 0;
+          g = g > 0 ? Math.pow(g, pGamG) : 0;
+          b = b > 0 ? Math.pow(b, pGamB) : 0;
+        }
         if (shSat > 0.005 || hiSat > 0.005) {
           const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
           let dr = 0, dg = 0, db = 0;
@@ -1567,6 +1604,12 @@ export default function App() {
             loupePower={loupePower}
             onLoupePowerChange={setLoupePower}
             showClipping={showClipping}
+            softProofCmyk={softProofCmyk}
+            guideMode={guideMode}
+            onGuideModeChange={setGuideMode}
+            localMasks={options.local_masks ?? []}
+            activeMaskId={activeMaskId}
+            onLocalMasksChange={(next) => updateOpt("local_masks", next)}
             activeJob={activeJob}
             onCancelJob={() => {
               if (activeJob) void api.cancelJob(activeJob.id).catch(() => {});
@@ -1613,21 +1656,27 @@ export default function App() {
               }
               updateOpt("depth_focus", Math.round((1 - ry) * 100) / 100);
             }}
-            onSamClick={async (rx, ry) => {
+            onSamClick={async (rx, ry, points) => {
               if (!activeItem) return null;
               try {
-                const res = await api.runSamPointSelect(activeItem.record.id, rx, ry, (frac, msg) => {
-                  setActiveJob({
-                    id: `sam_${Date.now()}`,
-                    kind: "enhance",
-                    status: "running",
-                    progress: frac,
-                    message: msg,
-                    error: null,
-                    result: {},
-                    meta: {},
-                  });
-                });
+                const res = await api.runSamPointSelect(
+                  activeItem.record.id,
+                  rx,
+                  ry,
+                  (frac, msg) => {
+                    setActiveJob({
+                      id: `sam_${Date.now()}`,
+                      kind: "enhance",
+                      status: "running",
+                      progress: frac,
+                      message: msg,
+                      error: null,
+                      result: {},
+                      meta: {},
+                    });
+                  },
+                  points
+                );
                 setActiveJob((prev) => (prev?.id.startsWith("sam_") ? null : prev));
                 return res;
               } catch (err) {
@@ -1650,13 +1699,17 @@ export default function App() {
             }}
             hasInpaintMask={Boolean(maskTick >= 0 && exportMaskDataUrl(inpaintCanvasRef.current))}
             onEraseMaskNow={() => {
-              void handleEnhance({ model_id: "none", scale_factor: 1 }).then(() => {
+              void handleEnhance({ model_id: "none", scale_factor: 1 }).then((outRes) => {
                 const cv = inpaintCanvasRef.current;
                 if (cv) {
                   cv.getContext("2d")?.clearRect(0, 0, cv.width, cv.height);
                   setMaskTick((tk) => tk + 1);
                 }
                 setToolMode("inspect");
+                if (outRes) {
+                  const eraseNote = outRes.notes.find((nt) => /lama|inpaint/i.test(nt)) || t(lang, "eraseDoneToast");
+                  showToast(eraseNote);
+                }
               });
             }}
             inpaintCanvasRef={inpaintCanvasRef}
@@ -1685,7 +1738,15 @@ export default function App() {
             <div>
               {res ? (
                 <>
-                  <span>{(res.total_ms / 1000).toFixed(2)}s</span> ·{" "}
+                  <button
+                    type="button"
+                    className="status-time-btn"
+                    title={t(lang, "stageTelemetryTitle")}
+                    onClick={() => setShowTelemetry((v) => !v)}
+                  >
+                    {(res.total_ms / 1000).toFixed(2)}s
+                  </button>{" "}
+                  ·{" "}
                   <span>
                     {t(lang, "sharpnessLabel")}{" "}
                     <span className="status-gain">
@@ -1696,6 +1757,17 @@ export default function App() {
                   {res.metrics.faces_restored > 0 && (
                     <> · {res.metrics.faces_restored} {t(lang, "facesRestored")}</>
                   )}
+                  {(() => {
+                    const eraseNote = res.notes.find((nt) => /lama|inpaint/i.test(nt));
+                    if (!eraseNote) return null;
+                    const pxMatch = eraseNote.match(/\(([\d,]+)\s*px\)/i);
+                    const isLama = /lama/i.test(eraseNote);
+                    return (
+                      <span className="status-neural-badge" title={eraseNote}>
+                        {isLama ? "LaMa" : "Inpaint"}{pxMatch ? ` · ${pxMatch[1]} px` : ""}
+                      </span>
+                    );
+                  })()}
                 </>
               ) : (
                 <span className="tabular">
@@ -1704,6 +1776,33 @@ export default function App() {
               )}
             </div>
           </div>
+          {showTelemetry && res && (
+            <div className="telemetry-popover tabular">
+              <div className="field-label" style={{ marginBottom: 6 }}>
+                <span>{t(lang, "stageTelemetryTitle")}</span>
+                <button type="button" className="link-btn" onClick={() => setShowTelemetry(false)}>×</button>
+              </div>
+              <div style={{ fontSize: 10.5, color: "var(--ink-secondary)", marginBottom: 6 }}>
+                {res.input_size[0]}×{res.input_size[1]} → {res.output_size[0]}×{res.output_size[1]} · {res.metrics.resolved_model_id || options.model_id} · MAD {res.metrics.mean_abs_diff}
+              </div>
+              {Object.entries(res.stage_timings_ms || {}).map(([k, ms]) => (
+                <div key={k} className="telemetry-bar-row">
+                  <span style={{ color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{k}</span>
+                  <div className="telemetry-bar-track">
+                    <div className="telemetry-bar-fill" style={{ width: `${Math.max(4, Math.min(100, (ms / Math.max(1, res.total_ms)) * 100))}%` }} />
+                  </div>
+                  <span style={{ textAlign: "right" }}>{Math.round(ms)}ms</span>
+                </div>
+              ))}
+              <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid var(--border-subtle)", display: "flex", flexDirection: "column", gap: 3 }}>
+                {res.notes.length > 0 ? res.notes.map((nt, i) => (
+                  <div key={i} style={{ fontSize: 10.5, color: "var(--ink-secondary)" }}>• {nt}</div>
+                )) : (
+                  <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{t(lang, "noNotesLabel")}</div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Right Inspector Rail */}
@@ -1794,6 +1893,8 @@ export default function App() {
                 result={res ?? null}
                 showClipping={showClipping}
                 onToggleClipping={() => setShowClipping((v) => !v)}
+                softProofCmyk={softProofCmyk}
+                onToggleSoftProofCmyk={() => setSoftProofCmyk((v) => !v)}
                 haloGuard={options.halo_guard}
               />
             )}
@@ -1811,6 +1912,8 @@ export default function App() {
                 { id: "hsl", label: "HSL", active: Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) },
                 { id: "split_tone", label: lang === "zh" ? "分离色调" : "Split Tone", active: (options.split_shadow_sat ?? 0) > 0.005 || (options.split_highlight_sat ?? 0) > 0.005 },
                 { id: "curve", label: lang === "zh" ? "曲线" : "Curve", active: Boolean((options.tone_curve && options.tone_curve.length >= 2) || (options.tone_curve_r && options.tone_curve_r.length >= 2) || (options.tone_curve_g && options.tone_curve_g.length >= 2) || (options.tone_curve_b && options.tone_curve_b.length >= 2)) },
+                { id: "color_wheels", label: lang === "zh" ? "色轮" : "Wheels", active: [options.wheel_lift, options.wheel_gamma, options.wheel_gain].some((wh) => wh && (Math.abs(wh[1] ?? 0) > 0.004 || Math.abs(wh[2] ?? 0) > 0.004)) },
+                { id: "local_masks", label: lang === "zh" ? "局部蒙版" : "Local Mask", active: Boolean(options.local_masks?.some((m) => m.enabled)) },
                 { id: "lut3d", label: "3D LUT", active: Boolean(options.lut3d) && (options.lut_strength ?? 0) > 0.005 },
                 { id: "halation", label: lang === "zh" ? "胶片光晕" : "Halation", active: (options.halation ?? 0) > 0.005 || (options.bloom ?? 0) > 0.005 },
                 { id: "vignette", label: lang === "zh" ? "暗角" : "Vignette", active: Math.abs(options.vignette ?? 0) > 0.005 },
@@ -2987,6 +3090,186 @@ export default function App() {
                     onChange={(v) => updateOpt("bloom", v)}
                     resetTitle={t(lang, "dblClickReset")}
                   />
+                  <ColorWheelsPanel
+                    lang={lang}
+                    lift={options.wheel_lift ?? [0, 0, 0]}
+                    gamma={options.wheel_gamma ?? [0, 0, 0]}
+                    gain={options.wheel_gain ?? [0, 0, 0]}
+                    onChange={(which, next) =>
+                      updateOpt(
+                        which === "lift" ? "wheel_lift" : which === "gamma" ? "wheel_gamma" : "wheel_gain",
+                        next
+                      )
+                    }
+                    onResetAll={() =>
+                      commitOptions((prev) => ({
+                        ...prev,
+                        wheel_lift: [0, 0, 0],
+                        wheel_gamma: [0, 0, 0],
+                        wheel_gain: [0, 0, 0],
+                      }))
+                    }
+                  />
+                  <div className="colormatch-box" style={{ marginBottom: 8 }}>
+                    <div className="field-label" style={{ marginBottom: 4 }}>
+                      <span>{t(lang, "localMasksTitle")}</span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          style={{ fontSize: 11 }}
+                          onClick={() => {
+                            const id = `lm_${Date.now().toString(36)}`;
+                            const created: LocalMask = {
+                              id,
+                              kind: "radial",
+                              enabled: true,
+                              invert: false,
+                              x: 0.5,
+                              y: 0.5,
+                              rx: 0.28,
+                              ry: 0.28,
+                              angle: 0,
+                              feather: 0.55,
+                              exposure: 0.45,
+                              contrast: 0,
+                              highlights: 0,
+                              shadows: 0,
+                              temperature: 0,
+                              saturation: 0,
+                            };
+                            commitOptions((prev) => ({ ...prev, local_masks: [...(prev.local_masks ?? []).slice(-3), created] }));
+                            setActiveMaskId(id);
+                            setToolMode("local_mask");
+                          }}
+                        >
+                          {t(lang, "addRadialMask")}
+                        </button>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          style={{ fontSize: 11 }}
+                          onClick={() => {
+                            const id = `lm_${Date.now().toString(36)}`;
+                            const created: LocalMask = {
+                              id,
+                              kind: "linear",
+                              enabled: true,
+                              invert: false,
+                              x: 0.5,
+                              y: 0.05,
+                              rx: 0.5,
+                              ry: 0.55,
+                              angle: 0,
+                              feather: 0.6,
+                              exposure: -0.65,
+                              contrast: 0,
+                              highlights: 0,
+                              shadows: 0,
+                              temperature: 0,
+                              saturation: 0,
+                            };
+                            commitOptions((prev) => ({ ...prev, local_masks: [...(prev.local_masks ?? []).slice(-3), created] }));
+                            setActiveMaskId(id);
+                            setToolMode("local_mask");
+                          }}
+                        >
+                          {t(lang, "addLinearMask")}
+                        </button>
+                      </div>
+                    </div>
+                    {(options.local_masks ?? []).length > 0 && (() => {
+                      const list = options.local_masks ?? [];
+                      const sel = list.find((m) => m.id === activeMaskId) ?? list[0];
+                      const patchMask = (patch: Partial<LocalMask>) =>
+                        updateOpt(
+                          "local_masks",
+                          list.map((m) => (m.id === sel.id ? { ...m, ...patch } : m))
+                        );
+                      return (
+                        <>
+                          <div className="local-mask-chip-row">
+                            {list.map((m, idx) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                className={`lut-chip ${sel.id === m.id ? "active" : ""}`}
+                                onClick={() => {
+                                  setActiveMaskId(m.id);
+                                  setToolMode("local_mask");
+                                }}
+                              >
+                                {m.kind === "radial" ? "○" : "▤"} {idx + 1}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              className="lut-chip"
+                              onClick={() => patchMask({ invert: !sel.invert })}
+                            >
+                              {t(lang, "maskInvert")} {sel.invert ? "✓" : ""}
+                            </button>
+                            <button
+                              type="button"
+                              className="lut-chip"
+                              style={{ color: "var(--danger)" }}
+                              onClick={() => {
+                                const rest = list.filter((m) => m.id !== sel.id);
+                                updateOpt("local_masks", rest);
+                                setActiveMaskId(rest[0]?.id ?? null);
+                                if (!rest.length && toolMode === "local_mask") setToolMode("inspect");
+                              }}
+                            >
+                              ×
+                            </button>
+                          </div>
+                          <ResettableSlider
+                            label={t(lang, "exposure")}
+                            value={sel.exposure}
+                            min={-1.5}
+                            max={1.5}
+                            step={0.05}
+                            bipolar
+                            formatValue={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}`}
+                            onChange={(v) => patchMask({ exposure: v })}
+                            resetTitle={t(lang, "dblClickReset")}
+                          />
+                          <ResettableSlider
+                            label={t(lang, "maskTemp")}
+                            value={sel.temperature}
+                            min={-1}
+                            max={1}
+                            step={0.05}
+                            bipolar
+                            formatValue={(v) => `${Math.round(v * 100)}`}
+                            onChange={(v) => patchMask({ temperature: v })}
+                            resetTitle={t(lang, "dblClickReset")}
+                          />
+                          <ResettableSlider
+                            label={t(lang, "maskFeather")}
+                            value={sel.feather}
+                            min={0.05}
+                            max={1}
+                            step={0.05}
+                            formatValue={(v) => `${Math.round(v * 100)}%`}
+                            onChange={(v) => patchMask({ feather: v })}
+                            resetTitle={t(lang, "dblClickReset")}
+                          />
+                          <ResettableSlider
+                            label={t(lang, "maskSat")}
+                            value={sel.saturation}
+                            min={-1}
+                            max={1}
+                            step={0.05}
+                            bipolar
+                            formatValue={(v) => `${Math.round(v * 100)}%`}
+                            onChange={(v) => patchMask({ saturation: v })}
+                            resetTitle={t(lang, "dblClickReset")}
+                          />
+                        </>
+                      );
+                    })()}
+                  </div>
                   <div className="split-tone-box">
                     <div className="field-label" style={{ marginBottom: 2 }}>
                       <span>{t(lang, "splitToning")}</span>
@@ -3086,10 +3369,36 @@ export default function App() {
                         )}
                       </div>
                     </div>
+                    <div className="field-label" style={{ marginTop: 4, marginBottom: 2, fontSize: 10.5, color: "var(--ink-muted)" }}>
+                      <span>{t(lang, "studioLutsLabel")}</span>
+                    </div>
+                    <div className="lut-chip-row">
+                      {BUILTIN_STUDIO_LUTS.map((spec) => {
+                        const isAct = options.lut3d?.name === spec.name;
+                        return (
+                          <button
+                            key={spec.id}
+                            type="button"
+                            className={`lut-chip ${isAct ? "active" : ""}`}
+                            onClick={() => {
+                              const built = getBuiltinStudioLut(spec.id);
+                              if (!built) return;
+                              commitOptions((prev) => ({
+                                ...prev,
+                                lut3d: built,
+                                lut_strength: prev.lut_strength > 0.05 ? prev.lut_strength : 0.78,
+                              }));
+                            }}
+                          >
+                            {lang === "zh" ? spec.nameZh : spec.name}
+                          </button>
+                        );
+                      })}
+                    </div>
                     {options.lut3d && (
                       <>
                         <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 4 }}>
-                          {options.lut3d.name} ({options.lut3d.size}³)
+                          {(lang === "zh" ? BUILTIN_STUDIO_LUTS.find((s) => s.name === options.lut3d?.name)?.nameZh : options.lut3d.name) || options.lut3d.name} ({options.lut3d.size}³)
                         </div>
                         <ResettableSlider
                           label={t(lang, "lutStrength")}
@@ -3228,6 +3537,7 @@ export default function App() {
                 </div>
                 <Toggle title={t(lang, "keepExif")} checked={preserveExif} onChange={setPreserveExif} />
                 <Toggle title={t(lang, "keepMtime")} checked={preserveMtime} onChange={setPreserveMtime} />
+                <Toggle title={t(lang, "cmykSoftProof")} checked={softProofCmyk} onChange={setSoftProofCmyk} />
 
                 <div className="colormatch-box">
                   <div className="field-label" style={{ marginBottom: 6 }}>
@@ -3506,6 +3816,17 @@ export default function App() {
                 list.push({ id: "sync-all", group: t(lang, "queue"), label: t(lang, "syncAll"), run: handleSyncAll });
               }
               list.push({ id: "clip", group: t(lang, "histogram"), label: t(lang, "clippingOverlay"), shortcut: "J", run: () => setShowClipping((v) => !v) });
+              list.push({ id: "cmyk", group: t(lang, "histogram"), label: t(lang, "cmykSoftProof"), run: () => setSoftProofCmyk((v) => !v) });
+              list.push({
+                id: "guides",
+                group: t(lang, "guidesLabel"),
+                label: t(lang, "guidesLabel"),
+                shortcut: "G",
+                run: () => {
+                  const seq: GuideMode[] = ["off", "thirds", "golden", "spiral", "cinema"];
+                  setGuideMode((prev) => seq[(seq.indexOf(prev) + 1) % seq.length]);
+                },
+              });
               list.push({ id: "arena", group: t(lang, "arena"), label: t(lang, "multiModelArena"), run: () => setShowArena(true) });
             }
             if (res) {

@@ -10,6 +10,8 @@ interface HistogramPanelProps {
   result: EnhanceResult | null;
   showClipping: boolean;
   onToggleClipping: () => void;
+  softProofCmyk?: boolean;
+  onToggleSoftProofCmyk?: () => void;
   haloGuard: number;
 }
 
@@ -25,6 +27,8 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
   result,
   showClipping,
   onToggleClipping,
+  softProofCmyk = false,
+  onToggleSoftProofCmyk,
   haloGuard,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -315,6 +319,17 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
           ))}
         </div>
         <div className="hist-badges tabular">
+          {onToggleSoftProofCmyk && (
+            <button
+              type="button"
+              className={`hist-clip-btn ${softProofCmyk ? "cmyk-active" : ""}`}
+              onClick={onToggleSoftProofCmyk}
+              title={t(lang, "tipCmykProof")}
+              aria-pressed={softProofCmyk}
+            >
+              CMYK
+            </button>
+          )}
           <button
             type="button"
             className={`hist-clip-btn ${showClipping ? "active" : ""}`}

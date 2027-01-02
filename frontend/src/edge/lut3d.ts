@@ -91,6 +91,194 @@ export function evalLut3dPixel(
   return out;
 }
 
+/**
+ * Convert a 3-way color wheel tuple `[hueDeg, sat, luma]` (hue 0..360, sat 0..1, luma -1..1)
+ * into a zero-luma RGB chromaticity offset plus master luma offset.
+ * Shared verbatim across WGSL, CPU fallback, Python, and `.cube` LUT export.
+ */
+export function wheelToRgbDelta(
+  wheel: [number, number, number] | null | undefined,
+  chromaScale = 0.28,
+  lumaScale = 0.28
+): [number, number, number] {
+  if (!wheel) return [0, 0, 0];
+  const hueRad = ((wheel[0] ?? 0) * Math.PI) / 180;
+  const sat = Math.max(0, Math.min(1, wheel[1] ?? 0));
+  const luma = Math.max(-1, Math.min(1, wheel[2] ?? 0));
+  let cr = Math.cos(hueRad);
+  let cg = Math.cos(hueRad - (2 * Math.PI) / 3);
+  let cb = Math.cos(hueRad - (4 * Math.PI) / 3);
+  const mean = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+  cr -= mean;
+  cg -= mean;
+  cb -= mean;
+  return [
+    luma * lumaScale + cr * sat * chromaScale,
+    luma * lumaScale + cg * sat * chromaScale,
+    luma * lumaScale + cb * sat * chromaScale,
+  ];
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function sCurve(v: number, amt: number): number {
+  const c = clamp01(v);
+  const s = c * c * (3 - 2 * c);
+  return clamp01(c * (1 - amt) + s * amt);
+}
+
+function buildSynthesizedLut(
+  name: string,
+  size: number,
+  fn: (r: number, g: number, b: number) => [number, number, number]
+): CubeLutData {
+  const data = new Array<number>(size * size * size * 3);
+  const denom = Math.max(1, size - 1);
+  let p = 0;
+  for (let bi = 0; bi < size; bi++) {
+    const b = bi / denom;
+    for (let gi = 0; gi < size; gi++) {
+      const g = gi / denom;
+      for (let ri = 0; ri < size; ri++) {
+        const r = ri / denom;
+        const [or, og, ob] = fn(r, g, b);
+        data[p++] = clamp01(or);
+        data[p++] = clamp01(og);
+        data[p++] = clamp01(ob);
+      }
+    }
+  }
+  return { name, size, data };
+}
+
+export interface BuiltinStudioLutSpec {
+  id: string;
+  name: string;
+  nameZh: string;
+  build: () => CubeLutData;
+}
+
+export const BUILTIN_STUDIO_LUTS: BuiltinStudioLutSpec[] = [
+  {
+    id: "kodak2383",
+    name: "Kodak 2383",
+    nameZh: "柯达 2383",
+    build: () =>
+      buildSynthesizedLut("Kodak 2383", 17, (r, g, b) => {
+        // Cinema print S-curve, cool teal shadows, warm ivory highlights, gentle rolloff
+        let cr = sCurve(r, 0.36);
+        let cg = sCurve(g, 0.34);
+        let cb = sCurve(b, 0.32);
+        const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+        const sh = Math.pow(1 - lum, 2.0);
+        const hi = Math.pow(lum, 1.8);
+        cr += -0.028 * sh + 0.042 * hi;
+        cg += 0.008 * sh + 0.016 * hi;
+        cb += 0.032 * sh - 0.038 * hi;
+        // Subtle cinema saturation & lifted print black / soft white knee
+        const l2 = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+        cr = l2 + (cr - l2) * 1.08;
+        cg = l2 + (cg - l2) * 1.04;
+        cb = l2 + (cb - l2) * 1.02;
+        const knee = (x: number) => 0.018 + clamp01(x) * 0.962;
+        return [knee(cr), knee(cg), knee(cb)];
+      }),
+  },
+  {
+    id: "fuji3513",
+    name: "Fuji 3513",
+    nameZh: "富士 3513",
+    build: () =>
+      buildSynthesizedLut("Fuji 3513", 17, (r, g, b) => {
+        // Muted emerald greens, creamy warm skin highlights, matte shadows
+        let cr = sCurve(r, 0.24);
+        let cg = sCurve(g, 0.22);
+        let cb = sCurve(b, 0.20);
+        const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+        const greenness = Math.max(0, cg - Math.max(cr, cb));
+        cr -= greenness * 0.06;
+        cg += greenness * 0.03;
+        cb += greenness * 0.08;
+        const sh = Math.pow(1 - lum, 1.9);
+        const hi = Math.pow(lum, 1.7);
+        cr += -0.012 * sh + 0.036 * hi;
+        cg += 0.014 * sh + 0.024 * hi;
+        cb += 0.022 * sh - 0.018 * hi;
+        const matte = (x: number) => 0.034 + clamp01(x) * 0.946;
+        return [matte(cr), matte(cg), matte(cb)];
+      }),
+  },
+  {
+    id: "teal_orange",
+    name: "Teal & Orange",
+    nameZh: "青橙电影",
+    build: () =>
+      buildSynthesizedLut("Teal & Orange", 17, (r, g, b) => {
+        // Smooth complementary shadow/highlight separation preserving neutral mid-skin
+        let cr = sCurve(r, 0.30);
+        let cg = sCurve(g, 0.30);
+        let cb = sCurve(b, 0.30);
+        const lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+        const sh = Math.pow(1 - lum, 2.2) * (1 - Math.pow(lum, 3.0));
+        const hi = Math.pow(lum, 1.65);
+        const midProtect = 1 - 0.45 * Math.exp(-Math.pow((lum - 0.56) / 0.16, 2));
+        cr += (-0.075 * sh + 0.095 * hi) * midProtect;
+        cg += (0.018 * sh + 0.014 * hi) * midProtect;
+        cb += (0.088 * sh - 0.088 * hi) * midProtect;
+        return [cr, cg, cb];
+      }),
+  },
+  {
+    id: "bleach_bypass",
+    name: "Bleach Bypass",
+    nameZh: "跳漂银留",
+    build: () =>
+      buildSynthesizedLut("Bleach Bypass", 17, (r, g, b) => {
+        // Silver-retention high contrast, 55% saturation, cool metallic midtones
+        const lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const desat = 0.55;
+        let cr = lum0 + (r - lum0) * desat;
+        let cg = lum0 + (g - lum0) * desat;
+        let cb = lum0 + (b - lum0) * desat;
+        // Overlay blend with high-contrast silver luminance
+        const sLum = sCurve(lum0, 0.72);
+        const ov = (c: number) => (c < 0.5 ? 2 * c * sLum : 1 - 2 * (1 - c) * (1 - sLum));
+        cr = sCurve(cr * 0.55 + ov(cr) * 0.45, 0.42);
+        cg = sCurve(cg * 0.55 + ov(cg) * 0.45, 0.42);
+        cb = sCurve(cb * 0.55 + ov(cb) * 0.45, 0.42);
+        return [cr * 0.96, cg * 0.99, clamp01(cb * 1.04 + 0.012)];
+      }),
+  },
+  {
+    id: "trix400",
+    name: "Tri-X 400",
+    nameZh: "Tri-X 400 黑白",
+    build: () =>
+      buildSynthesizedLut("Tri-X 400", 17, (r, g, b) => {
+        // Red-filter panchromatic high-contrast silver monochrome
+        const mono = 0.46 * r + 0.42 * g + 0.12 * b;
+        const toned = sCurve(mono, 0.58);
+        const c = 0.02 + toned * 0.96;
+        // Subtle warm selenium silver tone
+        return [clamp01(c * 1.015), c, clamp01(c * 0.975)];
+      }),
+  },
+];
+
+const _BUILTIN_LUT_CACHE = new Map<string, CubeLutData>();
+
+export function getBuiltinStudioLut(id: string): CubeLutData | null {
+  const hit = _BUILTIN_LUT_CACHE.get(id);
+  if (hit) return hit;
+  const spec = BUILTIN_STUDIO_LUTS.find((s) => s.id === id);
+  if (!spec) return null;
+  const built = spec.build();
+  _BUILTIN_LUT_CACHE.set(id, built);
+  return built;
+}
+
 /** Generate a standards-compliant Adobe/DaVinci `.cube` 3D LUT file. */
 export function generateCubeLutText(
   title: string,

@@ -1,4 +1,5 @@
 import type { ColorMatchProfile, PipelineOptions } from "../types";
+import { wheelToRgbDelta } from "./lut3d";
 import type { OpticalSharpenMeta } from "./opticalSharpen";
 
 /**
@@ -1086,7 +1087,133 @@ fn filmHalationBloom(@builtin(global_invocation_id) gid: vec3<u32>) {
   hbOut[i] = packRgba(screened, aByte);
 }
 
-// 8. Trilinear 3D .cube LUT Engine (R-fastest ordering)
+// 8. 3-Way Color Wheels (Lift / Gamma / Gain)
+struct ColorWheelsUniform {
+  w: u32,
+  h: u32,
+  pad0: u32,
+  pad1: u32,
+  lift: vec4<f32>,
+  gamma: vec4<f32>,
+  gain: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> cwU: ColorWheelsUniform;
+@group(0) @binding(1) var<storage, read> cwIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> cwOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn colorWheelsGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= cwU.w || gid.y >= cwU.h) { return; }
+  let i = gid.y * cwU.w + gid.x;
+  let px = cwIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { cwOut[i] = px; return; }
+  var c = unpackRgb(px);
+  c = c + cwU.lift.xyz * (vec3<f32>(1.0) - c);
+  c = c * (vec3<f32>(1.0) + cwU.gain.xyz);
+  c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  if (c.x > 0.0) { c.x = pow(c.x, exp(-cwU.gamma.x * 1.15)); }
+  if (c.y > 0.0) { c.y = pow(c.y, exp(-cwU.gamma.y * 1.15)); }
+  if (c.z > 0.0) { c.z = pow(c.z, exp(-cwU.gamma.z * 1.15)); }
+  cwOut[i] = packRgba(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), aByte);
+}
+
+// 9. Local Masks (Radial Spotlight & Linear Grad ND, up to 4 active)
+struct LocalMasksUniform {
+  w: u32,
+  h: u32,
+  count: u32,
+  pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> lmU: LocalMasksUniform;
+@group(0) @binding(1) var<storage, read> lmIn: array<u32>;
+@group(0) @binding(2) var<storage, read> lmData: array<f32>;
+@group(0) @binding(3) var<storage, read_write> lmOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn applyLocalMasks(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = lmU.w;
+  let h = lmU.h;
+  if (gid.x >= w || gid.y >= h) { return; }
+  let i = gid.y * w + gid.x;
+  let px = lmIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { lmOut[i] = px; return; }
+  var c = unpackRgb(px);
+  let nx = f32(gid.x) / max(1.0, f32(w - 1u));
+  let ny = f32(gid.y) / max(1.0, f32(h - 1u));
+  let nMasks = min(lmU.count, 4u);
+  for (var m = 0u; m < nMasks; m = m + 1u) {
+    let b = m * 16u;
+    let kind = lmData[b];
+    let invert = lmData[b + 1u];
+    let mx = lmData[b + 2u];
+    let my = lmData[b + 3u];
+    let mrx = lmData[b + 4u];
+    let mry = lmData[b + 5u];
+    let cosA = lmData[b + 6u];
+    let sinA = lmData[b + 7u];
+    let feather = clamp(lmData[b + 8u], 0.05, 1.0);
+    let mExp = lmData[b + 9u];
+    let mCon = lmData[b + 10u];
+    let mHi = lmData[b + 11u];
+    let mSh = lmData[b + 12u];
+    let mTemp = lmData[b + 13u];
+    let mSat = lmData[b + 14u];
+
+    var wMask = 0.0;
+    if (kind < 0.5) {
+      let dx = nx - mx;
+      let dy = ny - my;
+      let rxRot = dx * cosA + dy * sinA;
+      let ryRot = -dx * sinA + dy * cosA;
+      let ex = rxRot / max(0.01, mrx);
+      let ey = ryRot / max(0.01, mry);
+      let d = sqrt(ex * ex + ey * ey);
+      let inner = max(0.0, 1.0 - feather);
+      if (d <= inner) {
+        wMask = 1.0;
+      } else if (d < 1.0) {
+        let t = clamp((d - inner) / max(0.001, 1.0 - inner), 0.0, 1.0);
+        wMask = 0.5 * (1.0 + cos(t * 3.14159265));
+      }
+    } else {
+      let vx = mrx - mx;
+      let vy = mry - my;
+      let denom = max(0.0001, vx * vx + vy * vy);
+      let t = clamp(((nx - mx) * vx + (ny - my) * vy) / denom, 0.0, 1.0);
+      wMask = 1.0 - t * t * (3.0 - 2.0 * t);
+    }
+    if (invert > 0.5) { wMask = 1.0 - wMask; }
+    if (wMask <= 0.001) { continue; }
+
+    if (abs(mExp) > 0.004) {
+      c = clamp(c * pow(2.0, mExp * wMask), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (abs(mTemp) > 0.004) {
+      c.x = clamp(c.x * (1.0 + mTemp * 0.22 * wMask), 0.0, 1.0);
+      c.z = clamp(c.z * (1.0 - mTemp * 0.22 * wMask), 0.0, 1.0);
+    }
+    if (abs(mSh) > 0.004 || abs(mHi) > 0.004) {
+      let lum = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+      let dt = (mSh * 0.28 * pow(max(0.0, 1.0 - lum), 2.2) + mHi * 0.28 * pow(max(0.0, lum), 2.2)) * wMask;
+      c = clamp(c + vec3<f32>(dt), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (abs(mCon) > 0.004) {
+      let cf = 1.0 + mCon * 0.72 * wMask;
+      c = clamp((c - vec3<f32>(0.5)) * cf + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (abs(mSat) > 0.004) {
+      let lum = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+      c = clamp(vec3<f32>(lum) + (c - vec3<f32>(lum)) * max(0.0, 1.0 + mSat * wMask), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+  }
+  lmOut[i] = packRgba(c, aByte);
+}
+
+// 10. Trilinear 3D .cube LUT Engine (R-fastest ordering)
 struct LutUniform {
   w: u32,
   h: u32,
@@ -1403,6 +1530,8 @@ async function ensureDevice(): Promise<{ device: GpuDeviceLike; pipes: Record<st
       "lensWarp",
       "filmHalationBloom",
       "applyLut3d",
+      "colorWheelsGrade",
+      "applyLocalMasks",
     ]) {
       pipes[entry] = device.createComputePipeline({
         layout: "auto",
@@ -1481,6 +1610,26 @@ export async function runWebGpuFullGradeAndSharpen(
   const effSplitShSat = bypass.has("split_tone") ? 0 : (opts.split_shadow_sat ?? 0);
   const effSplitHiSat = bypass.has("split_tone") ? 0 : (opts.split_highlight_sat ?? 0);
   const effVignette = bypass.has("vignette") ? 0 : (opts.vignette ?? 0);
+  const hasLocalMasks =
+    !bypass.has("local_masks") &&
+    Boolean(
+      opts.local_masks &&
+        opts.local_masks.some(
+          (m) =>
+            m.enabled &&
+            (Math.abs(m.exposure) > 0.004 ||
+              Math.abs(m.contrast) > 0.004 ||
+              Math.abs(m.highlights) > 0.004 ||
+              Math.abs(m.shadows) > 0.004 ||
+              Math.abs(m.temperature) > 0.004 ||
+              Math.abs(m.saturation) > 0.004)
+        )
+    );
+  const wheelActive = (wh?: [number, number, number] | null) =>
+    Boolean(wh && (Math.abs(wh[1] ?? 0) > 0.004 || Math.abs(wh[2] ?? 0) > 0.004));
+  const hasColorWheels =
+    !bypass.has("color_wheels") &&
+    (wheelActive(opts.wheel_lift) || wheelActive(opts.wheel_gamma) || wheelActive(opts.wheel_gain));
   const hasPostGrade =
     Math.abs(opts.vibrance ?? 0) > 0.005 ||
     (opts.film_grain ?? 0) > 0.005 ||
@@ -1619,6 +1768,56 @@ export async function runWebGpuFullGradeAndSharpen(
       const preOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
       dispatch("tonalPreGrade", [gUni, curBuf, preOut]);
       curBuf = preOut;
+    }
+
+    if (hasLocalMasks && opts.local_masks) {
+      const activeMasks = opts.local_masks
+        .filter(
+          (m) =>
+            m.enabled &&
+            (Math.abs(m.exposure) > 0.004 ||
+              Math.abs(m.contrast) > 0.004 ||
+              Math.abs(m.highlights) > 0.004 ||
+              Math.abs(m.shadows) > 0.004 ||
+              Math.abs(m.temperature) > 0.004 ||
+              Math.abs(m.saturation) > 0.004)
+        )
+        .slice(0, 4);
+      if (activeMasks.length > 0) {
+        const lmOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+        const packed = new Float32Array(activeMasks.length * 16);
+        activeMasks.forEach((m, idx) => {
+          const b = idx * 16;
+          const ang = ((m.angle ?? 0) * Math.PI) / 180;
+          packed[b] = m.kind === "linear" ? 1 : 0;
+          packed[b + 1] = m.invert ? 1 : 0;
+          packed[b + 2] = m.x;
+          packed[b + 3] = m.y;
+          packed[b + 4] = m.rx;
+          packed[b + 5] = m.ry;
+          packed[b + 6] = Math.cos(ang);
+          packed[b + 7] = Math.sin(ang);
+          packed[b + 8] = m.feather ?? 0.55;
+          packed[b + 9] = m.exposure ?? 0;
+          packed[b + 10] = m.contrast ?? 0;
+          packed[b + 11] = m.highlights ?? 0;
+          packed[b + 12] = m.shadows ?? 0;
+          packed[b + 13] = m.temperature ?? 0;
+          packed[b + 14] = m.saturation ?? 0;
+          packed[b + 15] = 0;
+        });
+        const lmDataBuf = mkDataBuf(packed);
+        const ab = new ArrayBuffer(16);
+        new Uint32Array(ab)[0] = w;
+        new Uint32Array(ab)[1] = h;
+        new Uint32Array(ab)[2] = activeMasks.length;
+        new Uint32Array(ab)[3] = 0;
+        const lmU = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+        device.queue.writeBuffer(lmU, 0, new Uint8Array(ab));
+        toDestroy.push(lmU);
+        dispatch("applyLocalMasks", [lmU, curBuf, lmDataBuf, lmOut]);
+        curBuf = lmOut;
+      }
     }
 
     let deblurApplied: "off" | "auto" | "defocus" = "off";
@@ -1798,6 +1997,25 @@ export async function runWebGpuFullGradeAndSharpen(
       const lutBuf = mkDataBuf(packedLut);
       dispatch("tonalPostGrade", [gUni, curBuf, postOut, lutBuf]);
       curBuf = postOut;
+    }
+
+    if (hasColorWheels) {
+      const cwOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const dLift = wheelToRgbDelta(opts.wheel_lift, 0.24, 0.24);
+      const dGamma = wheelToRgbDelta(opts.wheel_gamma, 0.55, 0.65);
+      const dGain = wheelToRgbDelta(opts.wheel_gain, 0.35, 0.42);
+      const ab = new ArrayBuffer(64);
+      const uv = new Uint32Array(ab);
+      const fv = new Float32Array(ab);
+      uv[0] = w; uv[1] = h; uv[2] = 0; uv[3] = 0;
+      fv[4] = dLift[0]; fv[5] = dLift[1]; fv[6] = dLift[2]; fv[7] = 0;
+      fv[8] = dGamma[0]; fv[9] = dGamma[1]; fv[10] = dGamma[2]; fv[11] = 0;
+      fv[12] = dGain[0]; fv[13] = dGain[1]; fv[14] = dGain[2]; fv[15] = 0;
+      const cwU = device.createBuffer({ size: 64, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(cwU, 0, new Uint8Array(ab));
+      toDestroy.push(cwU);
+      dispatch("colorWheelsGrade", [cwU, curBuf, cwOut]);
+      curBuf = cwOut;
     }
 
     if (hasLut3d && opts.lut3d) {

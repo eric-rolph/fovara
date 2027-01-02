@@ -319,15 +319,15 @@ textarea {
 
 .canvas-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  height: 40px;
-  padding: 0 12px;
+  gap: 6px 10px;
+  min-height: 40px;
+  padding: 5px 10px;
   background: #111318;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
-  overflow-x: auto;
 }
 
 .canvas-toolbar-group {
@@ -2311,3 +2311,218 @@ input[type="range"].slider::-webkit-slider-thumb:hover {
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* Fovara 9.0 — Color Wheels, Built-in LUT Chips, Local Masks, Guides, SAM Pins & Telemetry Popover */
+.cw-box {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 8px;
+  margin-bottom: 10px;
+}
+
+.cw-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.cw-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.cw-label-row {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--ink-secondary);
+}
+
+.cw-canvas {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.cw-luma {
+  width: 100%;
+  height: 14px;
+}
+
+.lut-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 5px 0 6px;
+}
+
+.lut-chip {
+  font-size: 10.5px;
+  padding: 3px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: border-color 120ms var(--ease-out), color 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+
+.lut-chip:hover {
+  border-color: var(--accent);
+  color: var(--ink-primary);
+}
+
+.lut-chip.active {
+  border-color: var(--accent);
+  background: rgba(229, 169, 60, 0.14);
+  color: var(--accent);
+}
+
+.hist-clip-btn.cmyk-active {
+  border-color: rgba(236, 72, 153, 0.72);
+  color: #f472b6;
+  background: rgba(236, 72, 153, 0.14);
+}
+
+.guide-overlay-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9;
+}
+
+.local-mask-svg {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  pointer-events: none;
+}
+
+.lm-handle {
+  fill: var(--accent);
+  stroke: #0d0e11;
+  stroke-width: 1.8;
+  cursor: move;
+  pointer-events: auto;
+}
+
+.lm-handle.edge {
+  fill: #f4f5f7;
+  cursor: grab;
+}
+
+.lm-handle.end {
+  fill: #60a5fa;
+  cursor: grab;
+}
+
+.sam-pin {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  margin-top: -9px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff;
+  pointer-events: none;
+  z-index: 14;
+  border: 1.5px solid #0d0e11;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+.sam-pin.pos {
+  background: #22c55e;
+}
+
+.sam-pin.neg {
+  background: #ef4444;
+}
+
+.status-neural-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(229, 169, 60, 0.45);
+  background: rgba(229, 169, 60, 0.12);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  margin-left: 6px;
+}
+
+.status-time-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  border-bottom: 1px dotted rgba(255, 255, 255, 0.35);
+}
+
+.status-time-btn:hover {
+  color: var(--accent);
+}
+
+.telemetry-popover {
+  position: fixed;
+  right: 342px;
+  bottom: 114px;
+  width: 280px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+  padding: 10px 12px;
+  z-index: 120;
+  font-size: 11.5px;
+}
+
+.telemetry-bar-row {
+  display: grid;
+  grid-template-columns: 96px 1fr 48px;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+
+.telemetry-bar-track {
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.telemetry-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 99px;
+}
+
+.local-mask-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0;
+}
+
+.local-mask-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+}
+

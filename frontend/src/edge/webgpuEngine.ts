@@ -1,7 +1,7 @@
 import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
 import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
-import { evalLut3dPixel } from "./lut3d";
+import { evalLut3dPixel, wheelToRgbDelta } from "./lut3d";
 import { injectPngRecipe } from "./pngRecipe";
 import { buildLayeredPsdBlob } from "./psdWriter";
 import { buildToneCurveLut, resizeCanvasLanczos, runWebGpuDepthBokeh, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
@@ -16,6 +16,7 @@ import type {
   ModelInfo,
   PipelineOptions,
   Preset,
+  SamPromptPoint,
 } from "../types";
 
 // Lazy-load onnxruntime-web so 1x optical sharpening never parses/downloads the ORT bundle
@@ -1683,7 +1684,8 @@ export async function runEdgeSamClickMask(
   imageId: string,
   rx: number,
   ry: number,
-  onProgress?: (frac: number, msg: string) => void
+  onProgress?: (frac: number, msg: string) => void,
+  promptPoints?: SamPromptPoint[]
 ): Promise<{ maskCanvas: HTMLCanvasElement; iou: number }> {
   const entry = EDGE_IMAGES.get(imageId);
   if (!entry) throw new Error("Image not found");
@@ -1741,11 +1743,21 @@ export async function runEdgeSamClickMask(
   }
 
   const { session: dec } = await getSession("sam_decoder", onProgress);
-  const px = Math.max(0, Math.min(1, rx)) * cached.resW;
-  const py = Math.max(0, Math.min(1, ry)) * cached.resH;
+  const ptsList: SamPromptPoint[] =
+    promptPoints && promptPoints.length > 0
+      ? promptPoints.slice(0, 12)
+      : [{ x: rx, y: ry, label: 1 }];
+  const nPts = ptsList.length;
+  const ptArr = new Float32Array(nPts * 2);
+  const lbArr = new BigInt64Array(nPts);
+  for (let i = 0; i < nPts; i++) {
+    ptArr[i * 2] = Math.max(0, Math.min(1, ptsList[i].x)) * cached.resW;
+    ptArr[i * 2 + 1] = Math.max(0, Math.min(1, ptsList[i].y)) * cached.resH;
+    lbArr[i] = BigInt(ptsList[i].label === 0 ? 0 : 1);
+  }
   const decOut = await dec.run({
-    input_points: new ort.Tensor("float32", new Float32Array([px, py]), [1, 1, 1, 2]),
-    input_labels: new ort.Tensor("int64", BigInt64Array.from([1n]), [1, 1, 1]),
+    input_points: new ort.Tensor("float32", ptArr, [1, 1, nPts, 2]),
+    input_labels: new ort.Tensor("int64", lbArr, [1, 1, nPts]),
     image_embeddings: new ort.Tensor("float32", cached.emb, cached.embDims),
     image_positional_embeddings: new ort.Tensor("float32", cached.pos, cached.posDims),
   });
@@ -2192,6 +2204,111 @@ async function applyPolishCanvasAsync(
       id.data[i] = Math.round(cR.lut[Math.round(curveInfo.lut[id.data[i]] * 255)] * 255);
       id.data[i + 1] = Math.round(cG.lut[Math.round(curveInfo.lut[id.data[i + 1]] * 255)] * 255);
       id.data[i + 2] = Math.round(cB.lut[Math.round(curveInfo.lut[id.data[i + 2]] * 255)] * 255);
+    }
+  }
+  if (opts.local_masks && opts.local_masks.length > 0 && !(opts.bypass_stages ?? []).includes("local_masks")) {
+    const activeMasks = opts.local_masks
+      .filter(
+        (m) =>
+          m.enabled &&
+          (Math.abs(m.exposure) > 0.004 ||
+            Math.abs(m.contrast) > 0.004 ||
+            Math.abs(m.highlights) > 0.004 ||
+            Math.abs(m.shadows) > 0.004 ||
+            Math.abs(m.temperature) > 0.004 ||
+            Math.abs(m.saturation) > 0.004)
+      )
+      .slice(0, 4);
+    if (activeMasks.length > 0) {
+      for (let y = 0; y < h; y++) {
+        const ny = y / Math.max(1, h - 1);
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          if (id.data[i + 3] === 0) continue;
+          const nx = x / Math.max(1, w - 1);
+          let r = id.data[i] / 255;
+          let g = id.data[i + 1] / 255;
+          let b = id.data[i + 2] / 255;
+          for (const m of activeMasks) {
+            let wMask = 0;
+            if (m.kind === "radial") {
+              const ang = ((m.angle ?? 0) * Math.PI) / 180;
+              const dx = nx - m.x;
+              const dy = ny - m.y;
+              const rxR = dx * Math.cos(ang) + dy * Math.sin(ang);
+              const ryR = -dx * Math.sin(ang) + dy * Math.cos(ang);
+              const d = Math.hypot(rxR / Math.max(0.01, m.rx), ryR / Math.max(0.01, m.ry));
+              const inner = Math.max(0, 1 - Math.max(0.05, Math.min(1, m.feather ?? 0.55)));
+              if (d <= inner) wMask = 1;
+              else if (d < 1) {
+                const t = Math.max(0, Math.min(1, (d - inner) / Math.max(0.001, 1 - inner)));
+                wMask = 0.5 * (1 + Math.cos(t * Math.PI));
+              }
+            } else {
+              const vx = m.rx - m.x;
+              const vy = m.ry - m.y;
+              const t = Math.max(0, Math.min(1, ((nx - m.x) * vx + (ny - m.y) * vy) / Math.max(0.0001, vx * vx + vy * vy)));
+              wMask = 1 - t * t * (3 - 2 * t);
+            }
+            if (m.invert) wMask = 1 - wMask;
+            if (wMask <= 0.001) continue;
+            if (Math.abs(m.exposure) > 0.004) {
+              const eg = Math.pow(2, m.exposure * wMask);
+              r = Math.max(0, Math.min(1, r * eg));
+              g = Math.max(0, Math.min(1, g * eg));
+              b = Math.max(0, Math.min(1, b * eg));
+            }
+            if (Math.abs(m.temperature) > 0.004) {
+              r = Math.max(0, Math.min(1, r * (1 + m.temperature * 0.22 * wMask)));
+              b = Math.max(0, Math.min(1, b * (1 - m.temperature * 0.22 * wMask)));
+            }
+            if (Math.abs(m.shadows) > 0.004 || Math.abs(m.highlights) > 0.004) {
+              const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              const dt = (m.shadows * 0.28 * Math.pow(Math.max(0, 1 - lum), 2.2) + m.highlights * 0.28 * Math.pow(Math.max(0, lum), 2.2)) * wMask;
+              r = Math.max(0, Math.min(1, r + dt));
+              g = Math.max(0, Math.min(1, g + dt));
+              b = Math.max(0, Math.min(1, b + dt));
+            }
+            if (Math.abs(m.contrast) > 0.004) {
+              const cf = 1 + m.contrast * 0.72 * wMask;
+              r = Math.max(0, Math.min(1, (r - 0.5) * cf + 0.5));
+              g = Math.max(0, Math.min(1, (g - 0.5) * cf + 0.5));
+              b = Math.max(0, Math.min(1, (b - 0.5) * cf + 0.5));
+            }
+            if (Math.abs(m.saturation) > 0.004) {
+              const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              const sf = Math.max(0, 1 + m.saturation * wMask);
+              r = Math.max(0, Math.min(1, lum + (r - lum) * sf));
+              g = Math.max(0, Math.min(1, lum + (g - lum) * sf));
+              b = Math.max(0, Math.min(1, lum + (b - lum) * sf));
+            }
+          }
+          id.data[i] = Math.round(r * 255);
+          id.data[i + 1] = Math.round(g * 255);
+          id.data[i + 2] = Math.round(b * 255);
+        }
+      }
+    }
+  }
+  const hasWheelCpu =
+    !(opts.bypass_stages ?? []).includes("color_wheels") &&
+    ([opts.wheel_lift, opts.wheel_gamma, opts.wheel_gain].some(
+      (wh) => wh && (Math.abs(wh[1] ?? 0) > 0.004 || Math.abs(wh[2] ?? 0) > 0.004)
+    ));
+  if (hasWheelCpu) {
+    const dl = wheelToRgbDelta(opts.wheel_lift, 0.24, 0.24);
+    const dg = wheelToRgbDelta(opts.wheel_gamma, 0.55, 0.65);
+    const dgn = wheelToRgbDelta(opts.wheel_gain, 0.35, 0.42);
+    const pr = Math.exp(-dg[0] * 1.15), pg = Math.exp(-dg[1] * 1.15), pb = Math.exp(-dg[2] * 1.15);
+    for (let i = 0; i < id.data.length; i += 4) {
+      if (id.data[i + 3] === 0) continue;
+      let r = id.data[i] / 255, g = id.data[i + 1] / 255, b = id.data[i + 2] / 255;
+      r = Math.max(0, Math.min(1, (r + dl[0] * (1 - r)) * (1 + dgn[0])));
+      g = Math.max(0, Math.min(1, (g + dl[1] * (1 - g)) * (1 + dgn[1])));
+      b = Math.max(0, Math.min(1, (b + dl[2] * (1 - b)) * (1 + dgn[2])));
+      id.data[i] = Math.round(Math.max(0, Math.min(1, r > 0 ? Math.pow(r, pr) : 0)) * 255);
+      id.data[i + 1] = Math.round(Math.max(0, Math.min(1, g > 0 ? Math.pow(g, pg) : 0)) * 255);
+      id.data[i + 2] = Math.round(Math.max(0, Math.min(1, b > 0 ? Math.pow(b, pb) : 0)) * 255);
     }
   }
   if (opts.lut3d && opts.lut3d.size >= 2 && (opts.lut_strength ?? 0) > 0.005) {
@@ -2799,6 +2916,10 @@ export async function runEdgeArena(
         tone_curve_r: null,
         tone_curve_g: null,
         tone_curve_b: null,
+        wheel_lift: [0, 0, 0],
+        wheel_gamma: [0, 0, 0],
+        wheel_gain: [0, 0, 0],
+        local_masks: [],
         halation: 0,
         bloom: 0,
         lut3d: null,

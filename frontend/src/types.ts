@@ -181,6 +181,10 @@ export interface PipelineOptions {
   tone_curve_r: [number, number][] | null;
   tone_curve_g: [number, number][] | null;
   tone_curve_b: [number, number][] | null;
+  wheel_lift: [number, number, number];
+  wheel_gamma: [number, number, number];
+  wheel_gain: [number, number, number];
+  local_masks: LocalMask[];
   halation: number;
   bloom: number;
   lut3d: CubeLutData | null;
@@ -269,7 +273,32 @@ export interface ColorMatchProfile {
   cov?: number[]; // 9-float symmetric 3x3 CIE Lab covariance matrix for MKL transfer
 }
 
-export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect" | "eyedropper" | "refocus";
+export interface LocalMask {
+  id: string;
+  kind: "radial" | "linear";
+  enabled: boolean;
+  invert: boolean;
+  x: number;
+  y: number;
+  rx: number;
+  ry: number;
+  angle: number;
+  feather: number;
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  temperature: number;
+  saturation: number;
+}
+
+export interface SamPromptPoint {
+  x: number;
+  y: number;
+  label: 1 | 0;
+}
+
+export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect" | "eyedropper" | "refocus" | "local_mask";
 
 export interface LookSnapshot {
   id: string;
@@ -358,6 +387,10 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   tone_curve_r: null,
   tone_curve_g: null,
   tone_curve_b: null,
+  wheel_lift: [0, 0, 0],
+  wheel_gamma: [0, 0, 0],
+  wheel_gain: [0, 0, 0],
+  local_masks: [],
   halation: 0.0,
   bloom: 0.0,
   lut3d: null,

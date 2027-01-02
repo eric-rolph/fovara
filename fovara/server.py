@@ -231,6 +231,7 @@ class AutoScratchRequest(BaseModel):
 class PointSelectRequest(BaseModel):
     rx: float = Field(..., ge=0.0, le=1.0)
     ry: float = Field(..., ge=0.0, le=1.0)
+    points: list[dict[str, Any]] | None = None
 
 
 class DeviceSwitchRequest(BaseModel):
@@ -505,7 +506,7 @@ def api_sam_select(image_id: str, req: PointSelectRequest) -> dict[str, Any]:
     if not is_model_installed("sam_slimsam"):
         raise HTTPException(status_code=409, detail="sam_slimsam (SlimSAM-77) is not installed")
     loaded = load_image(info["path"])
-    mask_u8, iou = compute_sam_point_mask(loaded.rgb, req.rx, req.ry, image_key=image_id)
+    mask_u8, iou = compute_sam_point_mask(loaded.rgb, req.rx, req.ry, image_key=image_id, points=req.points)
     coverage = float(np.mean(mask_u8 > 127) * 100.0)
     buf = io.BytesIO()
     Image.fromarray(mask_u8, mode="L").save(buf, format="PNG")
