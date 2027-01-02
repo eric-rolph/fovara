@@ -54,6 +54,7 @@ interface ViewportCanvasProps {
   onAutoLevel?: () => void;
   onAutoScratchMask: () => Promise<string | null>;
   onPickWhiteBalance?: (temperature: number, tint: number) => void;
+  onPickFocusPoint?: (rx: number, ry: number) => void;
   edgeMode?: boolean;
   inpaintCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   protectCanvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -98,6 +99,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onAutoLevel,
   onAutoScratchMask,
   onPickWhiteBalance,
+  onPickFocusPoint,
   edgeMode,
   inpaintCanvasRef,
   protectCanvasRef,
@@ -112,6 +114,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [spacePeek, setSpacePeek] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
   const [eraser, setEraser] = useState(false);
+  const [magicSelect, setMagicSelect] = useState(false);
+  const [magicTolerance, setMagicTolerance] = useState(28);
+  const [focusReticle, setFocusReticle] = useState<{ rx: number; ry: number } | null>(null);
   const [cursorStage, setCursorStage] = useState<{ x: number; y: number; rx: number; ry: number } | null>(null);
   const [pixelInfo, setPixelInfo] = useState<{ x: number; y: number; r: number; g: number; b: number; hex: string; lstar: number } | null>(null);
   const [planeSize, setPlaneSize] = useState({ w: 800, h: 600 });
@@ -338,6 +343,18 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       handleEyedropperClick(e);
       return;
     }
+    if (toolMode === "refocus" && onPickFocusPoint && stageRef.current) {
+      const planeEl = stageRef.current.querySelector(".stage-plane") as HTMLElement | null;
+      if (planeEl) {
+        const r = planeEl.getBoundingClientRect();
+        const rx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+        const ry = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+        setFocusReticle({ rx, ry });
+        onPickFocusPoint(rx, ry);
+        onToolModeChange("inspect");
+      }
+      return;
+    }
     if (toolMode !== "inspect") return;
     setIsDraggingPan(true);
     lastMouse.current = { x: e.clientX, y: e.clientY };
@@ -433,6 +450,62 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     ctx.fill();
     ctx.restore();
     onMaskChanged();
+  };
+
+  const magicSelectAtEvent = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const cv = toolMode === "paint_inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
+    const sc = sampleCanvasRef.current;
+    if (!cv || !sc || !image) return;
+    const rect = cv.getBoundingClientRect();
+    const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const sw = sc.canvas.width;
+    const sh = sc.canvas.height;
+    const sCtx = sc.canvas.getContext("2d");
+    if (!sCtx) return;
+    const rgba = sCtx.getImageData(0, 0, sw, sh).data;
+    const sx = Math.max(0, Math.min(sw - 1, Math.floor(rx * sw)));
+    const sy = Math.max(0, Math.min(sh - 1, Math.floor(ry * sh)));
+    const seed = (sy * sw + sx) * 4;
+    const tr = rgba[seed], tg = rgba[seed + 1], tb = rgba[seed + 2];
+    const tolSq = magicTolerance * magicTolerance * 3;
+    const visited = new Uint8Array(sw * sh);
+    const maskCv = document.createElement("canvas");
+    maskCv.width = sw; maskCv.height = sh;
+    const mCtx = maskCv.getContext("2d")!;
+    const mImg = mCtx.createImageData(sw, sh);
+    const col: [number, number, number] = toolMode === "paint_inpaint" ? [235, 92, 92] : [74, 168, 232];
+    const stack: number[] = [sy * sw + sx];
+    visited[sy * sw + sx] = 1;
+    let filled = 0;
+    while (stack.length > 0 && filled < sw * sh) {
+      const p = stack.pop()!;
+      const pi = p * 4;
+      const dr = rgba[pi] - tr, dg = rgba[pi + 1] - tg, db = rgba[pi + 2] - tb;
+      if (dr * dr + dg * dg + db * db > tolSq) continue;
+      mImg.data[pi] = col[0];
+      mImg.data[pi + 1] = col[1];
+      mImg.data[pi + 2] = col[2];
+      mImg.data[pi + 3] = 255;
+      filled++;
+      const px = p % sw;
+      const py = (p - px) / sw;
+      if (px > 0 && !visited[p - 1]) { visited[p - 1] = 1; stack.push(p - 1); }
+      if (px < sw - 1 && !visited[p + 1]) { visited[p + 1] = 1; stack.push(p + 1); }
+      if (py > 0 && !visited[p - sw]) { visited[p - sw] = 1; stack.push(p - sw); }
+      if (py < sh - 1 && !visited[p + sw]) { visited[p + sw] = 1; stack.push(p + sw); }
+    }
+    if (filled > 0) {
+      mCtx.putImageData(mImg, 0, 0);
+      const ctx = cv.getContext("2d");
+      if (ctx) {
+        ctx.save();
+        ctx.globalCompositeOperation = eraser ? "destination-out" : "source-over";
+        ctx.drawImage(maskCv, 0, 0, cv.width, cv.height);
+        ctx.restore();
+        onMaskChanged();
+      }
+    }
   };
 
   const clearActiveMask = () => {
@@ -573,16 +646,40 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           <div className="canvas-toolbar-group">
             {(toolMode === "paint_inpaint" || toolMode === "paint_protect") && (
               <>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "brushSize")}</span>
-                <input
-                  type="range"
-                  className="slider"
-                  style={{ width: 72 }}
-                  min={4}
-                  max={140}
-                  value={brushSize}
-                  onChange={(e) => setBrushSize(Number(e.target.value))}
-                />
+                <button
+                  className={`tool-btn ${magicSelect ? "active" : ""}`}
+                  onClick={() => setMagicSelect((v) => !v)}
+                  title={t(lang, "tipMagicSelect")}
+                >
+                  <Wand2 size={13} /> {t(lang, "magicSelect")}
+                </button>
+                {magicSelect ? (
+                  <>
+                    <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{t(lang, "tolerance")}</span>
+                    <input
+                      type="range"
+                      className="slider"
+                      style={{ width: 64 }}
+                      min={8}
+                      max={64}
+                      value={magicTolerance}
+                      onChange={(e) => setMagicTolerance(Number(e.target.value))}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "brushSize")}</span>
+                    <input
+                      type="range"
+                      className="slider"
+                      style={{ width: 72 }}
+                      min={4}
+                      max={140}
+                      value={brushSize}
+                      onChange={(e) => setBrushSize(Number(e.target.value))}
+                    />
+                  </>
+                )}
                 <button
                   className={`tool-btn ${eraser ? "active" : ""}`}
                   onClick={() => setEraser((v) => !v)}
@@ -902,11 +999,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 onMouseDown={(e) => {
                   if (toolMode !== "paint_inpaint") return;
                   e.stopPropagation();
-                  isDrawing.current = true;
-                  paintAtEvent(e);
+                  if (magicSelect) {
+                    magicSelectAtEvent(e);
+                  } else {
+                    isDrawing.current = true;
+                    paintAtEvent(e);
+                  }
                 }}
                 onMouseMove={(e) => {
-                  if (toolMode === "paint_inpaint" && isDrawing.current) {
+                  if (toolMode === "paint_inpaint" && !magicSelect && isDrawing.current) {
                     e.stopPropagation();
                     paintAtEvent(e);
                   }
@@ -924,16 +1025,28 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 onMouseDown={(e) => {
                   if (toolMode !== "paint_protect") return;
                   e.stopPropagation();
-                  isDrawing.current = true;
-                  paintAtEvent(e);
+                  if (magicSelect) {
+                    magicSelectAtEvent(e);
+                  } else {
+                    isDrawing.current = true;
+                    paintAtEvent(e);
+                  }
                 }}
                 onMouseMove={(e) => {
-                  if (toolMode === "paint_protect" && isDrawing.current) {
+                  if (toolMode === "paint_protect" && !magicSelect && isDrawing.current) {
                     e.stopPropagation();
                     paintAtEvent(e);
                   }
                 }}
               />
+
+              {/* Refocus reticle when Depth Bokeh focus point is selected */}
+              {focusReticle && (
+                <div
+                  className="focus-reticle"
+                  style={{ left: `${focusReticle.rx * 100}%`, top: `${focusReticle.ry * 100}%` }}
+                />
+              )}
 
               {/* Crop overlay with 8 resize handles */}
               {toolMode === "crop" && crop && (

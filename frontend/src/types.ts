@@ -152,9 +152,11 @@ export interface PipelineOptions {
   ai_deblur: boolean;
   subject_mask_only: boolean;
   subject_feather: number;
-  bg_mode: "keep" | "remove" | "blur" | "solid";
+  bg_mode: "keep" | "remove" | "blur" | "solid" | "depth_bokeh";
   bg_blur_radius: number;
   bg_color: string;
+  depth_focus: number;
+  depth_aperture: number;
   film_grain: number;
   temperature: number;
   tint: number;
@@ -174,6 +176,16 @@ export interface PipelineOptions {
   split_highlight_sat: number;
   vignette: number;
   tone_curve: [number, number][] | null;
+  hsl_adjust: number[] | null;
+  color_match_profile: ColorMatchProfile | null;
+  color_match_strength: number;
+  freq_skin_smooth: number;
+  freq_texture_guard: number;
+  relight_strength: number;
+  relight_x: number;
+  relight_y: number;
+  relight_warmth: number;
+  bypass_stages: string[];
 }
 
 export interface EnhanceMetrics {
@@ -233,7 +245,13 @@ export interface Preset {
 }
 
 export type ViewMode = "split" | "side_by_side" | "loupe" | "heatmap" | "enhanced" | "original";
-export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect" | "eyedropper";
+export interface ColorMatchProfile {
+  name: string;
+  mean: [number, number, number];
+  std: [number, number, number];
+}
+
+export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect" | "eyedropper" | "refocus";
 
 export interface LookSnapshot {
   id: string;
@@ -296,6 +314,8 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   bg_mode: "keep",
   bg_blur_radius: 14,
   bg_color: "#ffffff",
+  depth_focus: 0.75,
+  depth_aperture: 0.55,
   film_grain: 0.0,
   temperature: 0.0,
   tint: 0.0,
@@ -315,4 +335,14 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   split_highlight_sat: 0.0,
   vignette: 0.0,
   tone_curve: null,
+  hsl_adjust: null,
+  color_match_profile: null,
+  color_match_strength: 0.0,
+  freq_skin_smooth: 0.0,
+  freq_texture_guard: 0.0,
+  relight_strength: 0.0,
+  relight_x: 0.45,
+  relight_y: -0.45,
+  relight_warmth: 0.25,
+  bypass_stages: [],
 };

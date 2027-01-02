@@ -1,4 +1,4 @@
-import type { PipelineOptions } from "../types";
+import type { ColorMatchProfile, PipelineOptions } from "../types";
 import type { OpticalSharpenMeta } from "./opticalSharpen";
 
 /**
@@ -513,6 +513,327 @@ fn lanczosH(@builtin(global_invocation_id) gid: vec3<u32>) {
   rzOut[gid.y * rzP.dstW + gid.x] = (ab << 24u) | (bb << 16u) | (gb << 8u) | rb;
 }
 
+// ---------- Fovara 5.0 ComfyUI-Grade WGSL Kernels ----------
+
+fn srgbToXyzD65(c: vec3<f32>) -> vec3<f32> {
+  let r = srgbToLin(clamp(c.x, 0.0, 1.0));
+  let g = srgbToLin(clamp(c.y, 0.0, 1.0));
+  let b = srgbToLin(clamp(c.z, 0.0, 1.0));
+  return vec3<f32>(
+    0.4124564 * r + 0.3575761 * g + 0.1804375 * b,
+    0.2126729 * r + 0.7151522 * g + 0.0721750 * b,
+    0.0193339 * r + 0.1191920 * g + 0.9503041 * b
+  );
+}
+
+fn linToSrgb(c: f32) -> f32 {
+  let v = max(0.0, c);
+  if (v <= 0.0031308) { return v * 12.92; }
+  return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+fn labF(t: f32) -> f32 {
+  if (t > 0.008856) { return pow(t, 1.0 / 3.0); }
+  return 7.787 * t + 16.0 / 116.0;
+}
+
+fn labFInv(t: f32) -> f32 {
+  let t3 = t * t * t;
+  if (t3 > 0.008856) { return t3; }
+  return (t - 16.0 / 116.0) / 7.787;
+}
+
+fn rgbToLab(c: vec3<f32>) -> vec3<f32> {
+  let xyz = srgbToXyzD65(c);
+  let fx = labF(xyz.x / 0.95047);
+  let fy = labF(xyz.y);
+  let fz = labF(xyz.z / 1.08883);
+  return vec3<f32>(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
+}
+
+fn labToRgb(lab: vec3<f32>) -> vec3<f32> {
+  let fy = (lab.x + 16.0) / 116.0;
+  let fx = fy + lab.y / 500.0;
+  let fz = fy - lab.z / 200.0;
+  let x = 0.95047 * labFInv(fx);
+  let y = labFInv(fy);
+  let z = 1.08883 * labFInv(fz);
+  let r = linToSrgb(3.2404542 * x - 1.5371385 * y - 0.4985314 * z);
+  let g = linToSrgb(-0.9692660 * x + 1.8760108 * y + 0.0415560 * z);
+  let b = linToSrgb(0.0556434 * x - 0.2040259 * y + 1.0572252 * z);
+  return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn packRgba(rgb: vec3<f32>, aByte: u32) -> u32 {
+  let rb = u32(round(clamp(rgb.x, 0.0, 1.0) * 255.0));
+  let gb = u32(round(clamp(rgb.y, 0.0, 1.0) * 255.0));
+  let bb = u32(round(clamp(rgb.z, 0.0, 1.0) * 255.0));
+  return aByte | (bb << 16u) | (gb << 8u) | rb;
+}
+
+// 1. 8-Band Selective HSL Mixer
+@group(0) @binding(0) var<uniform> hmP: Params;
+@group(0) @binding(1) var<storage, read> hmIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> hmOut: array<u32>;
+@group(0) @binding(3) var<storage, read> hmBands: array<f32>;
+
+@compute @workgroup_size(16, 16)
+fn hslMixer(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= hmP.w || gid.y >= hmP.h) { return; }
+  let i = gid.y * hmP.w + gid.x;
+  let px = hmIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { hmOut[i] = px; return; }
+  let c = unpackRgb(px);
+  let mx = max(c.x, max(c.y, c.z));
+  let mn = min(c.x, min(c.y, c.z));
+  let d = mx - mn;
+  var hDeg = 0.0;
+  if (d > 1e-5) {
+    if (mx == c.x) { hDeg = 60.0 * (((c.y - c.z) / d) % 6.0); }
+    else if (mx == c.y) { hDeg = 60.0 * ((c.z - c.x) / d + 2.0); }
+    else { hDeg = 60.0 * ((c.x - c.y) / d + 4.0); }
+    if (hDeg < 0.0) { hDeg += 360.0; }
+  }
+  let sat = select(0.0, d / max(1e-5, mx), mx > 1e-5);
+  let satGate = clamp((sat - 0.04) / 0.14, 0.0, 1.0);
+  if (satGate <= 0.001) { hmOut[i] = px; return; }
+
+  let centers = array<f32, 8>(0.0, 30.0, 60.0, 120.0, 180.0, 225.0, 275.0, 320.0);
+  let widths = array<f32, 8>(32.0, 28.0, 36.0, 48.0, 44.0, 44.0, 44.0, 38.0);
+  var dh = 0.0; var ds = 0.0; var dl = 0.0;
+  for (var b = 0u; b < 8u; b++) {
+    let bh = hmBands[b * 3u];
+    let bs = hmBands[b * 3u + 1u];
+    let bl = hmBands[b * 3u + 2u];
+    if (abs(bh) <= 0.005 && abs(bs) <= 0.005 && abs(bl) <= 0.005) { continue; }
+    var dist = abs(hDeg - centers[b]);
+    dist = min(dist, 360.0 - dist);
+    let t = clamp(dist / widths[b], 0.0, 1.0);
+    let w = 0.5 * (1.0 + cos(t * 3.14159265)) * satGate;
+    dh += w * bh * 30.0;
+    ds += w * bs;
+    dl += w * bl * 0.40;
+  }
+  var nh = (hDeg + dh) % 360.0;
+  if (nh < 0.0) { nh += 360.0; }
+  let ns = clamp(sat * (1.0 + ds), 0.0, 1.0);
+  let nv = clamp(mx * (1.0 + dl), 0.0, 1.0);
+  let chroma = nv * ns;
+  let hp = nh / 60.0;
+  let x = chroma * (1.0 - abs((hp % 2.0) - 1.0));
+  var rgb1 = vec3<f32>(0.0);
+  if (hp < 1.0) { rgb1 = vec3<f32>(chroma, x, 0.0); }
+  else if (hp < 2.0) { rgb1 = vec3<f32>(x, chroma, 0.0); }
+  else if (hp < 3.0) { rgb1 = vec3<f32>(0.0, chroma, x); }
+  else if (hp < 4.0) { rgb1 = vec3<f32>(0.0, x, chroma); }
+  else if (hp < 5.0) { rgb1 = vec3<f32>(x, 0.0, chroma); }
+  else { rgb1 = vec3<f32>(chroma, 0.0, x); }
+  let m = nv - chroma;
+  hmOut[i] = packRgba(rgb1 + vec3<f32>(m), aByte);
+}
+
+// 2. CIE Lab Reinhard Reference Color Match
+struct ColorMatchUniform {
+  w: u32,
+  h: u32,
+  pad0: u32,
+  pad1: u32,
+  muSrcL: f32, muSrcA: f32, muSrcB: f32, strength: f32,
+  sdSrcL: f32, sdSrcA: f32, sdSrcB: f32, pad2: f32,
+  muRefL: f32, muRefA: f32, muRefB: f32, pad3: f32,
+  sdRefL: f32, sdRefA: f32, sdRefB: f32, pad4: f32,
+}
+
+@group(0) @binding(0) var<uniform> cmU: ColorMatchUniform;
+@group(0) @binding(1) var<storage, read> cmIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> cmOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn colorMatchLab(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= cmU.w || gid.y >= cmU.h) { return; }
+  let i = gid.y * cmU.w + gid.x;
+  let px = cmIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { cmOut[i] = px; return; }
+  let lab = rgbToLab(unpackRgb(px));
+  let s = clamp(cmU.strength, 0.0, 1.0);
+  let rL = clamp(cmU.sdRefL / max(1.0, cmU.sdSrcL), 0.45, 2.2);
+  let rA = clamp(cmU.sdRefA / max(1.0, cmU.sdSrcA), 0.45, 2.2);
+  let rB = clamp(cmU.sdRefB / max(1.0, cmU.sdSrcB), 0.45, 2.2);
+  let mL = (lab.x - cmU.muSrcL) * rL + cmU.muRefL;
+  let mA = (lab.y - cmU.muSrcA) * rA + cmU.muRefA;
+  let mB = (lab.z - cmU.muSrcB) * rB + cmU.muRefB;
+  let outLab = vec3<f32>(
+    clamp(mix(lab.x, mL, s * 0.78), 0.0, 100.0),
+    mix(lab.y, mA, s),
+    mix(lab.z, mB, s)
+  );
+  cmOut[i] = packRgba(labToRgb(outLab), aByte);
+}
+
+// 3. Frequency Separation (low-frequency skin/tone smooth + high-frequency texture guard)
+@group(0) @binding(0) var<uniform> fsP: Params;
+@group(0) @binding(1) var<storage, read> fsIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> fsOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn freqSeparation(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(fsP.w);
+  let h = i32(fsP.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px0 = fsIn[i];
+  let aByte = px0 & 0xff000000u;
+  if (aByte == 0u) { fsOut[i] = px0; return; }
+  let c0 = unpackRgb(px0);
+  let ss = clamp(fsP.p0, 0.0, 1.0);
+  let tg = clamp(fsP.p1, 0.0, 1.0);
+
+  // 5x5 low-pass mean vs edge-preserving bilateral low-frequency tone
+  var avgLow = vec3<f32>(0.0); var wAvg = 0.0;
+  var bilLow = vec3<f32>(0.0); var wBil = 0.0;
+  for (var dy = -2; dy <= 2; dy++) {
+    let yy = reflectIdx(y + dy * 2, h);
+    let row = yy * w;
+    for (var dx = -2; dx <= 2; dx++) {
+      let xx = reflectIdx(x + dx * 2, w);
+      let npx = fsIn[row + xx];
+      if ((npx & 0xff000000u) == 0u) { continue; }
+      let nc = unpackRgb(npx);
+      let d2 = f32(dx * dx + dy * dy);
+      let ws = exp(-d2 * 0.14);
+      avgLow += nc * ws;
+      wAvg += ws;
+      let dc = dot(nc - c0, nc - c0);
+      let wb = ws * exp(-dc / 0.045);
+      bilLow += nc * wb;
+      wBil += wb;
+    }
+  }
+  let low = avgLow / max(1e-5, wAvg);
+  let high = c0 - low;
+  let smoothLow = bilLow / max(1e-5, wBil);
+  var outRgb = c0;
+  if (ss > 0.005) {
+    outRgb = mix(c0, smoothLow + high, ss);
+  }
+  if (tg > 0.005) {
+    let lH = 0.2126 * high.x + 0.7152 * high.y + 0.0722 * high.z;
+    outRgb = outRgb + vec3<f32>(lH * tg * 0.45);
+  }
+  fsOut[i] = packRgba(outRgb, aByte);
+}
+
+// 4. Studio Directional Relight (depth normals or luminance-relief fallback)
+struct RelightUniform {
+  w: u32,
+  h: u32,
+  hasDepth: u32,
+  pad0: u32,
+  lx: f32,
+  ly: f32,
+  strength: f32,
+  warmth: f32,
+}
+
+@group(0) @binding(0) var<uniform> rlU: RelightUniform;
+@group(0) @binding(1) var<storage, read> rlIn: array<u32>;
+@group(0) @binding(2) var<storage, read> rlDepth: array<f32>;
+@group(0) @binding(3) var<storage, read_write> rlOut: array<u32>;
+
+fn reliefAt(x: i32, y: i32, w: i32, h: i32) -> f32 {
+  let xx = clamp(x, 0, w - 1);
+  let yy = clamp(y, 0, h - 1);
+  let idx = yy * w + xx;
+  if (rlU.hasDepth > 0u) { return rlDepth[idx]; }
+  return pxLum(rlIn[idx]);
+}
+
+@compute @workgroup_size(16, 16)
+fn studioRelight(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(rlU.w);
+  let h = i32(rlU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px = rlIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { rlOut[i] = px; return; }
+  let c = unpackRgb(px);
+  let step = max(1, min(w, h) / 180);
+  let gx = (reliefAt(x + step, y, w, h) - reliefAt(x - step, y, w, h)) * 3.8;
+  let gy = (reliefAt(x, y + step, w, h) - reliefAt(x, y - step, w, h)) * 3.8;
+  let nrm = normalize(vec3<f32>(-gx, -gy, 1.0));
+  let lVec = normalize(vec3<f32>(rlU.lx, rlU.ly, 0.72));
+  let ndotl = clamp(dot(nrm, lVec), 0.0, 1.0);
+  let rim = pow(clamp(1.0 - nrm.z, 0.0, 1.0), 2.0) * 0.35;
+  let nx = (f32(x) / max(1.0, f32(w - 1))) * 2.0 - 1.0;
+  let ny = (f32(y) / max(1.0, f32(h - 1))) * 2.0 - 1.0;
+  let d2 = (nx - rlU.lx) * (nx - rlU.lx) + (ny - rlU.ly) * (ny - rlU.ly);
+  let falloff = exp(-d2 * 0.45);
+  let aw = 0.5 * (clamp(rlU.warmth, -1.0, 1.0) + 1.0);
+  let tint = mix(vec3<f32>(0.84, 0.96, 1.15), vec3<f32>(1.14, 1.01, 0.84), aw);
+  let shade = 0.58 + 0.58 * ndotl * falloff + rim;
+  let s = clamp(rlU.strength, 0.0, 1.0);
+  rlOut[i] = packRgba(c * mix(vec3<f32>(1.0), tint * shade, s), aByte);
+}
+
+// 5. 32-Tap Golden-Angle Vogel Disk Depth Bokeh with Occlusion Guard
+struct DepthBokehUniform {
+  w: u32,
+  h: u32,
+  focus: f32,
+  aperture: f32,
+}
+
+@group(0) @binding(0) var<uniform> dbU: DepthBokehUniform;
+@group(0) @binding(1) var<storage, read> dbIn: array<u32>;
+@group(0) @binding(2) var<storage, read> dbDepth: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dbOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn depthBokeh(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(dbU.w);
+  let h = i32(dbU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px0 = dbIn[i];
+  let aByte = px0 & 0xff000000u;
+  if (aByte == 0u) { dbOut[i] = px0; return; }
+  let d0 = dbDepth[i];
+  let coc = clamp(abs(d0 - dbU.focus) * 2.4, 0.0, 1.0) * clamp(dbU.aperture, 0.0, 1.0);
+  let maxR = max(2.0, f32(min(w, h)) * 0.022 * clamp(dbU.aperture, 0.0, 1.0));
+  let rad = coc * maxR;
+  if (rad < 0.75) { dbOut[i] = px0; return; }
+  var acc = unpackRgb(px0);
+  var wSum = 1.0;
+  let goldenAngle = 2.39996323;
+  for (var k = 1u; k <= 32u; k++) {
+    let rf = sqrt(f32(k) / 32.0) * rad;
+    let ang = f32(k) * goldenAngle;
+    let sx = clamp(i32(round(f32(x) + cos(ang) * rf)), 0, w - 1);
+    let sy = clamp(i32(round(f32(y) + sin(ang) * rf)), 0, h - 1);
+    let sIdx = sy * w + sx;
+    let sd = dbDepth[sIdx];
+    let sCoc = clamp(abs(sd - dbU.focus) * 2.4, 0.0, 1.0) * clamp(dbU.aperture, 0.0, 1.0);
+    // Occlusion guard: prevent sharp foreground from smearing into blurred background
+    let wDepth = select(1.0, 0.15, sd > d0 + 0.18 && sCoc < coc * 0.5);
+    let sc = unpackRgb(dbIn[sIdx]);
+    // Gentle highlight bloom inside out-of-focus bokeh discs
+    let lum = 0.2126 * sc.x + 0.7152 * sc.y + 0.0722 * sc.z;
+    let wBloom = wDepth * (1.0 + max(0.0, lum - 0.72) * 1.8);
+    acc += sc * wBloom;
+    wSum += wBloom;
+  }
+  dbOut[i] = packRgba(acc / max(1e-5, wSum), aByte);
+}
+
 @compute @workgroup_size(16, 16)
 fn lanczosV(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= rzP.dstW || gid.y >= rzP.dstH) { return; }
@@ -544,6 +865,327 @@ fn lanczosV(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bb = u32(round(rgbOut.z * 255.0));
   let ab = u32(round(aOut * 255.0));
   rzOut[gid.y * rzP.dstW + gid.x] = (ab << 24u) | (bb << 16u) | (gb << 8u) | rb;
+}
+
+// ---------- Fovara 5.0 ComfyUI-Grade WGSL Kernels ----------
+
+fn srgbToXyzD65(c: vec3<f32>) -> vec3<f32> {
+  let r = srgbToLin(clamp(c.x, 0.0, 1.0));
+  let g = srgbToLin(clamp(c.y, 0.0, 1.0));
+  let b = srgbToLin(clamp(c.z, 0.0, 1.0));
+  return vec3<f32>(
+    0.4124564 * r + 0.3575761 * g + 0.1804375 * b,
+    0.2126729 * r + 0.7151522 * g + 0.0721750 * b,
+    0.0193339 * r + 0.1191920 * g + 0.9503041 * b
+  );
+}
+
+fn linToSrgb(c: f32) -> f32 {
+  let v = max(0.0, c);
+  if (v <= 0.0031308) { return v * 12.92; }
+  return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+fn labF(t: f32) -> f32 {
+  if (t > 0.008856) { return pow(t, 1.0 / 3.0); }
+  return 7.787 * t + 16.0 / 116.0;
+}
+
+fn labFInv(t: f32) -> f32 {
+  let t3 = t * t * t;
+  if (t3 > 0.008856) { return t3; }
+  return (t - 16.0 / 116.0) / 7.787;
+}
+
+fn rgbToLab(c: vec3<f32>) -> vec3<f32> {
+  let xyz = srgbToXyzD65(c);
+  let fx = labF(xyz.x / 0.95047);
+  let fy = labF(xyz.y);
+  let fz = labF(xyz.z / 1.08883);
+  return vec3<f32>(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
+}
+
+fn labToRgb(lab: vec3<f32>) -> vec3<f32> {
+  let fy = (lab.x + 16.0) / 116.0;
+  let fx = fy + lab.y / 500.0;
+  let fz = fy - lab.z / 200.0;
+  let x = 0.95047 * labFInv(fx);
+  let y = labFInv(fy);
+  let z = 1.08883 * labFInv(fz);
+  let r = linToSrgb(3.2404542 * x - 1.5371385 * y - 0.4985314 * z);
+  let g = linToSrgb(-0.9692660 * x + 1.8760108 * y + 0.0415560 * z);
+  let b = linToSrgb(0.0556434 * x - 0.2040259 * y + 1.0572252 * z);
+  return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn packRgba(rgb: vec3<f32>, aByte: u32) -> u32 {
+  let rb = u32(round(clamp(rgb.x, 0.0, 1.0) * 255.0));
+  let gb = u32(round(clamp(rgb.y, 0.0, 1.0) * 255.0));
+  let bb = u32(round(clamp(rgb.z, 0.0, 1.0) * 255.0));
+  return aByte | (bb << 16u) | (gb << 8u) | rb;
+}
+
+// 1. 8-Band Selective HSL Mixer
+@group(0) @binding(0) var<uniform> hmP: Params;
+@group(0) @binding(1) var<storage, read> hmIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> hmOut: array<u32>;
+@group(0) @binding(3) var<storage, read> hmBands: array<f32>;
+
+@compute @workgroup_size(16, 16)
+fn hslMixer(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= hmP.w || gid.y >= hmP.h) { return; }
+  let i = gid.y * hmP.w + gid.x;
+  let px = hmIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { hmOut[i] = px; return; }
+  let c = unpackRgb(px);
+  let mx = max(c.x, max(c.y, c.z));
+  let mn = min(c.x, min(c.y, c.z));
+  let d = mx - mn;
+  var hDeg = 0.0;
+  if (d > 1e-5) {
+    if (mx == c.x) { hDeg = 60.0 * (((c.y - c.z) / d) % 6.0); }
+    else if (mx == c.y) { hDeg = 60.0 * ((c.z - c.x) / d + 2.0); }
+    else { hDeg = 60.0 * ((c.x - c.y) / d + 4.0); }
+    if (hDeg < 0.0) { hDeg += 360.0; }
+  }
+  let sat = select(0.0, d / max(1e-5, mx), mx > 1e-5);
+  let satGate = clamp((sat - 0.04) / 0.14, 0.0, 1.0);
+  if (satGate <= 0.001) { hmOut[i] = px; return; }
+
+  let centers = array<f32, 8>(0.0, 30.0, 60.0, 120.0, 180.0, 225.0, 275.0, 320.0);
+  let widths = array<f32, 8>(32.0, 28.0, 36.0, 48.0, 44.0, 44.0, 44.0, 38.0);
+  var dh = 0.0; var ds = 0.0; var dl = 0.0;
+  for (var b = 0u; b < 8u; b++) {
+    let bh = hmBands[b * 3u];
+    let bs = hmBands[b * 3u + 1u];
+    let bl = hmBands[b * 3u + 2u];
+    if (abs(bh) <= 0.005 && abs(bs) <= 0.005 && abs(bl) <= 0.005) { continue; }
+    var dist = abs(hDeg - centers[b]);
+    dist = min(dist, 360.0 - dist);
+    let t = clamp(dist / widths[b], 0.0, 1.0);
+    let w = 0.5 * (1.0 + cos(t * 3.14159265)) * satGate;
+    dh += w * bh * 30.0;
+    ds += w * bs;
+    dl += w * bl * 0.40;
+  }
+  var nh = (hDeg + dh) % 360.0;
+  if (nh < 0.0) { nh += 360.0; }
+  let ns = clamp(sat * (1.0 + ds), 0.0, 1.0);
+  let nv = clamp(mx * (1.0 + dl), 0.0, 1.0);
+  let chroma = nv * ns;
+  let hp = nh / 60.0;
+  let x = chroma * (1.0 - abs((hp % 2.0) - 1.0));
+  var rgb1 = vec3<f32>(0.0);
+  if (hp < 1.0) { rgb1 = vec3<f32>(chroma, x, 0.0); }
+  else if (hp < 2.0) { rgb1 = vec3<f32>(x, chroma, 0.0); }
+  else if (hp < 3.0) { rgb1 = vec3<f32>(0.0, chroma, x); }
+  else if (hp < 4.0) { rgb1 = vec3<f32>(0.0, x, chroma); }
+  else if (hp < 5.0) { rgb1 = vec3<f32>(x, 0.0, chroma); }
+  else { rgb1 = vec3<f32>(chroma, 0.0, x); }
+  let m = nv - chroma;
+  hmOut[i] = packRgba(rgb1 + vec3<f32>(m), aByte);
+}
+
+// 2. CIE Lab Reinhard Reference Color Match
+struct ColorMatchUniform {
+  w: u32,
+  h: u32,
+  pad0: u32,
+  pad1: u32,
+  muSrcL: f32, muSrcA: f32, muSrcB: f32, strength: f32,
+  sdSrcL: f32, sdSrcA: f32, sdSrcB: f32, pad2: f32,
+  muRefL: f32, muRefA: f32, muRefB: f32, pad3: f32,
+  sdRefL: f32, sdRefA: f32, sdRefB: f32, pad4: f32,
+}
+
+@group(0) @binding(0) var<uniform> cmU: ColorMatchUniform;
+@group(0) @binding(1) var<storage, read> cmIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> cmOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn colorMatchLab(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= cmU.w || gid.y >= cmU.h) { return; }
+  let i = gid.y * cmU.w + gid.x;
+  let px = cmIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { cmOut[i] = px; return; }
+  let lab = rgbToLab(unpackRgb(px));
+  let s = clamp(cmU.strength, 0.0, 1.0);
+  let rL = clamp(cmU.sdRefL / max(1.0, cmU.sdSrcL), 0.45, 2.2);
+  let rA = clamp(cmU.sdRefA / max(1.0, cmU.sdSrcA), 0.45, 2.2);
+  let rB = clamp(cmU.sdRefB / max(1.0, cmU.sdSrcB), 0.45, 2.2);
+  let mL = (lab.x - cmU.muSrcL) * rL + cmU.muRefL;
+  let mA = (lab.y - cmU.muSrcA) * rA + cmU.muRefA;
+  let mB = (lab.z - cmU.muSrcB) * rB + cmU.muRefB;
+  let outLab = vec3<f32>(
+    clamp(mix(lab.x, mL, s * 0.78), 0.0, 100.0),
+    mix(lab.y, mA, s),
+    mix(lab.z, mB, s)
+  );
+  cmOut[i] = packRgba(labToRgb(outLab), aByte);
+}
+
+// 3. Frequency Separation (low-frequency skin/tone smooth + high-frequency texture guard)
+@group(0) @binding(0) var<uniform> fsP: Params;
+@group(0) @binding(1) var<storage, read> fsIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> fsOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn freqSeparation(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(fsP.w);
+  let h = i32(fsP.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px0 = fsIn[i];
+  let aByte = px0 & 0xff000000u;
+  if (aByte == 0u) { fsOut[i] = px0; return; }
+  let c0 = unpackRgb(px0);
+  let ss = clamp(fsP.p0, 0.0, 1.0);
+  let tg = clamp(fsP.p1, 0.0, 1.0);
+
+  // 5x5 low-pass mean vs edge-preserving bilateral low-frequency tone
+  var avgLow = vec3<f32>(0.0); var wAvg = 0.0;
+  var bilLow = vec3<f32>(0.0); var wBil = 0.0;
+  for (var dy = -2; dy <= 2; dy++) {
+    let yy = reflectIdx(y + dy * 2, h);
+    let row = yy * w;
+    for (var dx = -2; dx <= 2; dx++) {
+      let xx = reflectIdx(x + dx * 2, w);
+      let npx = fsIn[row + xx];
+      if ((npx & 0xff000000u) == 0u) { continue; }
+      let nc = unpackRgb(npx);
+      let d2 = f32(dx * dx + dy * dy);
+      let ws = exp(-d2 * 0.14);
+      avgLow += nc * ws;
+      wAvg += ws;
+      let dc = dot(nc - c0, nc - c0);
+      let wb = ws * exp(-dc / 0.045);
+      bilLow += nc * wb;
+      wBil += wb;
+    }
+  }
+  let low = avgLow / max(1e-5, wAvg);
+  let high = c0 - low;
+  let smoothLow = bilLow / max(1e-5, wBil);
+  var outRgb = c0;
+  if (ss > 0.005) {
+    outRgb = mix(c0, smoothLow + high, ss);
+  }
+  if (tg > 0.005) {
+    let lH = 0.2126 * high.x + 0.7152 * high.y + 0.0722 * high.z;
+    outRgb = outRgb + vec3<f32>(lH * tg * 0.45);
+  }
+  fsOut[i] = packRgba(outRgb, aByte);
+}
+
+// 4. Studio Directional Relight (depth normals or luminance-relief fallback)
+struct RelightUniform {
+  w: u32,
+  h: u32,
+  hasDepth: u32,
+  pad0: u32,
+  lx: f32,
+  ly: f32,
+  strength: f32,
+  warmth: f32,
+}
+
+@group(0) @binding(0) var<uniform> rlU: RelightUniform;
+@group(0) @binding(1) var<storage, read> rlIn: array<u32>;
+@group(0) @binding(2) var<storage, read> rlDepth: array<f32>;
+@group(0) @binding(3) var<storage, read_write> rlOut: array<u32>;
+
+fn reliefAt(x: i32, y: i32, w: i32, h: i32) -> f32 {
+  let xx = clamp(x, 0, w - 1);
+  let yy = clamp(y, 0, h - 1);
+  let idx = yy * w + xx;
+  if (rlU.hasDepth > 0u) { return rlDepth[idx]; }
+  return pxLum(rlIn[idx]);
+}
+
+@compute @workgroup_size(16, 16)
+fn studioRelight(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(rlU.w);
+  let h = i32(rlU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px = rlIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { rlOut[i] = px; return; }
+  let c = unpackRgb(px);
+  let step = max(1, min(w, h) / 180);
+  let gx = (reliefAt(x + step, y, w, h) - reliefAt(x - step, y, w, h)) * 3.8;
+  let gy = (reliefAt(x, y + step, w, h) - reliefAt(x, y - step, w, h)) * 3.8;
+  let nrm = normalize(vec3<f32>(-gx, -gy, 1.0));
+  let lVec = normalize(vec3<f32>(rlU.lx, rlU.ly, 0.72));
+  let ndotl = clamp(dot(nrm, lVec), 0.0, 1.0);
+  let rim = pow(clamp(1.0 - nrm.z, 0.0, 1.0), 2.0) * 0.35;
+  let nx = (f32(x) / max(1.0, f32(w - 1))) * 2.0 - 1.0;
+  let ny = (f32(y) / max(1.0, f32(h - 1))) * 2.0 - 1.0;
+  let d2 = (nx - rlU.lx) * (nx - rlU.lx) + (ny - rlU.ly) * (ny - rlU.ly);
+  let falloff = exp(-d2 * 0.45);
+  let aw = 0.5 * (clamp(rlU.warmth, -1.0, 1.0) + 1.0);
+  let tint = mix(vec3<f32>(0.84, 0.96, 1.15), vec3<f32>(1.14, 1.01, 0.84), aw);
+  let shade = 0.58 + 0.58 * ndotl * falloff + rim;
+  let s = clamp(rlU.strength, 0.0, 1.0);
+  rlOut[i] = packRgba(c * mix(vec3<f32>(1.0), tint * shade, s), aByte);
+}
+
+// 5. 32-Tap Golden-Angle Vogel Disk Depth Bokeh with Occlusion Guard
+struct DepthBokehUniform {
+  w: u32,
+  h: u32,
+  focus: f32,
+  aperture: f32,
+}
+
+@group(0) @binding(0) var<uniform> dbU: DepthBokehUniform;
+@group(0) @binding(1) var<storage, read> dbIn: array<u32>;
+@group(0) @binding(2) var<storage, read> dbDepth: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dbOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn depthBokeh(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(dbU.w);
+  let h = i32(dbU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px0 = dbIn[i];
+  let aByte = px0 & 0xff000000u;
+  if (aByte == 0u) { dbOut[i] = px0; return; }
+  let d0 = dbDepth[i];
+  let coc = clamp(abs(d0 - dbU.focus) * 2.4, 0.0, 1.0) * clamp(dbU.aperture, 0.0, 1.0);
+  let maxR = max(2.0, f32(min(w, h)) * 0.022 * clamp(dbU.aperture, 0.0, 1.0));
+  let rad = coc * maxR;
+  if (rad < 0.75) { dbOut[i] = px0; return; }
+  var acc = unpackRgb(px0);
+  var wSum = 1.0;
+  let goldenAngle = 2.39996323;
+  for (var k = 1u; k <= 32u; k++) {
+    let rf = sqrt(f32(k) / 32.0) * rad;
+    let ang = f32(k) * goldenAngle;
+    let sx = clamp(i32(round(f32(x) + cos(ang) * rf)), 0, w - 1);
+    let sy = clamp(i32(round(f32(y) + sin(ang) * rf)), 0, h - 1);
+    let sIdx = sy * w + sx;
+    let sd = dbDepth[sIdx];
+    let sCoc = clamp(abs(sd - dbU.focus) * 2.4, 0.0, 1.0) * clamp(dbU.aperture, 0.0, 1.0);
+    // Occlusion guard: prevent sharp foreground from smearing into blurred background
+    let wDepth = select(1.0, 0.15, sd > d0 + 0.18 && sCoc < coc * 0.5);
+    let sc = unpackRgb(dbIn[sIdx]);
+    // Gentle highlight bloom inside out-of-focus bokeh discs
+    let lum = 0.2126 * sc.x + 0.7152 * sc.y + 0.0722 * sc.z;
+    let wBloom = wDepth * (1.0 + max(0.0, lum - 0.72) * 1.8);
+    acc += sc * wBloom;
+    wSum += wBloom;
+  }
+  dbOut[i] = packRgba(acc / max(1e-5, wSum), aByte);
 }
 
 @group(0) @binding(0) var<uniform> tgU: GradeUniform;
@@ -910,6 +1552,11 @@ async function ensureDevice(): Promise<{ device: GpuDeviceLike; pipes: Record<st
       "bilateralDenoise",
       "lanczosH",
       "lanczosV",
+      "hslMixer",
+      "colorMatchLab",
+      "freqSeparation",
+      "studioRelight",
+      "depthBokeh",
     ]) {
       pipes[entry] = device.createComputePipeline({
         layout: "auto",
@@ -931,7 +1578,8 @@ export async function runWebGpuFullGradeAndSharpen(
   h: number,
   opts: PipelineOptions,
   subjectMask?: Float32Array | null,
-  cacheKey?: string
+  cacheKey?: string,
+  depthMap?: Float32Array | null
 ): Promise<{ data: Uint8ClampedArray; meta: OpticalSharpenMeta } | null> {
   const mode = opts.deblur_mode ?? "off";
   if (mode === "motion" || mode === "ai") return null;
@@ -946,8 +1594,9 @@ export async function runWebGpuFullGradeAndSharpen(
   const t0 = performance.now();
   const { device, pipes } = ctx;
   const noiseSigma = estimateQuickNoise(rgba, w, h);
+  const bypass = new Set(opts.bypass_stages ?? []);
 
-  const hasDenoise = (opts.denoise_luma ?? 0) > 0.005 || (opts.denoise_chroma ?? 0) > 0.005;
+  const hasDenoise = !bypass.has("denoise") && ((opts.denoise_luma ?? 0) > 0.005 || (opts.denoise_chroma ?? 0) > 0.005);
   const hasPreGrade =
     (opts.defringe ?? 0) > 0.005 ||
     Math.abs(opts.temperature ?? 0) > 0.005 ||
@@ -958,18 +1607,26 @@ export async function runWebGpuFullGradeAndSharpen(
     Math.abs(opts.highlights ?? 0) > 0.005 ||
     Math.abs(opts.contrast ?? 0) > 0.005;
   const hasOptical =
-    mode === "auto" ||
-    mode === "defocus" ||
-    (opts.sharpen_amount ?? 0) > 0.005 ||
-    (opts.micro_detail ?? 0) > 0.005 ||
-    (opts.clarity ?? 0) > 0.005;
-  const curveInfo = buildToneCurveLut(opts.tone_curve);
+    !bypass.has("sharpen") &&
+    (mode === "auto" ||
+      mode === "defocus" ||
+      (opts.sharpen_amount ?? 0) > 0.005 ||
+      (opts.micro_detail ?? 0) > 0.005 ||
+      (opts.clarity ?? 0) > 0.005);
+  const hasFreq = !bypass.has("freq") && ((opts.freq_skin_smooth ?? 0) > 0.005 || (opts.freq_texture_guard ?? 0) > 0.005);
+  const hasRelight = !bypass.has("relight") && (opts.relight_strength ?? 0) > 0.005;
+  const hasColorMatch = !bypass.has("color_match") && Boolean(opts.color_match_profile) && (opts.color_match_strength ?? 0) > 0.005;
+  const hasHsl = !bypass.has("hsl") && Boolean(opts.hsl_adjust && opts.hsl_adjust.length >= 24 && opts.hsl_adjust.some((v) => Math.abs(v) > 0.005));
+  const curveInfo = bypass.has("curve") ? { lut: new Float32Array(256), isIdentity: true } : buildToneCurveLut(opts.tone_curve);
+  const effSplitShSat = bypass.has("split_tone") ? 0 : (opts.split_shadow_sat ?? 0);
+  const effSplitHiSat = bypass.has("split_tone") ? 0 : (opts.split_highlight_sat ?? 0);
+  const effVignette = bypass.has("vignette") ? 0 : (opts.vignette ?? 0);
   const hasPostGrade =
     Math.abs(opts.vibrance ?? 0) > 0.005 ||
     (opts.film_grain ?? 0) > 0.005 ||
-    Math.abs(opts.vignette ?? 0) > 0.005 ||
-    (opts.split_shadow_sat ?? 0) > 0.005 ||
-    (opts.split_highlight_sat ?? 0) > 0.005 ||
+    Math.abs(effVignette) > 0.005 ||
+    effSplitShSat > 0.005 ||
+    effSplitHiSat > 0.005 ||
     !curveInfo.isIdentity;
 
   const toDestroy: GpuBufferLike[] = [];
@@ -1062,12 +1719,12 @@ export async function runWebGpuFullGradeAndSharpen(
       fv[15] = atmB;
       fv[16] = Math.max(-1, Math.min(1, opts.vibrance ?? 0));
       fv[17] = Math.max(0, Math.min(1, opts.film_grain ?? 0)) * 0.04;
-      fv[18] = Math.max(-1, Math.min(1, opts.vignette ?? 0));
+      fv[18] = Math.max(-1, Math.min(1, effVignette));
       fv[19] = curveInfo.isIdentity ? 0 : 1;
       fv[20] = opts.split_shadow_hue ?? 215;
-      fv[21] = Math.max(0, Math.min(1, opts.split_shadow_sat ?? 0));
+      fv[21] = Math.max(0, Math.min(1, effSplitShSat));
       fv[22] = opts.split_highlight_hue ?? 38;
-      fv[23] = Math.max(0, Math.min(1, opts.split_highlight_sat ?? 0));
+      fv[23] = Math.max(0, Math.min(1, effSplitHiSat));
       const b = device.createBuffer({ size: 96, usage: USAGE_UNIFORM | USAGE_COPY_DST });
       device.queue.writeBuffer(b, 0, new Uint8Array(ab));
       toDestroy.push(b);
@@ -1188,6 +1845,61 @@ export async function runWebGpuFullGradeAndSharpen(
       dispatch("computeDetailDelta", [cParams, lEst, gFine, gMed, gBroad, gradBuf, deltaBuf, extraBuf]);
       dispatch("combineAndReconstruct", [cParams, curBuf, lRef, lEst, gradBuf, deltaBuf, subjBuf, rgbaOutBuf, extraBuf]);
       curBuf = rgbaOutBuf;
+    }
+
+    if (hasFreq) {
+      const fsOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const fsP = mkParams(2, Math.max(0, Math.min(1, opts.freq_skin_smooth ?? 0)), Math.max(0, Math.min(1, opts.freq_texture_guard ?? 0)));
+      dispatch("freqSeparation", [fsP, curBuf, fsOut]);
+      curBuf = fsOut;
+    }
+
+    if (hasRelight) {
+      const rlOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const hasD = Boolean(depthMap && depthMap.length === n);
+      const dBuf = mkDataBuf(hasD ? depthMap! : new Float32Array(1));
+      const ab = new ArrayBuffer(32);
+      const uv = new Uint32Array(ab);
+      const fv = new Float32Array(ab);
+      uv[0] = w; uv[1] = h; uv[2] = hasD ? 1 : 0; uv[3] = 0;
+      fv[4] = opts.relight_x ?? 0.45;
+      fv[5] = opts.relight_y ?? -0.45;
+      fv[6] = Math.max(0, Math.min(1, opts.relight_strength ?? 0));
+      fv[7] = Math.max(-1, Math.min(1, opts.relight_warmth ?? 0.25));
+      const rlU = device.createBuffer({ size: 32, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(rlU, 0, new Uint8Array(ab));
+      toDestroy.push(rlU);
+      dispatch("studioRelight", [rlU, curBuf, dBuf, rlOut]);
+      curBuf = rlOut;
+    }
+
+    if (hasColorMatch && opts.color_match_profile) {
+      const srcProf = computeLabStatsFromRgba(rgba, w, h);
+      const refProf = opts.color_match_profile;
+      const cmOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const ab = new ArrayBuffer(80);
+      const uv = new Uint32Array(ab);
+      const fv = new Float32Array(ab);
+      uv[0] = w; uv[1] = h; uv[2] = 0; uv[3] = 0;
+      fv[4] = srcProf.mean[0]; fv[5] = srcProf.mean[1]; fv[6] = srcProf.mean[2];
+      fv[7] = Math.max(0, Math.min(1, opts.color_match_strength ?? 0));
+      fv[8] = srcProf.std[0]; fv[9] = srcProf.std[1]; fv[10] = srcProf.std[2]; fv[11] = 0;
+      fv[12] = refProf.mean[0]; fv[13] = refProf.mean[1]; fv[14] = refProf.mean[2]; fv[15] = 0;
+      fv[16] = refProf.std[0]; fv[17] = refProf.std[1]; fv[18] = refProf.std[2]; fv[19] = 0;
+      const cmU = device.createBuffer({ size: 80, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(cmU, 0, new Uint8Array(ab));
+      toDestroy.push(cmU);
+      dispatch("colorMatchLab", [cmU, curBuf, cmOut]);
+      curBuf = cmOut;
+    }
+
+    if (hasHsl && opts.hsl_adjust) {
+      const hmOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const bands = new Float32Array(24);
+      for (let i = 0; i < 24; i++) bands[i] = opts.hsl_adjust[i] ?? 0;
+      const bBuf = mkDataBuf(bands);
+      dispatch("hslMixer", [mkParams(0), curBuf, hmOut, bBuf]);
+      curBuf = hmOut;
     }
 
     if (hasPostGrade && gUni) {
@@ -1427,4 +2139,139 @@ export async function resizeCanvasLanczos(
   imgData.data.set(cpuBytes);
   oCtx.putImageData(imgData, 0, 0);
   return outCv;
+}
+
+function srgbToLinJs(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+function labFJs(t: number): number {
+  return t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+}
+function computeLabStatsFromRgba(rgba: Uint8ClampedArray, w: number, h: number): { mean: [number, number, number]; std: [number, number, number] } {
+  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 4096)));
+  let sL = 0, sA = 0, sB = 0, qL = 0, qA = 0, qB = 0, cnt = 0;
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      if (rgba[i + 3] < 200) continue;
+      const r = srgbToLinJs(rgba[i] / 255);
+      const g = srgbToLinJs(rgba[i + 1] / 255);
+      const b = srgbToLinJs(rgba[i + 2] / 255);
+      const X = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+      const Y = 0.2126729 * r + 0.7151522 * g + 0.072175 * b;
+      const Z = (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883;
+      const fx = labFJs(X), fy = labFJs(Y), fz = labFJs(Z);
+      const L = 116 * fy - 16, A = 500 * (fx - fy), B = 200 * (fy - fz);
+      sL += L; sA += A; sB += B;
+      qL += L * L; qA += A * A; qB += B * B;
+      cnt++;
+    }
+  }
+  if (!cnt) return { mean: [50, 0, 0], std: [20, 10, 10] };
+  const mL = sL / cnt, mA = sA / cnt, mB = sB / cnt;
+  return {
+    mean: [Math.round(mL * 100) / 100, Math.round(mA * 100) / 100, Math.round(mB * 100) / 100],
+    std: [
+      Math.round(Math.max(1, Math.sqrt(Math.max(0, qL / cnt - mL * mL))) * 100) / 100,
+      Math.round(Math.max(1, Math.sqrt(Math.max(0, qA / cnt - mA * mA))) * 100) / 100,
+      Math.round(Math.max(1, Math.sqrt(Math.max(0, qB / cnt - mB * mB))) * 100) / 100,
+    ],
+  };
+}
+
+export function computeCanvasLabProfile(source: HTMLImageElement | HTMLCanvasElement, name: string): ColorMatchProfile {
+  const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+  const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+  const sc = Math.min(1, 256 / Math.max(1, Math.max(sw, sh)));
+  const pw = Math.max(8, Math.round(sw * sc));
+  const ph = Math.max(8, Math.round(sh * sc));
+  const cv = document.createElement("canvas");
+  cv.width = pw; cv.height = ph;
+  cv.getContext("2d")!.drawImage(source, 0, 0, pw, ph);
+  const stats = computeLabStatsFromRgba(cv.getContext("2d")!.getImageData(0, 0, pw, ph).data, pw, ph);
+  return { name, mean: stats.mean, std: stats.std };
+}
+
+export async function runWebGpuDepthBokeh(
+  canvas: HTMLCanvasElement,
+  depthMap: Float32Array,
+  focusDepth: number,
+  aperture: number
+): Promise<boolean> {
+  const w = canvas.width;
+  const h = canvas.height;
+  const n = w * h;
+  if (depthMap.length !== n || aperture <= 0.005) return false;
+  const ctx2d = canvas.getContext("2d")!;
+  const id = ctx2d.getImageData(0, 0, w, h);
+  const ctx = await ensureDevice();
+  if (ctx && n * 4 <= 200 * 1024 * 1024) {
+    const { device, pipes } = ctx;
+    const toDestroy: GpuBufferLike[] = [];
+    try {
+      device.pushErrorScope("validation");
+      const u32 = new Uint32Array(id.data.buffer, id.data.byteOffset, n);
+      const inBuf = device.createBuffer({ size: u32.byteLength, usage: USAGE_STORAGE | USAGE_COPY_DST });
+      device.queue.writeBuffer(inBuf, 0, u32);
+      const dBuf = device.createBuffer({ size: depthMap.byteLength, usage: USAGE_STORAGE | USAGE_COPY_DST });
+      device.queue.writeBuffer(dBuf, 0, depthMap);
+      const outBuf = device.createBuffer({ size: u32.byteLength, usage: USAGE_STORAGE | USAGE_COPY_SRC });
+      const readBuf = device.createBuffer({ size: u32.byteLength, usage: USAGE_MAP_READ | USAGE_COPY_DST });
+      const ab = new ArrayBuffer(16);
+      new Uint32Array(ab)[0] = w;
+      new Uint32Array(ab)[1] = h;
+      new Float32Array(ab)[2] = Math.max(0, Math.min(1, focusDepth));
+      new Float32Array(ab)[3] = Math.max(0, Math.min(1, aperture));
+      const uBuf = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(uBuf, 0, new Uint8Array(ab));
+      toDestroy.push(inBuf, dBuf, outBuf, readBuf, uBuf);
+
+      const enc = device.createCommandEncoder();
+      const bg = device.createBindGroup({
+        layout: pipes.depthBokeh.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uBuf } },
+          { binding: 1, resource: { buffer: inBuf } },
+          { binding: 2, resource: { buffer: dBuf } },
+          { binding: 3, resource: { buffer: outBuf } },
+        ],
+      });
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipes.depthBokeh);
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(Math.ceil(w / 16), Math.ceil(h / 16));
+      pass.end();
+      enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, u32.byteLength);
+      device.queue.submit([enc.finish()]);
+      const err = await device.popErrorScope();
+      if (!err) {
+        await readBuf.mapAsync(MAP_MODE_READ);
+        id.data.set(new Uint8ClampedArray(readBuf.getMappedRange().slice(0)));
+        readBuf.unmap();
+        ctx2d.putImageData(id, 0, 0);
+        return true;
+      }
+    } catch {
+      // fall through
+    } finally {
+      for (const b of toDestroy) { try { b.destroy(); } catch { /* ignore */ } }
+    }
+  }
+  // Simple CPU bokeh fallback using blurred canvas blended by CoC
+  const bg = document.createElement("canvas");
+  bg.width = w; bg.height = h;
+  const bCtx = bg.getContext("2d")!;
+  bCtx.filter = `blur(${Math.max(2, Math.round(aperture * 16))}px)`;
+  bCtx.drawImage(canvas, 0, 0);
+  const bData = bCtx.getImageData(0, 0, w, h).data;
+  const d = id.data;
+  for (let i = 0; i < n; i++) {
+    const coc = Math.max(0, Math.min(1, Math.abs(depthMap[i] - focusDepth) * 2.4 * aperture));
+    const i4 = i * 4;
+    d[i4] = Math.round(d[i4] * (1 - coc) + bData[i4] * coc);
+    d[i4 + 1] = Math.round(d[i4 + 1] * (1 - coc) + bData[i4 + 1] * coc);
+    d[i4 + 2] = Math.round(d[i4 + 2] * (1 - coc) + bData[i4 + 2] * coc);
+  }
+  ctx2d.putImageData(id, 0, 0);
+  return true;
 }

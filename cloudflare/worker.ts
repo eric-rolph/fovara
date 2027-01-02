@@ -34,6 +34,10 @@ const EDGE_MODEL_ALLOWLIST: Record<string, { url: string; contentType: string }>
     url: "https://huggingface.co/mlboydaisuke/NAFNet-GoPro-width32-OpenVINO/resolve/main/nafnet_fp16.onnx",
     contentType: "application/octet-stream",
   },
+  depth_anything: {
+    url: "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx",
+    contentType: "application/octet-stream",
+  },
 };
 
 const EDGE_SAMPLES = [

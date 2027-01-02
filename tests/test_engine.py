@@ -742,3 +742,87 @@ def test_split_toning_tints_shadows_and_highlights_independently():
     # Pure black and pure white anchors remain untouched
     assert float(np.abs(toned[:, :30, :]).max()) < 0.005
     assert float(np.abs(toned[:, 225:, :] - 1.0).max()) < 0.005
+
+
+def test_color_match_transfers_reference_grade():
+    from fovara.engine.postprocess import apply_color_match, compute_lab_color_profile
+
+    cool_dark = np.full((96, 96, 3), (0.16, 0.24, 0.36), dtype=np.float32)
+    cool_dark[24:72, 24:72, :] = (0.28, 0.36, 0.48)
+    warm_bright = np.full((96, 96, 3), (0.78, 0.62, 0.42), dtype=np.float32)
+    warm_bright[24:72, 24:72, :] = (0.90, 0.74, 0.52)
+
+    prof = compute_lab_color_profile(warm_bright, name="Golden Ref")
+    matched = apply_color_match(cool_dark, prof, strength=0.85)
+    assert np.isfinite(matched).all()
+    assert float(matched[..., 0].mean()) > float(cool_dark[..., 0].mean()) + 0.30
+    assert float(matched[..., 0].mean()) > float(matched[..., 2].mean())
+
+
+def test_hsl_mixer_targets_blue_sky_without_shifting_red_subject():
+    from fovara.engine.postprocess import apply_hsl_mixer
+
+    scene = np.zeros((64, 128, 3), dtype=np.float32)
+    scene[:, :64, :] = (0.22, 0.40, 0.72)  # Blue sky patch
+    scene[:, 64:, :] = (0.82, 0.18, 0.16)  # Red subject patch
+
+    adj = [0.0] * 24
+    adj[5 * 3 + 1] = 0.8   # Blue sat +80%
+    adj[5 * 3 + 2] = -0.5  # Blue lum -50%
+    out = apply_hsl_mixer(scene, adj)
+
+    red_diff = float(np.abs(out[:, 64:, :] - scene[:, 64:, :]).max())
+    blue_lum_in = float(scene[:, :64, :].mean())
+    blue_lum_out = float(out[:, :64, :].mean())
+    assert red_diff < 0.01, f"Red patch shifted unexpectedly: {red_diff:.4f}"
+    assert blue_lum_out < blue_lum_in - 0.05
+
+
+def test_frequency_separation_and_studio_relight():
+    from fovara.engine.postprocess import apply_frequency_separation, apply_studio_relight
+
+    # High-frequency checkerboard inside blotchy low-frequency patch
+    base = np.full((128, 128, 3), 0.52, dtype=np.float32)
+    xx = np.linspace(-1.0, 1.0, 128, dtype=np.float32)[None, :]
+    base[:, :, :] += 0.12 * np.sin(xx * 6.0)[:, :, None]
+    tex = np.indices((128, 128)).sum(axis=0) % 2
+    base += (tex[:, :, None].astype(np.float32) - 0.5) * 0.10
+    base = np.clip(base, 0.0, 1.0)
+
+    smooth = apply_frequency_separation(base, skin_smooth=0.85)
+    assert smooth.shape == base.shape
+    assert np.isfinite(smooth).all()
+    # Local checkerboard texture difference stays strongly intact
+    tex_in = float(np.abs(base[:, :-1] - base[:, 1:]).mean())
+    tex_out = float(np.abs(smooth[:, :-1] - smooth[:, 1:]).mean())
+    assert tex_out >= tex_in * 0.70
+
+    # Directional relight with left-to-right depth ramp brightens right side when light is on right
+    flat = np.full((128, 128, 3), 0.45, dtype=np.float32)
+    depth = np.tile(np.linspace(0.1, 0.9, 128, dtype=np.float32)[None, :], (128, 1))
+    relit = apply_studio_relight(flat, depth_map=depth, strength=0.85, lx=0.8, ly=0.0, warmth=0.5)
+    assert float(relit[:, 96:, :].mean()) > float(relit[:, :32, :].mean()) + 0.04
+
+
+def test_png_recipe_roundtrip_and_layered_psd_export(tmp_path: Path):
+    import json
+    from fovara.engine.image_io import read_png_recipe, save_image, save_layered_psd
+
+    img = np.full((48, 64, 3), (0.3, 0.5, 0.7), dtype=np.float32)
+    recipe = {"model_id": "none", "scale_factor": 2, "relight_strength": 0.42, "hsl_adjust": [0.0] * 24}
+    out_png = save_image(img, tmp_path / "with_recipe.png", fmt="png", recipe_json=json.dumps(recipe))
+    raw_meta = read_png_recipe(out_png)
+    assert raw_meta is not None
+    parsed = json.loads(raw_meta)
+    assert parsed["relight_strength"] == 0.42
+    assert parsed["scale_factor"] == 2
+
+    # Layered PSD export
+    bg = np.full((48, 64, 3), (0.1, 0.1, 0.1), dtype=np.float32)
+    fg = np.full((48, 64, 3), (0.9, 0.2, 0.3), dtype=np.float32)
+    out_psd = save_layered_psd([("Background", bg, None), ("Subject (Fovara)", fg, None)], tmp_path / "layers.psd")
+    data = out_psd.read_bytes()
+    assert data[:4] == b"8BPS"
+    assert b"Background" in data
+    assert b"Subject (Fovara)" in data
+    assert out_psd.stat().st_size > 48 * 64 * 4

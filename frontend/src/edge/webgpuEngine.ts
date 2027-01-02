@@ -1,7 +1,9 @@
 import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
 import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
-import { buildToneCurveLut, resizeCanvasLanczos, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
+import { injectPngRecipe } from "./pngRecipe";
+import { buildLayeredPsdBlob } from "./psdWriter";
+import { buildToneCurveLut, resizeCanvasLanczos, runWebGpuDepthBokeh, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
 import { buildZipBlob, type ZipEntry } from "./zipStore";
 import type {
   ArenaResult,
@@ -89,6 +91,14 @@ async function runOpticalBestBackend(
 }
 
 const SUBJECT_MASK_CACHE = new Map<string, Float32Array>();
+const DEPTH_MAP_CACHE = new Map<string, Float32Array>();
+
+export function getCachedDepthMap(imageId: string): Float32Array | null {
+  for (const [k, v] of DEPTH_MAP_CACHE.entries()) {
+    if (k.startsWith(`${imageId}|`)) return v;
+  }
+  return null;
+}
 
 function parseHexColor(hex: string): [number, number, number] {
   const s = (hex || "").trim().replace(/^#/, "");
@@ -447,6 +457,24 @@ export const EDGE_MODELS: EdgeModelSpec[] = [
     overlap: 32,
     hidden_in_picker: true,
   },
+  {
+    id: "depth_anything",
+    name: "Depth Anything V2 Small",
+    category: "restore",
+    scale: 1,
+    arch: "ViT-S (INT8 ONNX)",
+    description: "Monocular depth estimation powering true optical Depth Bokeh, click-to-refocus, and 3D relighting.",
+    best_for: "Depth-aware bokeh & studio relight",
+    license: "Apache-2.0",
+    url: "/api/edge-model/depth_anything",
+    approxBytes: 27_258_801,
+    padMultiple: 14,
+    fixedSize: 392,
+    preferWasm: true,
+    tileSize: 392,
+    overlap: 0,
+    hidden_in_picker: true,
+  },
 ];
 
 const BUILTIN_EDGE_PRESETS: Preset[] = [
@@ -567,7 +595,17 @@ const EDGE_IMAGES = new Map<string, { record: ImageRecord; url: string; file?: F
 const SESSION_CACHE = new Map<string, OrtNS.InferenceSession>();
 const PREVIEW_PROXY_CACHE = new Map<string, HTMLCanvasElement>();
 let detectedEp: "webgpu" | "wasm" | null = null;
-let edgeArtifacts = new Map<string, { blob: Blob; filename: string }>();
+let edgeArtifacts = new Map<
+  string,
+  {
+    blob: Blob;
+    filename: string;
+    canvas?: HTMLCanvasElement;
+    baseline?: HTMLCanvasElement;
+    subjectMask?: Float32Array | null;
+    options?: PipelineOptions;
+  }
+>();
 
 async function detectExecutionProvider(): Promise<"webgpu" | "wasm"> {
   if (detectedEp) return detectedEp;
@@ -1518,12 +1556,67 @@ async function computeEdgeSubjectMask(
   return mask;
 }
 
+async function computeEdgeDepthMap(
+  srcCanvas: HTMLCanvasElement,
+  onProgress?: (frac: number, msg: string) => void
+): Promise<Float32Array> {
+  const { session, ort } = await getSession("depth_anything", onProgress);
+  const sz = 392; // 28 * 14 (fast ViT-S multiple of 14)
+  const off = document.createElement("canvas");
+  off.width = sz;
+  off.height = sz;
+  const oCtx = off.getContext("2d")!;
+  oCtx.drawImage(srcCanvas, 0, 0, sz, sz);
+  const rgba = oCtx.getImageData(0, 0, sz, sz).data;
+  const chw = new Float32Array(3 * sz * sz);
+  const mean = [0.485, 0.456, 0.406];
+  const std = [0.229, 0.224, 0.225];
+  for (let i = 0; i < sz * sz; i++) {
+    const si = i * 4;
+    chw[i] = (rgba[si] / 255 - mean[0]) / std[0];
+    chw[sz * sz + i] = (rgba[si + 1] / 255 - mean[1]) / std[1];
+    chw[2 * sz * sz + i] = (rgba[si + 2] / 255 - mean[2]) / std[2];
+  }
+  const tensor = new ort.Tensor("float32", chw, [1, 3, sz, sz]);
+  const outMap = await session.run({ [session.inputNames[0]]: tensor });
+  const pred = outMap[session.outputNames[0]].data as Float32Array;
+  const dims = outMap[session.outputNames[0]].dims;
+  const outH = dims.length >= 2 ? dims[dims.length - 2] : sz;
+  const outW = dims.length >= 1 ? dims[dims.length - 1] : sz;
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < pred.length; i++) {
+    if (pred[i] < mn) mn = pred[i];
+    if (pred[i] > mx) mx = pred[i];
+  }
+  const rng = Math.max(1e-6, mx - mn);
+  const mCv = document.createElement("canvas");
+  mCv.width = outW; mCv.height = outH;
+  const mCtx = mCv.getContext("2d")!;
+  const mImg = mCtx.createImageData(outW, outH);
+  for (let i = 0; i < outW * outH; i++) {
+    const v = Math.round(Math.max(0, Math.min(1, (pred[i] - mn) / rng)) * 255);
+    const o4 = i * 4;
+    mImg.data[o4] = v; mImg.data[o4 + 1] = v; mImg.data[o4 + 2] = v; mImg.data[o4 + 3] = 255;
+  }
+  mCtx.putImageData(mImg, 0, 0);
+
+  const dst = document.createElement("canvas");
+  dst.width = srcCanvas.width;
+  dst.height = srcCanvas.height;
+  dst.getContext("2d")!.drawImage(mCv, 0, 0, dst.width, dst.height);
+  const res = dst.getContext("2d")!.getImageData(0, 0, dst.width, dst.height).data;
+  const depth = new Float32Array(dst.width * dst.height);
+  for (let i = 0; i < depth.length; i++) depth[i] = res[i * 4] / 255;
+  return depth;
+}
+
 async function applyPolishCanvasAsync(
   enhanced: HTMLCanvasElement,
   baseline: HTMLCanvasElement,
   opts: PipelineOptions,
   subjectMask?: Float32Array | null,
-  cacheKey?: string
+  cacheKey?: string,
+  depthMap?: Float32Array | null
 ): Promise<OpticalSharpenMeta> {
   const w = enhanced.width;
   const h = enhanced.height;
@@ -1555,8 +1648,8 @@ async function applyPolishCanvasAsync(
     }
   }
 
-  // Try fused GPU-resident path first (defringe + WB + dehaze + exposure + sh/hi + contrast + optical + vibrance + grain)
-  const gpuRes = await runWebGpuFullGradeAndSharpen(d, w, h, opts, subjectMask, cacheKey);
+  // Try fused GPU-resident path first (denoise + defringe + WB + dehaze + exposure + sh/hi + contrast + optical + freq + relight + color match + HSL + split + curve + vignette + grain)
+  const gpuRes = await runWebGpuFullGradeAndSharpen(d, w, h, opts, subjectMask, cacheKey, depthMap);
   if (gpuRes) {
     id.data.set(gpuRes.data);
     ctx.putImageData(id, 0, 0);
@@ -2033,7 +2126,7 @@ export async function runEdgeEnhance(
     if (applied) notes.push("Protect mask applied (original detail preserved)");
   }
 
-  const needSubj = effOpts.subject_mask_only || (effOpts.bg_mode && effOpts.bg_mode !== "keep");
+  const needSubj = effOpts.subject_mask_only || effOpts.bg_mode === "remove" || effOpts.bg_mode === "blur" || effOpts.bg_mode === "solid";
   if (needSubj) {
     const maskKey = `${imageId}|${enhCv.width}x${enhCv.height}|${Math.round(effOpts.subject_feather ?? 8)}`;
     const cachedMask = SUBJECT_MASK_CACHE.get(maskKey);
@@ -2049,6 +2142,19 @@ export async function runEdgeEnhance(
     }
   }
 
+  let depthMap: Float32Array | null = getCachedDepthMap(imageId);
+  if (effOpts.bg_mode === "depth_bokeh") {
+    const dKey = `${imageId}|${enhCv.width}x${enhCv.height}`;
+    const cachedD = DEPTH_MAP_CACHE.get(dKey);
+    if (cachedD) {
+      depthMap = cachedD;
+    } else {
+      onProgress?.(0.79, "Estimating depth map (Depth Anything V2)...");
+      depthMap = await computeEdgeDepthMap(enhCv, onProgress);
+      DEPTH_MAP_CACHE.set(dKey, depthMap);
+    }
+  }
+
   onProgress?.(0.86, isOpticalOnly ? "Running WebGPU / Worker optical sharpen..." : "Computing heatmap and polish...");
   const optOpts: PipelineOptions = effOpts.deblur_mode === "ai" ? { ...effOpts, deblur_mode: "off" } : effOpts;
   const opticalMeta = await applyPolishCanvasAsync(
@@ -2056,11 +2162,16 @@ export async function runEdgeEnhance(
     baseCv,
     optOpts,
     effOpts.subject_mask_only ? subjectMask : null,
-    `enh_${imageId}_${baseSig}`
+    `enh_${imageId}_${baseSig}`,
+    depthMap && depthMap.length === enhCv.width * enhCv.height ? depthMap : null
   );
 
-  // Apply AI Background Studio composite (remove / studio bokeh blur / solid color backdrop)
-  if (effOpts.bg_mode && effOpts.bg_mode !== "keep" && subjectMask) {
+  // Apply AI Background Studio composite (remove / studio bokeh blur / solid color backdrop / Depth Anything bokeh)
+  if (effOpts.bg_mode === "depth_bokeh" && depthMap && depthMap.length === enhCv.width * enhCv.height) {
+    onProgress?.(0.94, "Rendering optical depth bokeh...");
+    await runWebGpuDepthBokeh(enhCv, depthMap, effOpts.depth_focus ?? 0.75, effOpts.depth_aperture ?? 0.55);
+    notes.push("Depth Anything V2 optical bokeh applied");
+  } else if (effOpts.bg_mode && effOpts.bg_mode !== "keep" && effOpts.bg_mode !== "depth_bokeh" && subjectMask) {
     onProgress?.(0.94, "Applying studio background...");
     applyEdgeBackgroundStudio(enhCv, subjectMask, effOpts.bg_mode, effOpts.bg_blur_radius ?? 14, effOpts.bg_color ?? "#ffffff");
     notes.push(`Background Studio applied (${effOpts.bg_mode})`);
@@ -2083,7 +2194,8 @@ export async function runEdgeEnhance(
     !effOpts.flip_v &&
     !masks?.inpaintMaskDataUrl;
 
-  const resBlob = await canvasToBlob(enhCv, "image/png");
+  const resBlobRaw = await canvasToBlob(enhCv, "image/png");
+  const resBlob = await injectPngRecipe(resBlobRaw, effOpts);
   const resUrl = URL.createObjectURL(resBlob);
   let baseUrl = entry.url;
   if (!canReuseBaseline) {
@@ -2091,7 +2203,14 @@ export async function runEdgeEnhance(
     baseUrl = URL.createObjectURL(baseBlob);
   }
   const jobId = `edgejob_${Date.now().toString(36)}`;
-  edgeArtifacts.set(jobId, { blob: resBlob, filename: `${entry.record.name.replace(/\.[^.]+$/, "")}_${effOpts.model_id}.png` });
+  edgeArtifacts.set(jobId, {
+    blob: resBlob,
+    filename: `${entry.record.name.replace(/\.[^.]+$/, "")}_${effOpts.model_id}.png`,
+    canvas: enhCv,
+    baseline: baseCv,
+    subjectMask,
+    options: effOpts,
+  });
 
   const totalMs = Math.round(performance.now() - t0);
   onProgress?.(1, `Done in ${(totalMs / 1000).toFixed(2)}s`);
@@ -2224,6 +2343,18 @@ export async function runEdgeArena(
         split_shadow_sat: 0,
         split_highlight_hue: 38,
         split_highlight_sat: 0,
+        depth_focus: 0.75,
+        depth_aperture: 0.55,
+        hsl_adjust: null,
+        color_match_profile: null,
+        color_match_strength: 0,
+        freq_skin_smooth: 0,
+        freq_texture_guard: 0,
+        relight_strength: 0,
+        relight_x: 0.45,
+        relight_y: -0.45,
+        relight_warmth: 0.25,
+        bypass_stages: [],
         auto_tone: false,
         bg_mode: "keep",
         bg_blur_radius: 14,
@@ -2249,9 +2380,22 @@ export async function runEdgeArena(
 export async function exportEdgeJob(jobId: string, fmt: string, quality: number): Promise<{ blob: Blob; filename: string }> {
   const art = edgeArtifacts.get(jobId);
   if (!art) throw new Error("Enhanced image not found in memory");
+  const stem = art.filename.replace(/\.[^.]+$/, "");
+  if (fmt === "psd") {
+    const topCv = art.canvas || (await (async () => {
+      const url = URL.createObjectURL(art.blob);
+      const img = await loadHtmlImage(url);
+      const cv = imageToCanvas(img, 4096);
+      URL.revokeObjectURL(url);
+      return cv;
+    })());
+    const layers = [];
+    if (art.baseline) layers.push({ name: "Original / Background", canvas: art.baseline });
+    layers.push({ name: "Enhanced (Fovara)", canvas: topCv });
+    return { blob: buildLayeredPsdBlob(layers), filename: `${stem}.psd` };
+  }
   const mime = fmt === "jpg" || fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
   const ext = fmt === "jpg" || fmt === "jpeg" ? "jpg" : fmt === "webp" ? "webp" : "png";
-  const stem = art.filename.replace(/\.[^.]+$/, "");
   if (mime === "image/png") return { blob: art.blob, filename: `${stem}.png` };
   const url = URL.createObjectURL(art.blob);
   const img = await loadHtmlImage(url);

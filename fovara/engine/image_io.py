@@ -254,6 +254,102 @@ def array_to_pil(rgb: np.ndarray, alpha: np.ndarray | None = None) -> Image.Imag
     return Image.fromarray(rgb_u8, mode="RGB")
 
 
+def read_png_recipe(path: str | Path) -> str | None:
+    """Read embedded Fovara JSON recipe from a PNG tEXt metadata chunk, if present."""
+    try:
+        with Image.open(path) as im:
+            raw = im.info.get("fovara_recipe")
+            return raw if isinstance(raw, str) and raw.strip() else None
+    except Exception:
+        return None
+
+
+def _pascal_name_padded4(name: str) -> bytes:
+    raw = name.encode("latin-1", errors="replace")[:250]
+    buf = bytes([len(raw)]) + raw
+    pad = (4 - (len(buf) % 4)) % 4
+    return buf + (b"\x00" * pad)
+
+
+def save_layered_psd(
+    layers: list[tuple[str, np.ndarray, np.ndarray | None]],
+    dest_path: str | Path,
+) -> Path:
+    """Write a standards-compliant Adobe Photoshop PSD v1 (8-bit RGB/RGBA) with named uncompressed layers."""
+    import struct
+
+    if not layers:
+        raise ValueError("save_layered_psd requires at least one layer")
+    h, w = layers[0][1].shape[:2]
+    dest = Path(dest_path)
+    if dest.suffix.lower() != ".psd":
+        dest = dest.with_suffix(".psd")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    # Prepare normalized RGBA uint8 arrays (bottom layer first per PSD spec)
+    norm_layers: list[tuple[str, np.ndarray]] = []
+    for name, rgb, alpha in layers:
+        r_u8 = np.clip(np.rint(rgb * 255.0), 0, 255).astype(np.uint8)
+        if r_u8.shape[:2] != (h, w):
+            import cv2
+            r_u8 = cv2.resize(r_u8, (w, h), interpolation=cv2.INTER_LANCZOS4)
+        if alpha is not None:
+            a_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+            if a_u8.shape[:2] != (h, w):
+                import cv2
+                a_u8 = cv2.resize(a_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            a_u8 = np.full((h, w), 255, dtype=np.uint8)
+        rgba = np.dstack([r_u8, a_u8])
+        norm_layers.append((name, rgba))
+
+    plane_len = w * h
+    rec_chunks: list[bytes] = []
+    data_chunks: list[bytes] = []
+    for name, rgba in norm_layers:
+        ch_info = b"".join(struct.pack(">hI", cid, plane_len + 2) for cid in (-1, 0, 1, 2))
+        extra_inner = struct.pack(">II", 0, 0) + _pascal_name_padded4(name)
+        rec = (
+            struct.pack(">iiiiH", 0, 0, h, w, 4)
+            + ch_info
+            + b"8BIM"
+            + b"norm"
+            + bytes([255, 0, 0, 0])
+            + struct.pack(">I", len(extra_inner))
+            + extra_inner
+        )
+        rec_chunks.append(rec)
+        # Channel order matches ch_info: A(-1), R(0), G(1), B(2)
+        for ch_idx in (3, 0, 1, 2):
+            data_chunks.append(struct.pack(">H", 0) + rgba[:, :, ch_idx].tobytes())
+
+    layer_info = struct.pack(">h", len(norm_layers)) + b"".join(rec_chunks) + b"".join(data_chunks)
+    if len(layer_info) % 2 == 1:
+        layer_info += b"\x00"
+    layer_info_block = struct.pack(">I", len(layer_info)) + layer_info
+    lm_body = layer_info_block + struct.pack(">I", 0)  # global layer mask info = 0
+    lm_section = struct.pack(">I", len(lm_body)) + lm_body
+
+    # Flattened composite image (top layer RGBA) for OS/Photoshop thumbnail preview
+    top_rgba = norm_layers[-1][1]
+    composite = (
+        struct.pack(">H", 0)
+        + top_rgba[:, :, 0].tobytes()
+        + top_rgba[:, :, 1].tobytes()
+        + top_rgba[:, :, 2].tobytes()
+        + top_rgba[:, :, 3].tobytes()
+    )
+
+    header = struct.pack(">4sH6sHIIHH", b"8BPS", 1, b"\x00" * 6, 4, h, w, 8, 3)
+    with open(dest, "wb") as f:
+        f.write(header)
+        f.write(struct.pack(">I", 0))  # color mode data
+        f.write(struct.pack(">I", 0))  # image resources
+        f.write(lm_section)
+        f.write(composite)
+    return dest
+
+
 def save_image(
     rgb: np.ndarray,
     dest_path: str | Path,
@@ -266,6 +362,7 @@ def save_image(
     preserve_exif: bool = True,
     preserve_mtime: float | None = None,
     allow_overwrite: bool = False,
+    recipe_json: str | None = None,
 ) -> Path:
     fmt_l = fmt.lower().lstrip(".")
     ext_map = {
@@ -277,6 +374,7 @@ def save_image(
         "tif": ".tiff",
         "tiff": ".tiff",
         "tiff16": ".tiff",
+        "psd": ".psd",
     }
     if fmt_l not in ext_map:
         raise ValueError(f"Unsupported export format: {fmt}")
@@ -287,6 +385,9 @@ def save_image(
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not allow_overwrite:
         dest = unique_non_overwrite_path(dest)
+
+    if fmt_l == "psd":
+        return save_layered_psd([("Enhanced (Fovara)", rgb, alpha)], dest)
 
     clean_exif = _strip_exif_orientation(exif_bytes) if preserve_exif else None
     save_kwargs: dict[str, Any] = {}
@@ -342,10 +443,16 @@ def save_image(
                 save_kwargs["exif"] = clean_exif
             img.save(tmp_path, format="TIFF", **save_kwargs)
         else:
+            from PIL.PngImagePlugin import PngInfo
+
             img = array_to_pil(rgb, alpha)
             save_kwargs["compress_level"] = 4
             if clean_exif:
                 save_kwargs["exif"] = clean_exif
+            if recipe_json:
+                info = PngInfo()
+                info.add_text("fovara_recipe", recipe_json)
+                save_kwargs["pnginfo"] = info
             img.save(tmp_path, format="PNG", **save_kwargs)
 
         os.replace(tmp_path, dest)

@@ -73,9 +73,11 @@ class PipelineOptions:
     ai_deblur: bool = False
     subject_mask_only: bool = False
     subject_feather: float = 8.0
-    bg_mode: str = "keep"  # "keep" | "remove" | "blur" | "solid"
+    bg_mode: str = "keep"  # "keep" | "remove" | "blur" | "solid" | "depth_bokeh"
     bg_blur_radius: float = 14.0
     bg_color: str = "#ffffff"
+    depth_focus: float = 0.75
+    depth_aperture: float = 0.55
     film_grain: float = 0.0
     temperature: float = 0.0
     tint: float = 0.0
@@ -95,6 +97,16 @@ class PipelineOptions:
     split_highlight_sat: float = 0.0
     vignette: float = 0.0
     tone_curve: list[list[float]] | None = None
+    hsl_adjust: list[float] | None = None
+    color_match_profile: dict[str, Any] | None = None
+    color_match_strength: float = 0.0
+    freq_skin_smooth: float = 0.0
+    freq_texture_guard: float = 0.0
+    relight_strength: float = 0.0
+    relight_x: float = 0.45
+    relight_y: float = -0.45
+    relight_warmth: float = 0.25
+    bypass_stages: list[str] = field(default_factory=list)
     # Runtime
     tile_size: int | None = None
     overlap: int = 48
@@ -446,7 +458,7 @@ def run_pipeline(
         else:
             eff_deblur_mode = "off"
 
-    need_subject_mask = options.subject_mask_only or (options.bg_mode and options.bg_mode != "keep")
+    need_subject_mask = options.subject_mask_only or (options.bg_mode in ("remove", "blur", "solid"))
     s_mask: np.ndarray | None = None
     if need_subject_mask:
         if is_model_installed("subject_mask"):
@@ -456,16 +468,18 @@ def run_pipeline(
             notes.append("Skipped subject mask / background studio (u2netp not installed)")
 
     pre_polish = work if (options.subject_mask_only and s_mask is not None) else None
+    bypass = set(options.bypass_stages or [])
     work = apply_polish(
         work,
-        sharpen_amount=options.sharpen_amount,
+        reference_rgb=baseline_rgb,
+        sharpen_amount=0.0 if "sharpen" in bypass else options.sharpen_amount,
         sharpen_radius=options.sharpen_radius,
-        deblur_mode=eff_deblur_mode,
+        deblur_mode="off" if "sharpen" in bypass else eff_deblur_mode,
         deblur_radius=eff_deblur_radius,
         deblur_angle=eff_deblur_angle,
         deblur_iterations=options.deblur_iterations,
-        micro_detail=options.micro_detail,
-        clarity=options.clarity,
+        micro_detail=0.0 if "sharpen" in bypass else options.micro_detail,
+        clarity=0.0 if "sharpen" in bypass else options.clarity,
         edge_masking=options.edge_masking,
         halo_guard=options.halo_guard,
         luminance_only=options.luminance_only,
@@ -474,19 +488,28 @@ def run_pipeline(
         tint=options.tint,
         dehaze=options.dehaze,
         defringe=options.defringe,
-        denoise_luma=options.denoise_luma,
-        denoise_chroma=options.denoise_chroma,
+        denoise_luma=0.0 if "denoise" in bypass else options.denoise_luma,
+        denoise_chroma=0.0 if "denoise" in bypass else options.denoise_chroma,
         exposure=options.exposure,
         contrast=options.contrast,
         shadows=options.shadows,
         highlights=options.highlights,
         vibrance=options.vibrance,
         split_shadow_hue=options.split_shadow_hue,
-        split_shadow_sat=options.split_shadow_sat,
+        split_shadow_sat=0.0 if "split_tone" in bypass else options.split_shadow_sat,
         split_highlight_hue=options.split_highlight_hue,
-        split_highlight_sat=options.split_highlight_sat,
-        vignette=options.vignette,
-        tone_curve=options.tone_curve,
+        split_highlight_sat=0.0 if "split_tone" in bypass else options.split_highlight_sat,
+        vignette=0.0 if "vignette" in bypass else options.vignette,
+        tone_curve=None if "curve" in bypass else options.tone_curve,
+        hsl_adjust=None if "hsl" in bypass else options.hsl_adjust,
+        color_match_profile=None if "color_match" in bypass else options.color_match_profile,
+        color_match_strength=0.0 if "color_match" in bypass else options.color_match_strength,
+        freq_skin_smooth=0.0 if "freq" in bypass else options.freq_skin_smooth,
+        freq_texture_guard=0.0 if "freq" in bypass else options.freq_texture_guard,
+        relight_strength=0.0 if "relight" in bypass else options.relight_strength,
+        relight_x=options.relight_x,
+        relight_y=options.relight_y,
+        relight_warmth=options.relight_warmth,
     )
     if options.subject_mask_only and pre_polish is not None and s_mask is not None:
         sm3 = s_mask[:, :, None]

@@ -20,6 +20,9 @@ import {
   Sparkles,
   Image as ImageIcon,
   Keyboard,
+  Eye,
+  EyeOff,
+  Crosshair,
 } from "lucide-react";
 import {
   api,
@@ -37,11 +40,16 @@ import {
 import { ArenaModal } from "./components/ArenaModal";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { HistogramPanel } from "./components/HistogramPanel";
+import { HslMixerPanel } from "./components/HslMixerPanel";
 import { ModelManagerModal } from "./components/ModelManagerModal";
+import { RelightOrb } from "./components/RelightOrb";
 import { ResettableSlider } from "./components/ResettableSlider";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToneCurvePanel } from "./components/ToneCurvePanel";
 import { ViewportCanvas } from "./components/ViewportCanvas";
+import { extractPngRecipe } from "./edge/pngRecipe";
+import { getCachedDepthMap } from "./edge/webgpuEngine";
+import { computeCanvasLabProfile } from "./edge/webgpuOptical";
 import {
   t,
   translateDiagReason,
@@ -131,6 +139,7 @@ function Toggle({
 
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const colorMatchInputRef = useRef<HTMLInputElement>(null);
   const inpaintCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const protectCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -177,6 +186,7 @@ export default function App() {
   const [showCmdPalette, setShowCmdPalette] = useState<boolean>(false);
   const [showCustomSize, setShowCustomSize] = useState<boolean>(false);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
+  const [pendingRecipe, setPendingRecipe] = useState<Partial<PipelineOptions> | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [copiedPng, setCopiedPng] = useState<boolean>(false);
@@ -419,6 +429,10 @@ export default function App() {
       const arr = Array.from(files);
       for (const f of arr) {
         try {
+          if (f.type === "image/png" || f.name.toLowerCase().endsWith(".png")) {
+            const embedded = await extractPngRecipe(f);
+            if (embedded) setPendingRecipe(embedded);
+          }
           const { image } = await api.uploadImage(f);
           addImageRecord(image);
         } catch (err) {
@@ -1378,6 +1392,22 @@ export default function App() {
               commitOptions((prev) => ({ ...prev, temperature: temp, tint }));
               showToast(t(lang, "wbPickedToast"));
             }}
+            onPickFocusPoint={(rx, ry) => {
+              if (!activeItem) return;
+              const dMap = getCachedDepthMap(activeItem.record.id);
+              if (dMap && dMap.length > 0) {
+                const w = activeItem.result?.output_size[0] ?? activeItem.record.width;
+                const h = activeItem.result?.output_size[1] ?? activeItem.record.height;
+                const sx = Math.max(0, Math.min(w - 1, Math.floor(rx * w)));
+                const sy = Math.max(0, Math.min(h - 1, Math.floor(ry * h)));
+                const idx = sy * w + sx;
+                if (idx >= 0 && idx < dMap.length) {
+                  updateOpt("depth_focus", Math.round(dMap[idx] * 100) / 100);
+                  return;
+                }
+              }
+              updateOpt("depth_focus", Math.round((1 - ry) * 100) / 100);
+            }}
             onAutoScratchMask={async () => {
               if (!activeItem) return null;
               const r = await api.autoScratchMask(activeItem.record.id, {
@@ -1440,6 +1470,59 @@ export default function App() {
         {/* Right Inspector Rail */}
         <aside className="inspector">
           <div className="inspector-scroll">
+            {/* Hidden Color Match reference file picker */}
+            <input
+              ref={colorMatchInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (!f) return;
+                const url = URL.createObjectURL(f);
+                const im = new Image();
+                im.onload = () => {
+                  const prof = computeCanvasLabProfile(im, f.name.replace(/\.[^.]+$/, ""));
+                  URL.revokeObjectURL(url);
+                  commitOptions((prev) => ({
+                    ...prev,
+                    color_match_profile: prof,
+                    color_match_strength: prev.color_match_strength > 0.05 ? prev.color_match_strength : 0.7,
+                  }));
+                };
+                im.src = url;
+              }}
+            />
+
+            {/* PNG Recipe Auto-Detect Restore Banner */}
+            {pendingRecipe && (
+              <div className="recipe-banner">
+                <span>{t(lang, "pngRecipeFound")}</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      commitOptions((prev) => ({ ...prev, ...pendingRecipe }));
+                      setPendingRecipe(null);
+                      showToast(t(lang, "recipeRestoredToast"));
+                    }}
+                  >
+                    {t(lang, "restoreRecipe")}
+                  </button>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ color: "var(--ink-muted)" }}
+                    onClick={() => setPendingRecipe(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Live RGB Histogram & Quality Scorecard */}
             {activeItem && (
               <HistogramPanel
@@ -1451,6 +1534,54 @@ export default function App() {
                 haloGuard={options.halo_guard}
               />
             )}
+
+            {/* Non-Destructive Active Pipeline Stage Eye-Toggles */}
+            {activeItem && (() => {
+              const bypass = options.bypass_stages ?? [];
+              const stageList: { id: string; label: string; active: boolean }[] = [
+                { id: "denoise", label: lang === "zh" ? "降噪" : "Denoise", active: (options.denoise_luma ?? 0) > 0.005 || (options.denoise_chroma ?? 0) > 0.005 },
+                { id: "sharpen", label: lang === "zh" ? "锐化" : "Sharpen", active: options.sharpen_amount > 0.005 || options.micro_detail > 0.005 || options.clarity > 0.005 || options.deblur_mode !== "off" },
+                { id: "freq", label: lang === "zh" ? "高低频" : "Freq Sep", active: (options.freq_skin_smooth ?? 0) > 0.005 || (options.freq_texture_guard ?? 0) > 0.005 },
+                { id: "relight", label: lang === "zh" ? "布光" : "Relight", active: (options.relight_strength ?? 0) > 0.005 },
+                { id: "color_match", label: lang === "zh" ? "色彩匹配" : "Color Match", active: Boolean(options.color_match_profile) && (options.color_match_strength ?? 0) > 0.005 },
+                { id: "hsl", label: "HSL", active: Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) },
+                { id: "split_tone", label: lang === "zh" ? "分离色调" : "Split Tone", active: (options.split_shadow_sat ?? 0) > 0.005 || (options.split_highlight_sat ?? 0) > 0.005 },
+                { id: "curve", label: lang === "zh" ? "曲线" : "Curve", active: Boolean(options.tone_curve && options.tone_curve.length >= 2) },
+                { id: "vignette", label: lang === "zh" ? "暗角" : "Vignette", active: Math.abs(options.vignette ?? 0) > 0.005 },
+              ].filter((st) => st.active);
+              if (!stageList.length) return null;
+              return (
+                <section className="section" style={{ paddingTop: 6, paddingBottom: 8 }}>
+                  <div className="field-label" style={{ marginBottom: 2 }}>
+                    <span>{t(lang, "pipelineStack")}</span>
+                  </div>
+                  <div className="pipeline-stack">
+                    {stageList.map((st) => {
+                      const isBypassed = bypass.includes(st.id);
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          className={`stage-pill ${isBypassed ? "bypassed" : ""}`}
+                          onClick={() =>
+                            commitOptions((prev) => {
+                              const cur = prev.bypass_stages ?? [];
+                              return {
+                                ...prev,
+                                bypass_stages: cur.includes(st.id) ? cur.filter((x) => x !== st.id) : [...cur, st.id],
+                              };
+                            })
+                          }
+                        >
+                          {isBypassed ? <EyeOff size={10} /> : <Eye size={10} />}
+                          {st.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })()}
 
             {/* Auto-Pilot Diagnostics */}
             {diag && (
@@ -2100,6 +2231,26 @@ export default function App() {
                     onChange={(v) => updateOpt("halo_guard", v)}
                     resetTitle={t(lang, "dblClickReset")}
                   />
+                  <ResettableSlider
+                    label={t(lang, "freqSkinSmooth")}
+                    value={options.freq_skin_smooth ?? 0}
+                    min={0}
+                    max={1.0}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("freq_skin_smooth", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "freqTextureGuard")}
+                    value={options.freq_texture_guard ?? 0}
+                    min={0}
+                    max={1.0}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("freq_texture_guard", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
                   <Toggle
                     title={t(lang, "luminanceOnly")}
                     desc={t(lang, "luminanceOnlyDesc")}
@@ -2147,6 +2298,7 @@ export default function App() {
                           { id: "keep", label: t(lang, "bgKeep") },
                           { id: "remove", label: t(lang, "bgRemove") },
                           { id: "blur", label: t(lang, "bgBlur") },
+                          { id: "depth_bokeh", label: t(lang, "bgDepthBokeh") },
                           { id: "solid", label: t(lang, "bgSolid") },
                         ] as const
                       ).map((bm) => (
@@ -2154,13 +2306,47 @@ export default function App() {
                           key={bm.id}
                           type="button"
                           className={`segmented-btn ${options.bg_mode === bm.id ? "active" : ""}`}
-                          style={{ flex: 1, fontSize: 11, padding: "4px 4px" }}
+                          style={{ flex: 1, fontSize: 10.5, padding: "4px 2px" }}
                           onClick={() => updateOpt("bg_mode", bm.id)}
                         >
                           {bm.label}
                         </button>
                       ))}
                     </div>
+                    {options.bg_mode === "depth_bokeh" && (
+                      <div className="sub-control" style={{ marginTop: 6 }}>
+                        <ResettableSlider
+                          label={t(lang, "depthFocus")}
+                          value={options.depth_focus ?? 0.75}
+                          defaultValue={0.75}
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          formatValue={(v) => `${Math.round(v * 100)}%`}
+                          onChange={(v) => updateOpt("depth_focus", v)}
+                          resetTitle={t(lang, "dblClickReset")}
+                        />
+                        <ResettableSlider
+                          label={t(lang, "depthAperture")}
+                          value={options.depth_aperture ?? 0.55}
+                          defaultValue={0.55}
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          formatValue={(v) => `${Math.round(v * 100)}%`}
+                          onChange={(v) => updateOpt("depth_aperture", v)}
+                          resetTitle={t(lang, "dblClickReset")}
+                        />
+                        <button
+                          type="button"
+                          className={`tool-btn ${toolMode === "refocus" ? "active" : ""}`}
+                          style={{ width: "100%", justifyContent: "center", marginTop: 4, height: 28 }}
+                          onClick={() => setToolMode(toolMode === "refocus" ? "inspect" : "refocus")}
+                        >
+                          <Crosshair size={13} /> {t(lang, "clickRefocus")}
+                        </button>
+                      </div>
+                    )}
                     {options.bg_mode === "blur" && (
                       <div className="sub-control" style={{ marginTop: 6 }}>
                         <div className="field-label">
@@ -2495,6 +2681,86 @@ export default function App() {
                     points={options.tone_curve}
                     onChange={(pts) => updateOpt("tone_curve", pts)}
                   />
+                  <HslMixerPanel
+                    lang={lang}
+                    values={options.hsl_adjust ?? null}
+                    onChange={(next) => updateOpt("hsl_adjust", next)}
+                  />
+                  <RelightOrb
+                    lang={lang}
+                    strength={options.relight_strength ?? 0}
+                    lx={options.relight_x ?? 0.45}
+                    ly={options.relight_y ?? -0.45}
+                    warmth={options.relight_warmth ?? 0.25}
+                    onChange={(patch) => commitOptions((prev) => ({ ...prev, ...patch }))}
+                  />
+                  <div className="colormatch-box">
+                    <div className="field-label" style={{ marginBottom: 6 }}>
+                      <span>{t(lang, "colorMatch")}</span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          style={{ fontSize: 11 }}
+                          onClick={() => colorMatchInputRef.current?.click()}
+                        >
+                          {t(lang, "colorMatchPick")}
+                        </button>
+                        {options.color_match_profile && (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                            onClick={() => commitOptions((prev) => ({ ...prev, color_match_profile: null, color_match_strength: 0 }))}
+                          >
+                            {t(lang, "colorMatchClear")}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {options.color_match_profile && (
+                      <>
+                        <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 4 }}>
+                          {options.color_match_profile.name}
+                        </div>
+                        <ResettableSlider
+                          label={t(lang, "colorMatchStrength")}
+                          value={options.color_match_strength ?? 0}
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          formatValue={(v) => `${Math.round(v * 100)}%`}
+                          onChange={(v) => updateOpt("color_match_strength", v)}
+                          resetTitle={t(lang, "dblClickReset")}
+                        />
+                      </>
+                    )}
+                    {items.length >= 2 && (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                        {items
+                          .filter((it) => it.record.id !== activeId)
+                          .slice(0, 4)
+                          .map((it) => (
+                            <button
+                              key={it.record.id}
+                              type="button"
+                              className="curve-chip"
+                              onClick={() => {
+                                const im = new Image();
+                                im.crossOrigin = "anonymous";
+                                im.onload = () => {
+                                  const prof = computeCanvasLabProfile(im, it.record.name.replace(/\.[^.]+$/, ""));
+                                  commitOptions((prev) => ({ ...prev, color_match_profile: prof, color_match_strength: 0.7 }));
+                                };
+                                im.src = getImageSrc(it.record);
+                              }}
+                            >
+                              {it.record.name.slice(0, 12)}
+                            </button>
+                          ))}
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
             </section>
@@ -2562,6 +2828,7 @@ export default function App() {
                         <option value="png16">PNG (16-bit)</option>
                         <option value="jpg">JPEG</option>
                         <option value="webp">WebP</option>
+                        <option value="psd">PSD (Layered)</option>
                         <option value="tiff">TIFF (LZW)</option>
                         <option value="tiff16">TIFF (16-bit)</option>
                       </select>

@@ -439,6 +439,183 @@ def apply_split_toning(
     return np.ascontiguousarray(np.clip(out + delta, 0.0, 1.0), dtype=np.float32)
 
 
+def compute_lab_color_profile(rgb: np.ndarray, name: str = "Reference") -> dict[str, Any]:
+    """Compute a compact, serializable CIE Lab mean/std signature for reference color matching."""
+    h, w = rgb.shape[:2]
+    sc = min(1.0, 512.0 / max(1, max(h, w)))
+    proxy = cv2.resize(rgb, (max(8, int(w * sc)), max(8, int(h * sc))), interpolation=cv2.INTER_AREA) if sc < 1.0 else rgb
+    lab = cv2.cvtColor(np.clip(proxy, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2Lab)
+    mean = [round(float(lab[:, :, c].mean()), 3) for c in range(3)]
+    std = [round(float(max(1.0, lab[:, :, c].std())), 3) for c in range(3)]
+    return {"name": name, "mean": mean, "std": std}
+
+
+def apply_color_match(rgb: np.ndarray, profile: dict[str, Any] | None, strength: float = 0.0) -> np.ndarray:
+    """Reinhard CIE Lab distribution transfer matching a target image to any reference photo profile."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if not profile or s <= 0.005:
+        return rgb
+    ref_mean = profile.get("mean")
+    ref_std = profile.get("std")
+    if not ref_mean or not ref_std or len(ref_mean) != 3 or len(ref_std) != 3:
+        return rgb
+    lab = cv2.cvtColor(np.clip(rgb, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2Lab)
+    out_lab = lab.copy()
+    for c in range(3):
+        mu_src = float(lab[:, :, c].mean())
+        sd_src = max(1.0, float(lab[:, :, c].std()))
+        mu_ref = float(ref_mean[c])
+        sd_ref = max(1.0, float(ref_std[c]))
+        ratio = float(np.clip(sd_ref / sd_src, 0.45, 2.2))
+        w_c = s * (0.78 if c == 0 else 1.0)
+        matched = (lab[:, :, c] - mu_src) * ratio + mu_ref
+        out_lab[:, :, c] = lab[:, :, c] * (1.0 - w_c) + matched * w_c
+    out_lab[:, :, 0] = np.clip(out_lab[:, :, 0], 0.0, 100.0)
+    out_rgb = cv2.cvtColor(out_lab, cv2.COLOR_Lab2RGB)
+    return np.ascontiguousarray(np.clip(out_rgb, 0.0, 1.0), dtype=np.float32)
+
+
+_HSL_BAND_CENTERS = np.array([0.0, 30.0, 60.0, 120.0, 180.0, 225.0, 275.0, 320.0], dtype=np.float32)
+_HSL_BAND_WIDTHS = np.array([32.0, 28.0, 36.0, 48.0, 44.0, 44.0, 44.0, 38.0], dtype=np.float32)
+
+
+def apply_hsl_mixer(rgb: np.ndarray, hsl_adjust: list[float] | None) -> np.ndarray:
+    """8-band selective Hue/Saturation/Luminance mixer with smooth raised-cosine hue blending."""
+    if not hsl_adjust or len(hsl_adjust) < 24:
+        return rgb
+    adj = np.asarray(hsl_adjust[:24], dtype=np.float32).reshape(8, 3)
+    if float(np.max(np.abs(adj))) <= 0.005:
+        return rgb
+    hsv = cv2.cvtColor(np.clip(rgb, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2HSV)
+    h_deg = hsv[:, :, 0]  # 0..360 in float32 OpenCV
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+
+    dh = np.zeros_like(h_deg)
+    ds = np.zeros_like(sat)
+    dl = np.zeros_like(val)
+    sat_gate = np.clip((sat - 0.04) / 0.14, 0.0, 1.0)
+    for b in range(8):
+        bh, bs, bl = float(adj[b, 0]), float(adj[b, 1]), float(adj[b, 2])
+        if abs(bh) <= 0.005 and abs(bs) <= 0.005 and abs(bl) <= 0.005:
+            continue
+        dist = np.abs(h_deg - _HSL_BAND_CENTERS[b])
+        dist = np.minimum(dist, 360.0 - dist)
+        t = np.clip(dist / _HSL_BAND_WIDTHS[b], 0.0, 1.0)
+        w = 0.5 * (1.0 + np.cos(t * math.pi)) * sat_gate
+        dh += w * (bh * 30.0)
+        ds += w * bs
+        dl += w * (bl * 0.40)
+
+    hsv[:, :, 0] = (h_deg + dh) % 360.0
+    hsv[:, :, 1] = np.clip(sat * (1.0 + ds), 0.0, 1.0)
+    hsv[:, :, 2] = np.clip(val * (1.0 + dl), 0.0, 1.0)
+    out = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_frequency_separation(
+    rgb: np.ndarray,
+    reference: np.ndarray | None = None,
+    skin_smooth: float = 0.0,
+    texture_guard: float = 0.0,
+) -> np.ndarray:
+    """Split low-frequency tone/lighting from high-frequency texture for pore-safe smoothing & detail recovery."""
+    ss = float(np.clip(skin_smooth, 0.0, 1.0))
+    tg = float(np.clip(texture_guard, 0.0, 1.0))
+    if ss <= 0.005 and tg <= 0.005:
+        return rgb
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    if ss > 0.005:
+        low = cv2.GaussianBlur(out, (0, 0), sigmaX=3.2)
+        high = out - low
+        low_smooth = cv2.bilateralFilter(low, d=7, sigmaColor=0.14, sigmaSpace=5.0)
+        out = np.clip((low * (1.0 - ss) + low_smooth * ss) + high, 0.0, 1.0)
+    if tg > 0.005 and reference is not None:
+        h, w = out.shape[:2]
+        ref = cv2.resize(reference, (w, h), interpolation=cv2.INTER_LANCZOS4) if reference.shape[:2] != (h, w) else reference
+        ref_blur = cv2.GaussianBlur(ref.astype(np.float32), (0, 0), sigmaX=1.4)
+        ref_high = ref.astype(np.float32) - ref_blur
+        ref_lum_h = 0.2126 * ref_high[..., 0:1] + 0.7152 * ref_high[..., 1:2] + 0.0722 * ref_high[..., 2:3]
+        out = np.clip(out + ref_lum_h * (tg * 0.45), 0.0, 1.0)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def apply_studio_relight(
+    rgb: np.ndarray,
+    depth_map: np.ndarray | None = None,
+    strength: float = 0.0,
+    lx: float = 0.45,
+    ly: float = -0.45,
+    warmth: float = 0.25,
+) -> np.ndarray:
+    """Directional studio key + grazing rim relighting driven by depth normals (or luminance relief fallback)."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.005:
+        return rgb
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    h, w = out.shape[:2]
+    if depth_map is not None and depth_map.size > 0:
+        d_src = cv2.resize(depth_map.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        d_src = 0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2]
+    field = cv2.GaussianBlur(d_src, (0, 0), sigmaX=max(2.0, min(w, h) * 0.012))
+    gx = cv2.Sobel(field, cv2.CV_32F, 1, 0, ksize=3) * 4.5
+    gy = cv2.Sobel(field, cv2.CV_32F, 0, 1, ksize=3) * 4.5
+    nz = np.ones_like(gx)
+    norm = np.sqrt(gx * gx + gy * gy + nz * nz) + 1e-6
+    nx, ny, nz = -gx / norm, -gy / norm, nz / norm
+
+    l_vec = np.array([float(lx), float(ly), 0.72], dtype=np.float32)
+    l_vec = l_vec / (np.linalg.norm(l_vec) + 1e-6)
+    ndotl = np.clip(nx * l_vec[0] + ny * l_vec[1] + nz * l_vec[2], 0.0, 1.0)
+    rim = np.power(np.clip(1.0 - nz, 0.0, 1.0), 2.0) * 0.35
+
+    # Directional gradient falloff across frame from light origin
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    d2 = (xx - float(lx)) ** 2 + (yy - float(ly)) ** 2
+    falloff = np.exp(-d2 * 0.45)
+
+    wm = float(np.clip(warmth, -1.0, 1.0))
+    t_warm = np.array([1.14, 1.01, 0.84], dtype=np.float32)
+    t_cool = np.array([0.84, 0.96, 1.15], dtype=np.float32)
+    alpha_w = 0.5 * (wm + 1.0)
+    tint = (t_cool * (1.0 - alpha_w) + t_warm * alpha_w).reshape(1, 1, 3)
+
+    shade = (0.58 + 0.58 * ndotl * falloff + rim)[:, :, None]
+    relit = out * (1.0 - s + s * shade * tint)
+    return np.ascontiguousarray(np.clip(relit, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_depth_bokeh(
+    rgb: np.ndarray,
+    depth_map: np.ndarray,
+    focus_depth: float = 0.75,
+    aperture: float = 0.55,
+) -> np.ndarray:
+    """Progressive depth-of-field bokeh using multi-radius circular disc kernels with foreground edge guard."""
+    ap = float(np.clip(aperture, 0.0, 1.0))
+    if ap <= 0.005:
+        return rgb
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    h, w = out.shape[:2]
+    d = cv2.resize(depth_map.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    coc = np.clip(np.abs(d - float(focus_depth)) * 2.4, 0.0, 1.0) * ap
+    max_r = max(3, int(round(min(w, h) * 0.022 * ap)))
+    def _disc_blur(src: np.ndarray, rad: int) -> np.ndarray:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rad * 2 + 1, rad * 2 + 1)).astype(np.float32)
+        k /= k.sum()
+        return cv2.filter2D(src, cv2.CV_32F, k, borderType=cv2.BORDER_REFLECT_101)
+    b1 = _disc_blur(out, max(2, max_r // 2))
+    b2 = _disc_blur(out, max_r)
+    w1 = np.clip(coc * 2.0, 0.0, 1.0)[:, :, None]
+    w2 = np.clip((coc - 0.45) * 1.85, 0.0, 1.0)[:, :, None]
+    res = out * (1.0 - w1) + b1 * w1
+    res = res * (1.0 - w2) + b2 * w2
+    return np.ascontiguousarray(np.clip(res, 0.0, 1.0), dtype=np.float32)
+
+
 def apply_vignette(rgb: np.ndarray, strength: float = 0.0) -> np.ndarray:
     """Smooth radial studio vignette (negative darkens corners, positive lifts optical falloff)."""
     s = float(np.clip(strength, -1.0, 1.0))
@@ -456,6 +633,8 @@ def apply_vignette(rgb: np.ndarray, strength: float = 0.0) -> np.ndarray:
 def apply_polish(
     rgb: np.ndarray,
     *,
+    reference_rgb: np.ndarray | None = None,
+    depth_map: np.ndarray | None = None,
     sharpen_amount: float = 0.0,
     sharpen_radius: float = 1.1,
     deblur_mode: str = "off",
@@ -485,6 +664,15 @@ def apply_polish(
     split_highlight_sat: float = 0.0,
     vignette: float = 0.0,  # -1..1 radial studio vignette
     tone_curve: list[list[float]] | list[tuple[float, float]] | None = None,
+    hsl_adjust: list[float] | None = None,
+    color_match_profile: dict[str, Any] | None = None,
+    color_match_strength: float = 0.0,
+    freq_skin_smooth: float = 0.0,
+    freq_texture_guard: float = 0.0,
+    relight_strength: float = 0.0,
+    relight_x: float = 0.45,
+    relight_y: float = -0.45,
+    relight_warmth: float = 0.25,
     seed: int = 42,
 ) -> np.ndarray:
     out = rgb.astype(np.float32)
@@ -551,6 +739,34 @@ def apply_polish(
             luminance_only=luminance_only,
         )
         out, _ = apply_optical_sharpen(np.clip(out, 0.0, 1.0), s_opts)
+
+    # Frequency Separation (tone/skin smooth + original texture guard)
+    if freq_skin_smooth > 0.005 or freq_texture_guard > 0.005:
+        out = apply_frequency_separation(
+            np.clip(out, 0.0, 1.0),
+            reference=reference_rgb,
+            skin_smooth=freq_skin_smooth,
+            texture_guard=freq_texture_guard,
+        )
+
+    # Studio Directional Relighting
+    if relight_strength > 0.005:
+        out = apply_studio_relight(
+            np.clip(out, 0.0, 1.0),
+            depth_map=depth_map,
+            strength=relight_strength,
+            lx=relight_x,
+            ly=relight_y,
+            warmth=relight_warmth,
+        )
+
+    # Reference Color Match (CIE Lab Reinhard transfer)
+    if color_match_profile and color_match_strength > 0.005:
+        out = apply_color_match(np.clip(out, 0.0, 1.0), color_match_profile, strength=color_match_strength)
+
+    # 8-Band Selective HSL Mixer
+    if hsl_adjust and len(hsl_adjust) >= 24:
+        out = apply_hsl_mixer(np.clip(out, 0.0, 1.0), hsl_adjust)
 
     # Vibrance (boosts less-saturated colors more gently than saturation)
     if abs(vibrance) > 0.005:
