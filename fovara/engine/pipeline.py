@@ -11,13 +11,16 @@ import numpy as np
 from ..models_registry import MODEL_SPECS, is_model_installed
 from .blind_deblur import estimate_blur_profile
 from .colorize import colorize_image
+from .depth_map import compute_depth_map
 from .diagnostics import analyze_image
 from .face_restore import restore_faces
-from .generative import run_generative_imagesr
+from .generative import run_generative_imagesr, run_seedvr2_upscale
 from .inpaint import detect_dust_and_scratches, inpaint_lama
+from .relight import run_iclight_relight
 from .subject_mask import apply_background_studio, compute_subject_mask
 from .postprocess import (
     apply_color_lock,
+    apply_depth_bokeh,
     apply_detail_protect_mask,
     apply_polish,
     apply_pre_edits,
@@ -75,6 +78,7 @@ class PipelineOptions:
     ai_deblur: bool = False
     subject_mask_only: bool = False
     subject_feather: float = 8.0
+    cutout_model: str = "fast"  # "fast" (U2-Netp) | "pro" (BiRefNet Lite)
     bg_mode: str = "keep"  # "keep" | "remove" | "blur" | "solid" | "depth_bokeh"
     bg_blur_radius: float = 14.0
     bg_color: str = "#ffffff"
@@ -108,6 +112,7 @@ class PipelineOptions:
     relight_x: float = 0.45
     relight_y: float = -0.45
     relight_warmth: float = 0.25
+    relight_mode: str = "studio"  # "studio" | "iclight"
     bypass_stages: list[str] = field(default_factory=list)
     # Runtime
     tile_size: int | None = None
@@ -351,7 +356,7 @@ def run_pipeline(
 
     # 5. Primary super-resolution / enhancement pass
     req_scale = max(target_w / max(1, in_w), target_h / max(1, in_h))
-    skip_upscale = options.model_id == "none" or (req_scale <= 1.01 and options.model_id not in ("fine_detail", "fine_detail_flash"))
+    skip_upscale = options.model_id == "none" or (req_scale <= 1.01 and options.model_id not in ("fine_detail", "fine_detail_flash", "seedvr2_3b"))
     spec = MODEL_SPECS.get(options.model_id)
 
     if not skip_upscale:
@@ -362,6 +367,15 @@ def run_pipeline(
             work = run_generative_imagesr(
                 work,
                 options.model_id,
+                upscale_factor=gen_scale,
+                creativity=options.creativity,
+            )
+            timings["upscale"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        elif spec and spec.backend == "seedvr2":
+            _emit(progress_cb, 0.42, f"Restoring micro-detail ({spec.name})...")
+            gen_scale = 4 if req_scale > 2.2 else (2 if req_scale > 1.2 else 1)
+            work = run_seedvr2_upscale(
+                work,
                 upscale_factor=gen_scale,
                 creativity=options.creativity,
             )
@@ -466,17 +480,38 @@ def run_pipeline(
     need_subject_mask = options.subject_mask_only or (options.bg_mode in ("remove", "blur", "solid"))
     s_mask: np.ndarray | None = None
     if need_subject_mask:
-        if is_model_installed("subject_mask"):
-            _emit(progress_cb, 0.92, "Running U2-Netp background studio...")
-            s_mask = compute_subject_mask(work, feather_px=options.subject_feather)
+        want_pro = (options.cutout_model or "fast").lower() == "pro"
+        has_pro = is_model_installed("birefnet")
+        has_fast = is_model_installed("subject_mask")
+        if want_pro and has_pro:
+            _emit(progress_cb, 0.91, "Running BiRefNet hair-level cutout...")
+            s_mask = compute_subject_mask(work, feather_px=options.subject_feather, cutout_model="pro")
+            notes.append("BiRefNet Lite pro cutout applied")
+        elif has_fast:
+            _emit(progress_cb, 0.91, "Running U2-Netp background studio...")
+            s_mask = compute_subject_mask(work, feather_px=options.subject_feather, cutout_model="fast")
+            if want_pro:
+                notes.append("BiRefNet not installed — fell back to U2-Netp fast cutout")
         else:
-            notes.append("Skipped subject mask / background studio (u2netp not installed)")
+            notes.append("Skipped subject mask / background studio (no cutout model installed)")
 
-    pre_polish = work if (options.subject_mask_only and s_mask is not None) else None
     bypass = set(options.bypass_stages or [])
+    need_depth = options.bg_mode == "depth_bokeh" or (options.relight_strength > 0.005 and "relight" not in bypass)
+    depth_map: np.ndarray | None = None
+    if need_depth and is_model_installed("depth_anything"):
+        _emit(progress_cb, 0.92, "Estimating depth map (Depth Anything V2)...")
+        depth_map = compute_depth_map(work)
+
+    use_iclight = (
+        options.relight_mode == "iclight"
+        and options.relight_strength > 0.005
+        and "relight" not in bypass
+    )
+    pre_polish = work if (options.subject_mask_only and s_mask is not None) else None
     work = apply_polish(
         work,
         reference_rgb=baseline_rgb,
+        depth_map=depth_map,
         sharpen_amount=0.0 if "sharpen" in bypass else options.sharpen_amount,
         sharpen_radius=options.sharpen_radius,
         deblur_mode="off" if "sharpen" in bypass else eff_deblur_mode,
@@ -511,17 +546,44 @@ def run_pipeline(
         color_match_strength=0.0 if "color_match" in bypass else options.color_match_strength,
         freq_skin_smooth=0.0 if "freq" in bypass else options.freq_skin_smooth,
         freq_texture_guard=0.0 if "freq" in bypass else options.freq_texture_guard,
-        relight_strength=0.0 if "relight" in bypass else options.relight_strength,
+        relight_strength=0.0 if ("relight" in bypass or use_iclight) else options.relight_strength,
         relight_x=options.relight_x,
         relight_y=options.relight_y,
         relight_warmth=options.relight_warmth,
     )
+    if use_iclight:
+        _emit(progress_cb, 0.95, "Applying neural IC-Light relighting...")
+        work, used_neural = run_iclight_relight(
+            work,
+            lx=options.relight_x,
+            ly=options.relight_y,
+            warmth=options.relight_warmth,
+            strength=options.relight_strength,
+            mask=s_mask,
+            depth_map=depth_map,
+        )
+        if used_neural:
+            notes.append("Neural IC-Light relighting applied (frequency-preserved)")
+        else:
+            notes.append("IC-Light weights/SD1.5 not ready — used 3D Depth-Normal Studio Relight")
     if options.subject_mask_only and pre_polish is not None and s_mask is not None:
         sm3 = s_mask[:, :, None]
         work = np.ascontiguousarray(np.clip(pre_polish * (1.0 - sm3) + work * sm3, 0.0, 1.0), dtype=np.float32)
         notes.append(f"Subject-only mask applied ({float(np.mean(s_mask > 0.5) * 100.0):.0f}% foreground)")
 
-    if options.bg_mode and options.bg_mode != "keep" and s_mask is not None:
+    if options.bg_mode == "depth_bokeh":
+        if depth_map is not None:
+            _emit(progress_cb, 0.96, "Rendering optical depth bokeh...")
+            work = apply_depth_bokeh(
+                work,
+                depth_map,
+                focus_depth=options.depth_focus,
+                aperture=options.depth_aperture,
+            )
+            notes.append("Depth Anything V2 optical bokeh applied")
+        else:
+            notes.append("Skipped Depth Bokeh (depth_anything not installed)")
+    elif options.bg_mode and options.bg_mode != "keep" and s_mask is not None:
         _emit(progress_cb, 0.96, "Applying studio background...")
         work, work_alpha = apply_background_studio(
             work,

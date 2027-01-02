@@ -53,6 +53,7 @@ interface ViewportCanvasProps {
   onStraightenChange: (d: number) => void;
   onAutoLevel?: () => void;
   onAutoScratchMask: () => Promise<string | null>;
+  onSamClick?: (rx: number, ry: number) => Promise<{ maskCanvas: HTMLCanvasElement; iou: number } | null>;
   onPickWhiteBalance?: (temperature: number, tint: number) => void;
   onPickFocusPoint?: (rx: number, ry: number) => void;
   edgeMode?: boolean;
@@ -98,6 +99,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onStraightenChange,
   onAutoLevel,
   onAutoScratchMask,
+  onSamClick,
   onPickWhiteBalance,
   onPickFocusPoint,
   edgeMode,
@@ -114,8 +116,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [spacePeek, setSpacePeek] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
   const [eraser, setEraser] = useState(false);
-  const [magicSelect, setMagicSelect] = useState(false);
+  const [maskTool, setMaskTool] = useState<"brush" | "magic" | "sam">("brush");
   const [magicTolerance, setMagicTolerance] = useState(28);
+  const [samBusy, setSamBusy] = useState(false);
   const [focusReticle, setFocusReticle] = useState<{ rx: number; ry: number } | null>(null);
   const [cursorStage, setCursorStage] = useState<{ x: number; y: number; rx: number; ry: number } | null>(null);
   const [pixelInfo, setPixelInfo] = useState<{ x: number; y: number; r: number; g: number; b: number; hex: string; lstar: number } | null>(null);
@@ -508,6 +511,45 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
   };
 
+  const samSelectAtEvent = async (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const cv = toolMode === "paint_inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
+    if (!cv || !onSamClick || samBusy) return;
+    const rect = cv.getBoundingClientRect();
+    const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    setSamBusy(true);
+    try {
+      const res = await onSamClick(rx, ry);
+      if (!res) return;
+      const mc = res.maskCanvas;
+      const mCtx = mc.getContext("2d");
+      if (!mCtx) return;
+      const id = mCtx.getImageData(0, 0, mc.width, mc.height);
+      const col: [number, number, number] = toolMode === "paint_inpaint" ? [235, 92, 92] : [74, 168, 232];
+      for (let i = 0; i < id.data.length; i += 4) {
+        if (id.data[i] > 127 || id.data[i + 3] > 127) {
+          id.data[i] = col[0];
+          id.data[i + 1] = col[1];
+          id.data[i + 2] = col[2];
+          id.data[i + 3] = 255;
+        } else {
+          id.data[i + 3] = 0;
+        }
+      }
+      mCtx.putImageData(id, 0, 0);
+      const ctx = cv.getContext("2d");
+      if (ctx) {
+        ctx.save();
+        ctx.globalCompositeOperation = eraser ? "destination-out" : "source-over";
+        ctx.drawImage(mc, 0, 0, cv.width, cv.height);
+        ctx.restore();
+        onMaskChanged();
+      }
+    } finally {
+      setSamBusy(false);
+    }
+  };
+
   const clearActiveMask = () => {
     const cv = toolMode === "paint_inpaint" ? inpaintCanvasRef.current : protectCanvasRef.current;
     if (!cv) return;
@@ -646,14 +688,37 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           <div className="canvas-toolbar-group">
             {(toolMode === "paint_inpaint" || toolMode === "paint_protect") && (
               <>
-                <button
-                  className={`tool-btn ${magicSelect ? "active" : ""}`}
-                  onClick={() => setMagicSelect((v) => !v)}
-                  title={t(lang, "tipMagicSelect")}
-                >
-                  <Wand2 size={13} /> {t(lang, "magicSelect")}
-                </button>
-                {magicSelect ? (
+                <div className="segmented" style={{ height: 26 }}>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${maskTool === "brush" ? "active" : ""}`}
+                    style={{ fontSize: 11, padding: "0 7px", height: "100%" }}
+                    onClick={() => setMaskTool("brush")}
+                  >
+                    {t(lang, "maskBrush")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${maskTool === "magic" ? "active" : ""}`}
+                    style={{ fontSize: 11, padding: "0 7px", height: "100%" }}
+                    onClick={() => setMaskTool("magic")}
+                    title={t(lang, "tipMagicSelect")}
+                  >
+                    {t(lang, "magicSelect")}
+                  </button>
+                  {onSamClick && (
+                    <button
+                      type="button"
+                      className={`segmented-btn ${maskTool === "sam" ? "active" : ""}`}
+                      style={{ fontSize: 11, padding: "0 7px", height: "100%" }}
+                      onClick={() => setMaskTool("sam")}
+                      title={t(lang, "tipSamSelect")}
+                    >
+                      {samBusy ? t(lang, "samBusy") : t(lang, "maskSam")}
+                    </button>
+                  )}
+                </div>
+                {maskTool === "magic" && (
                   <>
                     <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{t(lang, "tolerance")}</span>
                     <input
@@ -666,7 +731,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                       onChange={(e) => setMagicTolerance(Number(e.target.value))}
                     />
                   </>
-                ) : (
+                )}
+                {maskTool === "brush" && (
                   <>
                     <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "brushSize")}</span>
                     <input
@@ -999,7 +1065,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 onMouseDown={(e) => {
                   if (toolMode !== "paint_inpaint") return;
                   e.stopPropagation();
-                  if (magicSelect) {
+                  if (maskTool === "sam") {
+                    void samSelectAtEvent(e);
+                  } else if (maskTool === "magic") {
                     magicSelectAtEvent(e);
                   } else {
                     isDrawing.current = true;
@@ -1007,7 +1075,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   }
                 }}
                 onMouseMove={(e) => {
-                  if (toolMode === "paint_inpaint" && !magicSelect && isDrawing.current) {
+                  if (toolMode === "paint_inpaint" && maskTool === "brush" && isDrawing.current) {
                     e.stopPropagation();
                     paintAtEvent(e);
                   }
@@ -1025,7 +1093,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 onMouseDown={(e) => {
                   if (toolMode !== "paint_protect") return;
                   e.stopPropagation();
-                  if (magicSelect) {
+                  if (maskTool === "sam") {
+                    void samSelectAtEvent(e);
+                  } else if (maskTool === "magic") {
                     magicSelectAtEvent(e);
                   } else {
                     isDrawing.current = true;
@@ -1033,7 +1103,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   }
                 }}
                 onMouseMove={(e) => {
-                  if (toolMode === "paint_protect" && !magicSelect && isDrawing.current) {
+                  if (toolMode === "paint_protect" && maskTool === "brush" && isDrawing.current) {
                     e.stopPropagation();
                     paintAtEvent(e);
                   }

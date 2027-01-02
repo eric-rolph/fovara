@@ -17,6 +17,7 @@ import {
   runEdgeBatchZip,
   runEdgeEnhance,
   runEdgeOpticalPreview,
+  runEdgeSamClickMask,
   saveEdgePreset,
   uploadEdgeImage,
 } from "./edge/webgpuEngine";
@@ -378,6 +379,49 @@ export const api = {
   },
   runEdgeOpticalPreview: (imageId: string, options: PipelineOptions, preferredSourceUrl?: string | null): Promise<string | null> =>
     runEdgeOpticalPreview(imageId, options, preferredSourceUrl),
+  runSamPointSelect: async (
+    imageId: string,
+    rx: number,
+    ry: number,
+    onProgress?: (frac: number, msg: string) => void
+  ): Promise<{ maskCanvas: HTMLCanvasElement; iou: number }> => {
+    if (edgeMode) return runEdgeSamClickMask(imageId, rx, ry, onProgress);
+    const res = await jsonFetch<{ mask_data_url: string; iou: number; width: number; height: number }>(
+      apiUrl(`/api/images/${encodeURIComponent(imageId)}/sam-select`),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rx, ry }),
+      }
+    );
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error("Failed to decode SAM mask"));
+      im.src = res.mask_data_url;
+    });
+    const cv = document.createElement("canvas");
+    cv.width = img.naturalWidth || res.width;
+    cv.height = img.naturalHeight || res.height;
+    cv.getContext("2d")!.drawImage(img, 0, 0);
+    return { maskCanvas: cv, iou: res.iou };
+  },
+  sampleDepthPoint: async (imageId: string, rx: number, ry: number): Promise<number | null> => {
+    if (edgeMode) return null;
+    try {
+      const res = await jsonFetch<{ depth: number }>(
+        apiUrl(`/api/images/${encodeURIComponent(imageId)}/depth-sample`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rx, ry }),
+        }
+      );
+      return res.depth;
+    } catch {
+      return null;
+    }
+  },
   estimateHorizonAngle: (imageId: string): Promise<number> => estimateHorizonAngle(imageId),
   runEdgeBatchZip: (
     imageIds: string[],

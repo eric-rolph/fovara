@@ -486,19 +486,50 @@ def apply_split_toning(
     return np.ascontiguousarray(np.clip(out + delta, 0.0, 1.0), dtype=np.float32)
 
 
+def _sym_mat_power(mat: np.ndarray, power: float, eig_floor: float = 1.0) -> np.ndarray:
+    """Compute symmetric matrix power M^power via stable eigendecomposition."""
+    sym = 0.5 * (mat + mat.T)
+    vals, vecs = np.linalg.eigh(sym)
+    vals = np.maximum(vals, eig_floor)
+    return (vecs * np.power(vals, power)) @ vecs.T
+
+
+def _compute_mkl_matrix_3x3(cov_src: np.ndarray, cov_ref: np.ndarray) -> np.ndarray:
+    """Compute Monge-Kantorovich Linear (MKL) optimal transport 3x3 matrix in CIE Lab."""
+    eps = 1.0
+    cs = 0.5 * (cov_src + cov_src.T) + np.eye(3, dtype=np.float64) * eps
+    cr = 0.5 * (cov_ref + cov_ref.T) + np.eye(3, dtype=np.float64) * eps
+    cs_sqrt = _sym_mat_power(cs, 0.5, eig_floor=0.25)
+    cs_inv_sqrt = _sym_mat_power(cs, -0.5, eig_floor=0.25)
+    mid = cs_sqrt @ cr @ cs_sqrt
+    mid_sqrt = _sym_mat_power(mid, 0.5, eig_floor=0.25)
+    t_mat = cs_inv_sqrt @ mid_sqrt @ cs_inv_sqrt
+    # Guard against extreme amplification on near-monochrome sources
+    t_mat = np.clip(t_mat, -2.2, 2.2)
+    return t_mat.astype(np.float32)
+
+
 def compute_lab_color_profile(rgb: np.ndarray, name: str = "Reference") -> dict[str, Any]:
-    """Compute a compact, serializable CIE Lab mean/std signature for reference color matching."""
+    """Compute a compact, serializable CIE Lab mean/std + 3x3 covariance signature for MKL color matching."""
     h, w = rgb.shape[:2]
     sc = min(1.0, 512.0 / max(1, max(h, w)))
     proxy = cv2.resize(rgb, (max(8, int(w * sc)), max(8, int(h * sc))), interpolation=cv2.INTER_AREA) if sc < 1.0 else rgb
     lab = cv2.cvtColor(np.clip(proxy, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2Lab)
-    mean = [round(float(lab[:, :, c].mean()), 3) for c in range(3)]
-    std = [round(float(max(1.0, lab[:, :, c].std())), 3) for c in range(3)]
-    return {"name": name, "mean": mean, "std": std}
+    flat = lab.reshape(-1, 3).astype(np.float64)
+    mean_v = flat.mean(axis=0)
+    std_v = np.maximum(1.0, flat.std(axis=0))
+    cov = np.cov(flat, rowvar=False) if flat.shape[0] > 1 else np.diag(std_v ** 2)
+    cov = 0.5 * (cov + cov.T) + np.eye(3, dtype=np.float64) * 1e-2
+    return {
+        "name": name,
+        "mean": [round(float(x), 3) for x in mean_v],
+        "std": [round(float(x), 3) for x in std_v],
+        "cov": [round(float(x), 4) for x in cov.reshape(-1)],
+    }
 
 
 def apply_color_match(rgb: np.ndarray, profile: dict[str, Any] | None, strength: float = 0.0) -> np.ndarray:
-    """Reinhard CIE Lab distribution transfer matching a target image to any reference photo profile."""
+    """Full 3x3 MKL covariance CIE Lab color transfer (with diagonal Reinhard fallback for legacy profiles)."""
     s = float(np.clip(strength, 0.0, 1.0))
     if not profile or s <= 0.005:
         return rgb
@@ -507,17 +538,33 @@ def apply_color_match(rgb: np.ndarray, profile: dict[str, Any] | None, strength:
     if not ref_mean or not ref_std or len(ref_mean) != 3 or len(ref_std) != 3:
         return rgb
     lab = cv2.cvtColor(np.clip(rgb, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2Lab)
-    out_lab = lab.copy()
-    for c in range(3):
-        mu_src = float(lab[:, :, c].mean())
-        sd_src = max(1.0, float(lab[:, :, c].std()))
-        mu_ref = float(ref_mean[c])
-        sd_ref = max(1.0, float(ref_std[c]))
-        ratio = float(np.clip(sd_ref / sd_src, 0.45, 2.2))
-        w_c = s * (0.78 if c == 0 else 1.0)
-        matched = (lab[:, :, c] - mu_src) * ratio + mu_ref
-        out_lab[:, :, c] = lab[:, :, c] * (1.0 - w_c) + matched * w_c
+    flat = lab.reshape(-1, 3).astype(np.float64)
+    mu_src = flat.mean(axis=0)
+    mu_ref = np.asarray(ref_mean, dtype=np.float64)
+
+    ref_cov_raw = profile.get("cov")
+    if ref_cov_raw and len(ref_cov_raw) == 9 and flat.shape[0] > 4:
+        cov_src = np.cov(flat, rowvar=False)
+        cov_ref = np.asarray(ref_cov_raw, dtype=np.float64).reshape(3, 3)
+        t_mat = _compute_mkl_matrix_3x3(cov_src, cov_ref).astype(np.float64)
+        matched = (flat - mu_src) @ t_mat.T + mu_ref
+        matched = matched.reshape(lab.shape).astype(np.float32)
+        out_lab = lab.copy()
+        out_lab[:, :, 0] = lab[:, :, 0] * (1.0 - s * 0.78) + matched[:, :, 0] * (s * 0.78)
+        out_lab[:, :, 1] = lab[:, :, 1] * (1.0 - s) + matched[:, :, 1] * s
+        out_lab[:, :, 2] = lab[:, :, 2] * (1.0 - s) + matched[:, :, 2] * s
+    else:
+        out_lab = lab.copy()
+        for c in range(3):
+            sd_src = max(1.0, float(lab[:, :, c].std()))
+            sd_ref = max(1.0, float(ref_std[c]))
+            ratio = float(np.clip(sd_ref / sd_src, 0.45, 2.2))
+            w_c = s * (0.78 if c == 0 else 1.0)
+            matched_c = (lab[:, :, c] - float(mu_src[c])) * ratio + float(mu_ref[c])
+            out_lab[:, :, c] = lab[:, :, c] * (1.0 - w_c) + matched_c * w_c
     out_lab[:, :, 0] = np.clip(out_lab[:, :, 0], 0.0, 100.0)
+    out_lab[:, :, 1] = np.clip(out_lab[:, :, 1], -127.0, 127.0)
+    out_lab[:, :, 2] = np.clip(out_lab[:, :, 2], -127.0, 127.0)
     out_rgb = cv2.cvtColor(out_lab, cv2.COLOR_Lab2RGB)
     return np.ascontiguousarray(np.clip(out_rgb, 0.0, 1.0), dtype=np.float32)
 

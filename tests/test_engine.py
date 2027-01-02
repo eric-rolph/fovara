@@ -850,3 +850,158 @@ def test_lens_distortion_and_vertical_keystone_geometry():
     # Geometry actually transforms pixel coordinates cleanly
     assert float(np.mean(np.abs(barrel - grid))) > 0.04
     assert float(np.mean(np.abs(keystone - grid))) > 0.04
+
+
+def test_mkl_3x3_color_match_transfers_covariance_and_fallback():
+    from fovara.engine.postprocess import apply_color_match, compute_lab_color_profile
+
+    rng = np.random.default_rng(123)
+    # Create two synthetic images with distinct cross-channel Lab correlations
+    src = np.clip(rng.uniform(0.15, 0.85, (96, 96, 3)).astype(np.float32), 0.0, 1.0)
+    ref = src.copy()
+    # Strong warm-bright / cool-dark correlation (L coupled with a and b)
+    t = np.linspace(0.15, 0.90, 96, dtype=np.float32)[None, :, None]
+    ref[:, :, 0] = np.clip(t[:, :, 0] * 1.05, 0.0, 1.0)
+    ref[:, :, 1] = np.clip(0.25 + 0.55 * t[:, :, 0], 0.0, 1.0)
+    ref[:, :, 2] = np.clip(0.85 - 0.70 * t[:, :, 0], 0.0, 1.0)
+
+    prof = compute_lab_color_profile(ref, name="correlated_ref")
+    assert "cov" in prof and len(prof["cov"]) == 9
+    matched_mkl = apply_color_match(src, prof, strength=1.0)
+    assert matched_mkl.shape == src.shape
+    assert np.isfinite(matched_mkl).all()
+
+    # Check covariance alignment beats untouched source
+    src_prof = compute_lab_color_profile(src, name="src")
+    out_prof = compute_lab_color_profile(matched_mkl, name="out")
+    ref_c = np.asarray(prof["cov"]).reshape(3, 3)
+    src_c = np.asarray(src_prof["cov"]).reshape(3, 3)
+    out_c = np.asarray(out_prof["cov"]).reshape(3, 3)
+    assert float(np.linalg.norm(out_c - ref_c)) < float(np.linalg.norm(src_c - ref_c))
+
+    # Backward-compatible diagonal fallback when 'cov' is missing
+    legacy_prof = {"name": "legacy", "mean": prof["mean"], "std": prof["std"]}
+    matched_legacy = apply_color_match(src, legacy_prof, strength=0.8)
+    assert matched_legacy.shape == src.shape
+    assert np.isfinite(matched_legacy).all()
+
+
+def test_depth_map_and_local_depth_bokeh_pipeline(monkeypatch):
+    import fovara.engine.depth_map as dm
+    from fovara.engine.postprocess import apply_depth_bokeh
+
+    scene = np.full((128, 128, 3), 0.15, dtype=np.float32)
+    # High-frequency checkerboard across full frame
+    for y in range(0, 128, 8):
+        for x in range(0, 128, 8):
+            if ((x // 8) + (y // 8)) % 2 == 0:
+                scene[y : y + 8, x : x + 8] = (0.9, 0.88, 0.84)
+
+    # Mock installed depth_anything session returning a crisp left=near (1.0), right=far (0.0) depth ramp
+    class _FakeInput:
+        name = "pixel_values"
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [_FakeInput()]
+
+        def run(self, _out, feed):
+            x = feed["pixel_values"]
+            assert x.shape == (1, 3, 392, 392)
+            ramp = np.tile(np.linspace(1.0, 0.0, 392, dtype=np.float32)[None, :], (392, 1))
+            return [ramp[None, :, :]]
+
+    monkeypatch.setattr(dm, "is_model_installed", lambda mid: mid == "depth_anything")
+    monkeypatch.setattr(dm, "_get_session", lambda: _FakeSess())
+    dm.clear_depth_cache()
+    depth = dm.compute_depth_map(scene, input_size=392, use_cache=False)
+    assert depth is not None and depth.shape == (128, 128)
+    assert depth.min() >= 0.0 and depth.max() <= 1.0
+    assert float(depth[:, :16].mean()) > float(depth[:, -16:].mean()) + 0.7
+
+    bokeh = apply_depth_bokeh(scene, depth, focus_depth=0.95, aperture=0.9)
+    # Near/in-focus left side stays much sharper than far/out-of-focus right side
+    lap_left = float(np.var(cv2.Laplacian(bokeh[:, :32, 0], cv2.CV_32F)))
+    lap_right = float(np.var(cv2.Laplacian(bokeh[:, -32:, 0], cv2.CV_32F)))
+    assert lap_left > lap_right * 2.0
+
+
+def test_birefnet_cutout_sigmoid_and_fallback(monkeypatch):
+    import fovara.engine.subject_mask as sm
+
+    # Verify raw logit sigmoid keeps all-negative background near 0.0 (not min-maxed to 1.0)
+    probs = sm._logits_to_prob_sigmoid(np.array([-14.0, -10.0, 0.0, 10.0], dtype=np.float32))
+    assert float(probs[0]) < 1e-4
+    assert float(probs[1]) < 1e-3
+    assert abs(float(probs[2]) - 0.5) < 1e-5
+    assert float(probs[3]) > 0.999
+
+    class _FakeIn:
+        name = "input_image"
+
+    class _FakeBiRefNet:
+        def get_inputs(self):
+            return [_FakeIn()]
+
+        def run(self, _out, feed):
+            assert feed["input_image"].shape == (1, 3, 1024, 1024)
+            logits = np.full((1, 1, 1024, 1024), -12.0, dtype=np.float32)
+            logits[0, 0, 384:640, 384:640] = 10.0
+            return [logits]
+
+    scene = np.full((256, 256, 3), 0.3, dtype=np.float32)
+    monkeypatch.setattr(sm, "is_model_installed", lambda mid: mid == "birefnet")
+    monkeypatch.setattr(sm, "_get_session", lambda mid="subject_mask": _FakeBiRefNet())
+    m = sm.compute_subject_mask(scene, feather_px=2.0, cutout_model="pro")
+    assert m.shape == (256, 256)
+    assert float(m[128, 128]) > 0.95
+    assert float(m[8, 8]) < 0.05
+
+
+def test_slimsam_preprocess_and_mask_decode():
+    from fovara.engine.sam_select import _prepare_sam_input, decode_sam_logits
+
+    # Wide 800x400 image should resize to 1024x512 and zero-pad bottom half
+    rgb = np.full((400, 800, 3), 0.5, dtype=np.float32)
+    tensor, rw, rh = _prepare_sam_input(rgb)
+    assert tensor.shape == (1, 3, 1024, 1024)
+    assert rw == 1024 and rh == 512
+    assert float(np.abs(tensor[:, :, rh:, :]).max()) == 0.0
+
+    # Mock decoder selecting highest IoU slot (slot 2) and cropping valid unpadded sub-rect
+    ious = np.array([[[0.25, 0.41, 0.91]]], dtype=np.float32)
+    masks = np.full((1, 1, 3, 256, 256), -10.0, dtype=np.float32)
+    # Mark center of valid region (y in 0..128, x in 0..256) positive ONLY in slot 2
+    masks[0, 0, 2, 32:96, 64:192] = 6.0
+    mask_u8, best_iou = decode_sam_logits(ious, masks, rw, rh, 800, 400)
+    assert abs(best_iou - 0.91) < 1e-4
+    assert mask_u8.shape == (400, 800)
+    assert int(mask_u8[200, 400]) == 255
+    assert int(mask_u8[10, 10]) == 0
+
+
+def test_seedvr2_and_iclight_registry_and_graceful_fallback():
+    from fovara.engine.generative import run_seedvr2_upscale
+    from fovara.engine.relight import build_iclight_gradient_map, run_iclight_relight
+    from fovara.models_registry import MODEL_SPECS
+
+    for mid in ("depth_anything", "birefnet", "sam_slimsam", "seedvr2_3b", "iclight_fc"):
+        assert mid in MODEL_SPECS, f"Missing model spec: {mid}"
+
+    # IC-Light gradient map is bright near light position and finite
+    gmap = build_iclight_gradient_map(96, 128, lx=0.75, ly=0.0, warmth=0.6)
+    assert gmap.shape == (96, 128, 3)
+    assert float(gmap[:, -16:, :].mean()) > float(gmap[:, :16, :].mean()) + 0.15
+
+    # IC-Light falls back cleanly to 3D Depth-Normal Studio Relight when weights aren't downloaded
+    img = np.full((64, 64, 3), 0.45, dtype=np.float32)
+    relit, used_neural = run_iclight_relight(img, lx=0.6, ly=-0.4, warmth=0.4, strength=0.7)
+    assert relit.shape == img.shape
+    assert np.isfinite(relit).all()
+    if not is_model_installed("iclight_fc"):
+        assert used_neural is False
+
+    # SeedVR2 raises honest FileNotFoundError when weights aren't downloaded
+    if not is_model_installed("seedvr2_3b"):
+        with pytest.raises(FileNotFoundError, match="SeedVR2"):
+            run_seedvr2_upscale(img, upscale_factor=2, creativity=4)

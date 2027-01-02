@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import logging
 import shutil
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ from .engine.image_io import (
     encode_preview_jpeg,
     load_image,
     save_image,
+    save_layered_psd,
 )
 from .engine.inpaint import detect_dust_and_scratches
 from .engine.pipeline import PipelineOptions, run_pipeline
@@ -223,6 +226,11 @@ class AutoScratchRequest(BaseModel):
     straighten_deg: float = 0.0
     flip_h: bool = False
     flip_v: bool = False
+
+
+class PointSelectRequest(BaseModel):
+    rx: float = Field(..., ge=0.0, le=1.0)
+    ry: float = Field(..., ge=0.0, le=1.0)
 
 
 class DeviceSwitchRequest(BaseModel):
@@ -446,16 +454,16 @@ def api_auto_scratch_mask(image_id: str, req: AutoScratchRequest) -> dict[str, A
 
 
 @app.post("/api/images/{image_id}/subject-mask")
-def api_subject_mask(image_id: str, feather_px: float = 8.0) -> dict[str, Any]:
+def api_subject_mask(image_id: str, feather_px: float = 8.0, cutout_model: str = "fast") -> dict[str, Any]:
     from .engine.subject_mask import compute_subject_mask
 
     info = IMAGES.get(image_id)
     if not info:
         raise HTTPException(status_code=404, detail="Image not found")
-    if not is_model_installed("subject_mask"):
-        raise HTTPException(status_code=409, detail="subject_mask (U2-Netp) is not installed")
+    if not is_model_installed("subject_mask") and not is_model_installed("birefnet"):
+        raise HTTPException(status_code=409, detail="No cutout model (u2netp or birefnet) is installed")
     loaded = load_image(info["path"])
-    mask = compute_subject_mask(loaded.rgb, feather_px=feather_px)
+    mask = compute_subject_mask(loaded.rgb, feather_px=feather_px, cutout_model=cutout_model)
     coverage = float(np.mean(mask > 0.5) * 100.0)
     buf = io.BytesIO()
     Image.fromarray(np.clip(mask * 255.0, 0, 255).astype(np.uint8), mode="L").save(buf, format="PNG")
@@ -465,6 +473,49 @@ def api_subject_mask(image_id: str, feather_px: float = 8.0) -> dict[str, Any]:
         "coverage_pct": round(coverage, 1),
         "width": int(mask.shape[1]),
         "height": int(mask.shape[0]),
+    }
+
+
+@app.post("/api/images/{image_id}/depth-sample")
+def api_depth_sample(image_id: str, req: PointSelectRequest) -> dict[str, Any]:
+    from .engine.depth_map import compute_depth_map
+
+    info = IMAGES.get(image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if not is_model_installed("depth_anything"):
+        raise HTTPException(status_code=409, detail="depth_anything ONNX model is not installed")
+    loaded = load_image(info["path"])
+    depth_map = compute_depth_map(loaded.rgb)
+    if depth_map is None:
+        raise HTTPException(status_code=409, detail="depth_anything ONNX model is not installed")
+    h, w = depth_map.shape[:2]
+    sx = max(0, min(w - 1, int(req.rx * w)))
+    sy = max(0, min(h - 1, int(req.ry * h)))
+    return {"depth": round(float(depth_map[sy, sx]), 4), "width": int(w), "height": int(h)}
+
+
+@app.post("/api/images/{image_id}/sam-select")
+def api_sam_select(image_id: str, req: PointSelectRequest) -> dict[str, Any]:
+    from .engine.sam_select import compute_sam_point_mask
+
+    info = IMAGES.get(image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if not is_model_installed("sam_slimsam"):
+        raise HTTPException(status_code=409, detail="sam_slimsam (SlimSAM-77) is not installed")
+    loaded = load_image(info["path"])
+    mask_u8, iou = compute_sam_point_mask(loaded.rgb, req.rx, req.ry, image_key=image_id)
+    coverage = float(np.mean(mask_u8 > 127) * 100.0)
+    buf = io.BytesIO()
+    Image.fromarray(mask_u8, mode="L").save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {
+        "mask_data_url": f"data:image/png;base64,{b64}",
+        "iou": round(float(iou), 4),
+        "coverage_pct": round(coverage, 1),
+        "width": int(mask_u8.shape[1]),
+        "height": int(mask_u8.shape[0]),
     }
 
 
@@ -527,6 +578,7 @@ def api_enhance(req: EnhanceRequest) -> dict[str, Any]:
             "model_id": opts.model_id,
             "scale_factor": opts.scale_factor,
             "output_size": list(res.output_size),
+            "options": asdict(opts),
         }
         return {
             "image_id": req.image_id,
@@ -665,6 +717,7 @@ def api_batch(req: BatchRequest) -> dict[str, Any]:
                 icc_profile=loaded.icc_profile,
                 preserve_exif=req.preserve_exif,
                 preserve_mtime=loaded.original_mtime if req.preserve_mtime else None,
+                recipe_json=json.dumps(asdict(opts)),
             )
             outputs.append(
                 {
@@ -753,17 +806,29 @@ def api_job_export(job_id: str, req: ExportRequest):
     loaded = load_image(art["result_path"])
     out_dir = Path(req.output_dir).expanduser().resolve() if req.output_dir else get_outputs_dir()
     stem = Path(req.filename).stem if req.filename else f"{Path(art['orig_name']).stem}_{art['model_id'].replace(':', '_')}"
-    saved = save_image(
-        loaded.rgb,
-        out_dir / stem,
-        alpha=loaded.alpha,
-        fmt=req.fmt,
-        quality=req.quality,
-        exif_bytes=art["rgb_exif"],
-        icc_profile=art["icc_profile"],
-        preserve_exif=req.preserve_exif,
-        preserve_mtime=art["orig_mtime"] if req.preserve_mtime else None,
-    )
+    recipe_str = json.dumps(art["options"]) if art.get("options") else None
+    if req.fmt.lower().lstrip(".") == "psd" and art.get("baseline_path") and Path(art["baseline_path"]).is_file():
+        base_loaded = load_image(art["baseline_path"])
+        saved = save_layered_psd(
+            [
+                ("Original / Background", base_loaded.rgb, base_loaded.alpha),
+                ("Enhanced (Fovara)", loaded.rgb, loaded.alpha),
+            ],
+            out_dir / stem,
+        )
+    else:
+        saved = save_image(
+            loaded.rgb,
+            out_dir / stem,
+            alpha=loaded.alpha,
+            fmt=req.fmt,
+            quality=req.quality,
+            exif_bytes=art["rgb_exif"],
+            icc_profile=art["icc_profile"],
+            preserve_exif=req.preserve_exif,
+            preserve_mtime=art["orig_mtime"] if req.preserve_mtime else None,
+            recipe_json=recipe_str,
+        )
     if req.output_dir:
         return {"saved_path": str(saved), "filename": saved.name}
     return FileResponse(saved, filename=saved.name, headers={"X-Saved-Path": str(saved)})

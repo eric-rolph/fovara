@@ -176,6 +176,39 @@ def test_api_end_to_end():
         assert v3j["status"] == "done", v3j
         assert any("Background Studio" in n for n in v3j["result"]["notes"])
 
+        # Fovara 7.0 Local PNG export embeds fovara_recipe JSON & PSD export creates 2 layers
+        import io as _io
+        import json as _json
+        from PIL import Image as _Image
+
+        exp_png = client.post(
+            f"/api/jobs/{v3id}/export",
+            json={"fmt": "png", "quality": 95, "preserve_exif": False, "preserve_mtime": False},
+        )
+        assert exp_png.status_code == 200
+        with _Image.open(_io.BytesIO(exp_png.content)) as im:
+            raw_recipe = im.info.get("fovara_recipe")
+            assert raw_recipe is not None, "Local PNG export missing fovara_recipe tEXt chunk"
+            recipe = _json.loads(raw_recipe)
+            assert recipe["bg_mode"] == "blur"
+            assert recipe["vignette"] == -0.3
+
+        exp_psd = client.post(
+            f"/api/jobs/{v3id}/export",
+            json={"fmt": "psd", "quality": 95, "preserve_exif": False, "preserve_mtime": False},
+        )
+        assert exp_psd.status_code == 200
+        psd_bytes = exp_psd.content
+        assert psd_bytes[:4] == b"8BPS"
+        assert b"Original / Background" in psd_bytes
+        assert b"Enhanced (Fovara)" in psd_bytes
+
+        # New endpoints respond cleanly (409 when optional ONNX weights aren't downloaded, 200 if installed)
+        r_ds = client.post(f"/api/images/{samples[0]['id']}/depth-sample", json={"rx": 0.5, "ry": 0.5})
+        assert r_ds.status_code in (200, 409)
+        r_sam = client.post(f"/api/images/{samples[0]['id']}/sam-select", json={"rx": 0.5, "ry": 0.5})
+        assert r_sam.status_code in (200, 409)
+
 
 def test_cli_commands(tmp_path: Path):
     py = sys.executable

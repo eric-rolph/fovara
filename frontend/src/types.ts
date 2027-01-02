@@ -187,6 +187,8 @@ export interface PipelineOptions {
   relight_x: number;
   relight_y: number;
   relight_warmth: number;
+  relight_mode: "studio" | "iclight";
+  cutout_model: "fast" | "pro";
   bypass_stages: string[];
 }
 
@@ -251,6 +253,7 @@ export interface ColorMatchProfile {
   name: string;
   mean: [number, number, number];
   std: [number, number, number];
+  cov?: number[]; // 9-float symmetric 3x3 CIE Lab covariance matrix for MKL transfer
 }
 
 export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect" | "eyedropper" | "refocus";
@@ -348,5 +351,7 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   relight_x: 0.45,
   relight_y: -0.45,
   relight_warmth: 0.25,
+  relight_mode: "studio",
+  cutout_model: "fast",
   bypass_stages: [],
 };

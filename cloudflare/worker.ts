@@ -38,6 +38,18 @@ const EDGE_MODEL_ALLOWLIST: Record<string, { url: string; contentType: string }>
     url: "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx",
     contentType: "application/octet-stream",
   },
+  birefnet: {
+    url: "https://huggingface.co/onnx-community/BiRefNet_lite/resolve/main/onnx/model_fp16.onnx",
+    contentType: "application/octet-stream",
+  },
+  sam_encoder: {
+    url: "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/main/onnx/vision_encoder_quantized.onnx",
+    contentType: "application/octet-stream",
+  },
+  sam_decoder: {
+    url: "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/main/onnx/prompt_encoder_mask_decoder_quantized.onnx",
+    contentType: "application/octet-stream",
+  },
 };
 
 const EDGE_SAMPLES = [

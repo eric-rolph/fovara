@@ -9,11 +9,14 @@ interface RelightOrbProps {
   lx: number;
   ly: number;
   warmth: number;
+  mode?: "studio" | "iclight";
+  edgeMode?: boolean;
   onChange: (patch: {
     relight_strength?: number;
     relight_x?: number;
     relight_y?: number;
     relight_warmth?: number;
+    relight_mode?: "studio" | "iclight";
   }) => void;
 }
 
@@ -23,6 +26,8 @@ export const RelightOrb: React.FC<RelightOrbProps> = ({
   lx,
   ly,
   warmth,
+  mode = "studio",
+  edgeMode = false,
   onChange,
 }) => {
   const orbRef = useRef<HTMLDivElement>(null);
@@ -57,6 +62,26 @@ export const RelightOrb: React.FC<RelightOrbProps> = ({
           <Sun size={12} color="var(--accent)" /> {t(lang, "relightStudio")}
         </span>
         <span className="field-value tabular">{Math.round(strength * 100)}%</span>
+      </div>
+      <div className="segmented" style={{ width: "100%", marginBottom: 8 }}>
+        <button
+          type="button"
+          className={`segmented-btn ${mode === "studio" ? "active" : ""}`}
+          style={{ flex: 1, fontSize: 10.5, padding: "3px 4px" }}
+          onClick={() => onChange({ relight_mode: "studio" })}
+        >
+          {t(lang, "relightModeStudio")}
+        </button>
+        <button
+          type="button"
+          className={`segmented-btn ${mode === "iclight" ? "active" : ""}`}
+          style={{ flex: 1, fontSize: 10.5, padding: "3px 4px" }}
+          disabled={edgeMode}
+          title={edgeMode ? t(lang, "iclightLocalHint") : t(lang, "relightModeIcLight")}
+          onClick={() => onChange({ relight_mode: "iclight" })}
+        >
+          {t(lang, "relightModeIcLight")}
+        </button>
       </div>
       <div className="relight-layout">
         <div

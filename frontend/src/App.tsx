@@ -182,7 +182,7 @@ export default function App() {
   const [showBridgePopover, setShowBridgePopover] = useState(false);
   const [bridgeInput, setBridgeInput] = useState<string>(() => getBridgeState().url);
   const [bridgeBusy, setBridgeBusy] = useState(false);
-  const [bridgeNoteKey, setBridgeNoteKey] = useState<{ key: "handedOffToLocal" | "autoToneApplied" | "syncedAll"; count?: number } | null>(null);
+  const [bridgeNoteKey, setBridgeNoteKey] = useState<{ key: "handedOffToLocal" | "autoToneApplied" | "syncedAll" | "matchedAllHero"; count?: number } | null>(null);
   const [undoStack, setUndoStack] = useState<PipelineOptions[]>([]);
   const [redoStack, setRedoStack] = useState<PipelineOptions[]>([]);
   const [displayScalePct, setDisplayScalePct] = useState<number>(100);
@@ -1085,6 +1085,35 @@ export default function App() {
     window.setTimeout(() => setBridgeNoteKey(null), 1800);
   };
 
+  const handleMatchAllToHero = () => {
+    if (!activeItem || items.length < 2) return;
+    const heroId = activeItem.record.id;
+    const heroSrc = getImageSrc(activeItem.record);
+    const heroName = activeItem.record.name.replace(/\.[^.]+$/, "");
+    const im = new Image();
+    im.crossOrigin = "anonymous";
+    im.onload = () => {
+      const prof = computeCanvasLabProfile(im, heroName);
+      setItems((prev) =>
+        prev.map((it) => {
+          if (it.record.id === heroId) return it;
+          const baseOpts = it.savedOptions ? { ...it.savedOptions } : { ...DEFAULT_OPTIONS };
+          return {
+            ...it,
+            savedOptions: {
+              ...baseOpts,
+              color_match_profile: prof,
+              color_match_strength: 0.72,
+            },
+          };
+        })
+      );
+      setBridgeNoteKey({ key: "matchedAllHero" });
+      window.setTimeout(() => setBridgeNoteKey(null), 2200);
+    };
+    im.src = heroSrc;
+  };
+
   const handleSelectQueueItem = (targetId: string) => {
     if (targetId === activeId) return;
     const curId = activeId;
@@ -1430,7 +1459,37 @@ export default function App() {
                   return;
                 }
               }
+              if (!edgeReady) {
+                void api.sampleDepthPoint(activeItem.record.id, rx, ry).then((d) => {
+                  if (d !== null) updateOpt("depth_focus", Math.round(d * 100) / 100);
+                  else updateOpt("depth_focus", Math.round((1 - ry) * 100) / 100);
+                });
+                return;
+              }
               updateOpt("depth_focus", Math.round((1 - ry) * 100) / 100);
+            }}
+            onSamClick={async (rx, ry) => {
+              if (!activeItem) return null;
+              try {
+                const res = await api.runSamPointSelect(activeItem.record.id, rx, ry, (frac, msg) => {
+                  setActiveJob({
+                    id: `sam_${Date.now()}`,
+                    kind: "enhance",
+                    status: "running",
+                    progress: frac,
+                    message: msg,
+                    error: null,
+                    result: {},
+                    meta: {},
+                  });
+                });
+                setActiveJob((prev) => (prev?.id.startsWith("sam_") ? null : prev));
+                return res;
+              } catch (err) {
+                setActiveJob((prev) => (prev?.id.startsWith("sam_") ? null : prev));
+                setErrorMsg(err instanceof Error ? err.message : String(err));
+                return null;
+              }
             }}
             onAutoScratchMask={async () => {
               if (!activeItem) return null;
@@ -1980,10 +2039,10 @@ export default function App() {
                 </div>
               )}
 
-              {currentModel?.backend === "kandinsky" && (
+              {(currentModel?.backend === "kandinsky" || currentModel?.backend === "seedvr2") && (
                 <div className="field">
                   <div className="field-label">
-                    <span>Creativity</span>
+                    <span>{currentModel?.backend === "seedvr2" ? "Realism ↔ Fidelity" : "Creativity"}</span>
                     <span className="field-value tabular">{options.creativity}/8</span>
                   </div>
                   <input
@@ -2396,6 +2455,31 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+                    {(options.subject_mask_only || options.bg_mode === "remove" || options.bg_mode === "blur" || options.bg_mode === "solid") && (
+                      <div style={{ marginTop: 8 }}>
+                        <div className="field-label" style={{ marginBottom: 4 }}>
+                          <span>{t(lang, "cutoutEngine")}</span>
+                        </div>
+                        <div className="segmented" style={{ width: "100%" }}>
+                          <button
+                            type="button"
+                            className={`segmented-btn ${(options.cutout_model ?? "fast") === "fast" ? "active" : ""}`}
+                            style={{ flex: 1, fontSize: 10.5, padding: "4px 4px" }}
+                            onClick={() => updateOpt("cutout_model", "fast")}
+                          >
+                            {t(lang, "cutoutFast")}
+                          </button>
+                          <button
+                            type="button"
+                            className={`segmented-btn ${options.cutout_model === "pro" ? "active" : ""}`}
+                            style={{ flex: 1, fontSize: 10.5, padding: "4px 4px" }}
+                            onClick={() => updateOpt("cutout_model", "pro")}
+                          >
+                            {t(lang, "cutoutPro")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {options.bg_mode === "depth_bokeh" && (
                       <div className="sub-control" style={{ marginTop: 6 }}>
                         <ResettableSlider
@@ -2780,6 +2864,8 @@ export default function App() {
                     lx={options.relight_x ?? 0.45}
                     ly={options.relight_y ?? -0.45}
                     warmth={options.relight_warmth ?? 0.25}
+                    mode={options.relight_mode ?? "studio"}
+                    edgeMode={edgeReady}
                     onChange={(patch) => commitOptions((prev) => ({ ...prev, ...patch }))}
                   />
                   <div className="colormatch-box">
@@ -3061,9 +3147,14 @@ export default function App() {
                 {edgeReady ? t(lang, "exportZip") : t(lang, "exportAll")}
               </button>
               {items.length >= 2 && (
-                <button className="link-btn" style={{ color: "var(--ink-secondary)" }} onClick={handleSyncAll}>
-                  {t(lang, "syncAll")}
-                </button>
+                <>
+                  <button className="link-btn" style={{ color: "var(--accent)" }} onClick={handleMatchAllToHero}>
+                    {t(lang, "matchAllHero")}
+                  </button>
+                  <button className="link-btn" style={{ color: "var(--ink-secondary)" }} onClick={handleSyncAll}>
+                    {t(lang, "syncAll")}
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -3127,6 +3218,7 @@ export default function App() {
                 list.push({ id: "auto-level", group: t(lang, "crop"), label: t(lang, "autoLevel"), run: () => void handleAutoLevel() });
               }
               if (items.length >= 2) {
+                list.push({ id: "match-all-hero", group: t(lang, "queue"), label: t(lang, "matchAllHero"), run: handleMatchAllToHero });
                 list.push({ id: "sync-all", group: t(lang, "queue"), label: t(lang, "syncAll"), run: handleSyncAll });
               }
               list.push({ id: "clip", group: t(lang, "histogram"), label: t(lang, "clippingOverlay"), shortcut: "J", run: () => setShowClipping((v) => !v) });

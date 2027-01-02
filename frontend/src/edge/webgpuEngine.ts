@@ -92,6 +92,19 @@ async function runOpticalBestBackend(
 
 const SUBJECT_MASK_CACHE = new Map<string, Float32Array>();
 const DEPTH_MAP_CACHE = new Map<string, Float32Array>();
+const SAM_EMBED_CACHE = new Map<
+  string,
+  {
+    emb: Float32Array;
+    embDims: readonly number[];
+    pos: Float32Array;
+    posDims: readonly number[];
+    resW: number;
+    resH: number;
+    origW: number;
+    origH: number;
+  }
+>();
 
 export function getCachedDepthMap(imageId: string): Float32Array | null {
   for (const [k, v] of DEPTH_MAP_CACHE.entries()) {
@@ -472,6 +485,59 @@ export const EDGE_MODELS: EdgeModelSpec[] = [
     fixedSize: 392,
     preferWasm: true,
     tileSize: 392,
+    overlap: 0,
+    hidden_in_picker: true,
+  },
+  {
+    id: "birefnet",
+    name: "BiRefNet Lite (Hair-Level Cutout)",
+    category: "restore",
+    scale: 1,
+    arch: "BiRefNet Lite (FP16 ONNX)",
+    description: "Commercial-grade 1024px matting model for wispy hair, glass, and fine fur cutouts.",
+    best_for: "Pro cutouts, portrait bokeh, and product isolation",
+    license: "MIT",
+    url: "/api/edge-model/birefnet",
+    approxBytes: 114_538_000,
+    padMultiple: 1,
+    fixedSize: 1024,
+    preferWasm: true,
+    tileSize: 1024,
+    overlap: 0,
+    hidden_in_picker: true,
+  },
+  {
+    id: "sam_encoder",
+    name: "SlimSAM-77 Encoder (AI Select)",
+    category: "restore",
+    scale: 1,
+    arch: "SlimSAM-77 (INT8 ONNX)",
+    description: "Fast 1-click semantic image encoder powering AI SAM mask selection in the browser.",
+    best_for: "1-click object protect or erase masking",
+    license: "Apache-2.0",
+    url: "/api/edge-model/sam_encoder",
+    approxBytes: 8_882_000,
+    padMultiple: 1,
+    fixedSize: 1024,
+    preferWasm: true,
+    tileSize: 1024,
+    overlap: 0,
+    hidden_in_picker: true,
+  },
+  {
+    id: "sam_decoder",
+    name: "SlimSAM-77 Decoder (AI Select)",
+    category: "restore",
+    scale: 1,
+    arch: "SlimSAM-77 (INT8 ONNX)",
+    description: "Sub-30ms point-prompt mask decoder paired with SlimSAM-77 encoder.",
+    best_for: "Instant click-to-select masks",
+    license: "Apache-2.0",
+    url: "/api/edge-model/sam_decoder",
+    approxBytes: 4_908_000,
+    padMultiple: 1,
+    preferWasm: true,
+    tileSize: 256,
     overlap: 0,
     hidden_in_picker: true,
   },
@@ -1500,10 +1566,13 @@ function makeHeatmapDataUrl(enhanced: HTMLCanvasElement, baseline: HTMLCanvasEle
 async function computeEdgeSubjectMask(
   srcCanvas: HTMLCanvasElement,
   featherPx: number,
-  onProgress?: (frac: number, msg: string) => void
+  onProgress?: (frac: number, msg: string) => void,
+  cutoutModel: "fast" | "pro" = "fast"
 ): Promise<Float32Array> {
-  const { session, ort } = await getSession("subject_mask", onProgress);
-  const sz = 320;
+  const isPro = cutoutModel === "pro";
+  const modelId = isPro ? "birefnet" : "subject_mask";
+  const sz = isPro ? 1024 : 320;
+  const { session, ort } = await getSession(modelId, onProgress);
   const off = document.createElement("canvas");
   off.width = sz;
   off.height = sz;
@@ -1523,19 +1592,24 @@ async function computeEdgeSubjectMask(
   const outMap = await session.run({ [session.inputNames[0]]: tensor });
   const pred = outMap[session.outputNames[0]].data as Float32Array;
   let mn = Infinity, mx = -Infinity;
-  for (let i = 0; i < pred.length; i++) {
-    if (pred[i] < mn) mn = pred[i];
-    if (pred[i] > mx) mx = pred[i];
+  if (!isPro) {
+    for (let i = 0; i < pred.length; i++) {
+      if (pred[i] < mn) mn = pred[i];
+      if (pred[i] > mx) mx = pred[i];
+    }
   }
   const rng = Math.max(1e-6, mx - mn);
-  // Render 320x320 mask into canvas and smoothly resize to target dimensions
+  // Render mask into canvas and smoothly resize to target dimensions
   const mCv = document.createElement("canvas");
   mCv.width = sz;
   mCv.height = sz;
   const mCtx = mCv.getContext("2d")!;
   const mImg = mCtx.createImageData(sz, sz);
   for (let i = 0; i < sz * sz; i++) {
-    const v = Math.round(Math.max(0, Math.min(1, (pred[i] - mn) / rng)) * 255);
+    const p01 = isPro
+      ? 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, pred[i])))) // BiRefNet raw logits -> sigmoid
+      : Math.max(0, Math.min(1, (pred[i] - mn) / rng));
+    const v = Math.round(p01 * 255);
     const o4 = i * 4;
     mImg.data[o4] = v;
     mImg.data[o4 + 1] = v;
@@ -1548,12 +1622,124 @@ async function computeEdgeSubjectMask(
   dst.width = srcCanvas.width;
   dst.height = srcCanvas.height;
   const dCtx = dst.getContext("2d")!;
-  if (featherPx > 0.5) dCtx.filter = `blur(${Math.max(0.5, featherPx * 0.45).toFixed(1)}px)`;
+  const fSig = isPro ? featherPx * 0.28 : featherPx * 0.45;
+  if (featherPx > 0.5) dCtx.filter = `blur(${Math.max(0.5, fSig).toFixed(1)}px)`;
   dCtx.drawImage(mCv, 0, 0, dst.width, dst.height);
   const res = dCtx.getImageData(0, 0, dst.width, dst.height).data;
   const mask = new Float32Array(dst.width * dst.height);
   for (let i = 0; i < mask.length; i++) mask[i] = res[i * 4] / 255;
   return mask;
+}
+
+export async function runEdgeSamClickMask(
+  imageId: string,
+  rx: number,
+  ry: number,
+  onProgress?: (frac: number, msg: string) => void
+): Promise<{ maskCanvas: HTMLCanvasElement; iou: number }> {
+  const entry = EDGE_IMAGES.get(imageId);
+  if (!entry) throw new Error("Image not found");
+  const samSize = 1024;
+  let cached = SAM_EMBED_CACHE.get(imageId);
+  const ort = await getOrt();
+
+  if (!cached) {
+    const img = await loadHtmlImage(entry.url);
+    const origW = img.naturalWidth;
+    const origH = img.naturalHeight;
+    const scale = samSize / Math.max(1, Math.max(origW, origH));
+    const resW = Math.max(1, Math.min(samSize, Math.round(origW * scale)));
+    const resH = Math.max(1, Math.min(samSize, Math.round(origH * scale)));
+    const off = document.createElement("canvas");
+    off.width = resW;
+    off.height = resH;
+    const oCtx = off.getContext("2d")!;
+    oCtx.drawImage(img, 0, 0, resW, resH);
+    const rgba = oCtx.getImageData(0, 0, resW, resH).data;
+    const chw = new Float32Array(3 * samSize * samSize);
+    const mean = [0.485, 0.456, 0.406];
+    const std = [0.229, 0.224, 0.225];
+    for (let y = 0; y < resH; y++) {
+      for (let x = 0; x < resW; x++) {
+        const si = (y * resW + x) * 4;
+        const di = y * samSize + x;
+        chw[di] = (rgba[si] / 255 - mean[0]) / std[0];
+        chw[samSize * samSize + di] = (rgba[si + 1] / 255 - mean[1]) / std[1];
+        chw[2 * samSize * samSize + di] = (rgba[si + 2] / 255 - mean[2]) / std[2];
+      }
+    }
+    const { session: enc } = await getSession("sam_encoder", onProgress);
+    onProgress?.(0.55, "Encoding image for SlimSAM...");
+    const encOut = await enc.run({
+      pixel_values: new ort.Tensor("float32", chw, [1, 3, samSize, samSize]),
+    });
+    const embT = encOut.image_embeddings;
+    const posT = encOut.image_positional_embeddings;
+    cached = {
+      emb: new Float32Array(embT.data as Float32Array),
+      embDims: [...embT.dims],
+      pos: new Float32Array(posT.data as Float32Array),
+      posDims: [...posT.dims],
+      resW,
+      resH,
+      origW,
+      origH,
+    };
+    SAM_EMBED_CACHE.set(imageId, cached);
+    if (SAM_EMBED_CACHE.size > 4) {
+      const oldest = SAM_EMBED_CACHE.keys().next().value;
+      if (oldest) SAM_EMBED_CACHE.delete(oldest);
+    }
+  }
+
+  const { session: dec } = await getSession("sam_decoder", onProgress);
+  const px = Math.max(0, Math.min(1, rx)) * cached.resW;
+  const py = Math.max(0, Math.min(1, ry)) * cached.resH;
+  const decOut = await dec.run({
+    input_points: new ort.Tensor("float32", new Float32Array([px, py]), [1, 1, 1, 2]),
+    input_labels: new ort.Tensor("int64", BigInt64Array.from([1n]), [1, 1, 1]),
+    image_embeddings: new ort.Tensor("float32", cached.emb, cached.embDims),
+    image_positional_embeddings: new ort.Tensor("float32", cached.pos, cached.posDims),
+  });
+  const iouArr = decOut.iou_scores.data as Float32Array;
+  let bestIdx = 0;
+  for (let i = 1; i < iouArr.length; i++) {
+    if (iouArr[i] > iouArr[bestIdx]) bestIdx = i;
+  }
+  const bestIou = iouArr[bestIdx] ?? 0;
+  const masksData = decOut.pred_masks.data as Float32Array;
+  const maskDims = decOut.pred_masks.dims;
+  const mh = maskDims[maskDims.length - 2] ?? 256;
+  const mw = maskDims[maskDims.length - 1] ?? 256;
+  const plane = mw * mh;
+  const offset = bestIdx * plane;
+  const cropW = Math.max(1, Math.min(mw, Math.round(cached.resW * (mw / samSize))));
+  const cropH = Math.max(1, Math.min(mh, Math.round(cached.resH * (mh / samSize))));
+
+  const mCv = document.createElement("canvas");
+  mCv.width = cropW;
+  mCv.height = cropH;
+  const mCtx = mCv.getContext("2d")!;
+  const mImg = mCtx.createImageData(cropW, cropH);
+  for (let y = 0; y < cropH; y++) {
+    for (let x = 0; x < cropW; x++) {
+      const logit = masksData[offset + y * mw + x];
+      const o4 = (y * cropW + x) * 4;
+      if (logit > 0) {
+        mImg.data[o4] = 255;
+        mImg.data[o4 + 1] = 255;
+        mImg.data[o4 + 2] = 255;
+        mImg.data[o4 + 3] = 255;
+      }
+    }
+  }
+  mCtx.putImageData(mImg, 0, 0);
+
+  const outCv = document.createElement("canvas");
+  outCv.width = cached.origW;
+  outCv.height = cached.origH;
+  outCv.getContext("2d")!.drawImage(mCv, 0, 0, cached.origW, cached.origH);
+  return { maskCanvas: outCv, iou: bestIou };
 }
 
 async function computeEdgeDepthMap(
@@ -2141,17 +2327,18 @@ export async function runEdgeEnhance(
 
   const needSubj = effOpts.subject_mask_only || effOpts.bg_mode === "remove" || effOpts.bg_mode === "blur" || effOpts.bg_mode === "solid";
   if (needSubj) {
-    const maskKey = `${imageId}|${enhCv.width}x${enhCv.height}|${Math.round(effOpts.subject_feather ?? 8)}`;
+    const cModel: "fast" | "pro" = effOpts.cutout_model === "pro" ? "pro" : "fast";
+    const maskKey = `${imageId}|${enhCv.width}x${enhCv.height}|${Math.round(effOpts.subject_feather ?? 8)}|${cModel}`;
     const cachedMask = SUBJECT_MASK_CACHE.get(maskKey);
     if (cachedMask) {
       subjectMask = cachedMask;
     } else {
-      onProgress?.(0.76, "Running U2-Netp background studio...");
-      subjectMask = await computeEdgeSubjectMask(enhCv, effOpts.subject_feather ?? 8, onProgress);
+      onProgress?.(0.76, cModel === "pro" ? "Running BiRefNet hair-level cutout..." : "Running U2-Netp background studio...");
+      subjectMask = await computeEdgeSubjectMask(enhCv, effOpts.subject_feather ?? 8, onProgress, cModel);
       SUBJECT_MASK_CACHE.set(maskKey, subjectMask);
     }
     if (effOpts.subject_mask_only) {
-      notes.push("Subject-only mask applied (bokeh protected)");
+      notes.push(cModel === "pro" ? "BiRefNet pro subject mask applied" : "Subject-only mask applied (bokeh protected)");
     }
   }
 
@@ -2367,6 +2554,8 @@ export async function runEdgeArena(
         relight_x: 0.45,
         relight_y: -0.45,
         relight_warmth: 0.25,
+        relight_mode: "studio",
+        cutout_model: "fast",
         bypass_stages: [],
         lens_distortion: 0,
         perspective_v: 0,
