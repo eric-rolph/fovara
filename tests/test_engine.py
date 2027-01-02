@@ -689,3 +689,56 @@ def test_background_studio_remove_blur_and_solid():
     assert abs(float(so_rgb[:12, :12, 0].mean()) - (0x10 / 255.0)) < 0.01
     assert abs(float(so_rgb[:12, :12, 2].mean()) - (0x30 / 255.0)) < 0.01
     assert float(np.abs(so_rgb[60:68, 60:68] - scene[60:68, 60:68]).max()) < 0.01
+
+
+def test_optical_denoise_reduces_noise_and_preserves_edges():
+    from fovara.engine.postprocess import apply_optical_denoise
+
+    clean = np.full((160, 160, 3), (0.28, 0.34, 0.42), dtype=np.float32)
+    clean[:, 80:, :] = (0.78, 0.68, 0.56)
+    clean[40:120, 20:60, :] = (0.72, 0.24, 0.22)
+
+    rng = np.random.default_rng(7)
+    noisy = np.clip(clean + rng.normal(0.0, 0.06, clean.shape).astype(np.float32), 0.0, 1.0)
+    denoised = apply_optical_denoise(noisy, denoise_luma=0.5, denoise_chroma=0.75)
+
+    assert denoised.shape == clean.shape
+    assert np.isfinite(denoised).all()
+    assert _psnr(denoised, clean) > _psnr(noisy, clean)
+
+    # Check chroma noise dropped strongly inside flat patch
+    noisy_chroma_var = float(np.var((noisy[10:35, 95:145, 0] - noisy[10:35, 95:145, 2])))
+    den_chroma_var = float(np.var((denoised[10:35, 95:145, 0] - denoised[10:35, 95:145, 2])))
+    assert den_chroma_var < noisy_chroma_var * 0.55, f"Expected chroma variance drop: {den_chroma_var:.5f} vs {noisy_chroma_var:.5f}"
+
+    # Sharp vertical step edge at x=80 stays crisp (>= 80% contrast retained)
+    clean_edge = abs(float(clean[10:35, 82:88].mean() - clean[10:35, 72:78].mean()))
+    den_edge = abs(float(denoised[10:35, 82:88].mean() - denoised[10:35, 72:78].mean()))
+    assert den_edge >= clean_edge * 0.80, f"Edge blurred too much: {den_edge:.3f} vs {clean_edge:.3f}"
+
+
+def test_split_toning_tints_shadows_and_highlights_independently():
+    from fovara.engine.postprocess import apply_split_toning
+
+    img = np.zeros((64, 256, 3), dtype=np.float32)
+    img[:, :40, :] = 0.0     # pure black anchor
+    img[:, 40:100, :] = 0.18 # shadows
+    img[:, 100:156, :] = 0.50 # midtones
+    img[:, 156:216, :] = 0.82 # highlights
+    img[:, 216:, :] = 1.0    # pure white anchor
+
+    toned = apply_split_toning(
+        img,
+        shadow_hue=215.0,
+        shadow_sat=0.7,
+        highlight_hue=38.0,
+        highlight_sat=0.7,
+    )
+    assert np.isfinite(toned).all()
+    # Shadows tinted cool blue (B > R)
+    assert float(toned[:, 50:90, 2].mean()) > float(toned[:, 50:90, 0].mean()) + 0.03
+    # Highlights tinted warm amber/red (R > B)
+    assert float(toned[:, 165:205, 0].mean()) > float(toned[:, 165:205, 2].mean()) + 0.03
+    # Pure black and pure white anchors remain untouched
+    assert float(np.abs(toned[:, :30, :]).max()) < 0.005
+    assert float(np.abs(toned[:, 225:, :] - 1.0).max()) < 0.005

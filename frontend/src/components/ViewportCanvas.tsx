@@ -12,6 +12,7 @@ import {
   Brush,
   Shield,
   MousePointer2,
+  Pipette,
   X,
 } from "lucide-react";
 import { getImageSrc, getThumbSrc, resolveApiUrl } from "../api";
@@ -52,6 +53,7 @@ interface ViewportCanvasProps {
   onStraightenChange: (d: number) => void;
   onAutoLevel?: () => void;
   onAutoScratchMask: () => Promise<string | null>;
+  onPickWhiteBalance?: (temperature: number, tint: number) => void;
   edgeMode?: boolean;
   inpaintCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   protectCanvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -95,6 +97,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onStraightenChange,
   onAutoLevel,
   onAutoScratchMask,
+  onPickWhiteBalance,
   edgeMode,
   inpaintCanvasRef,
   protectCanvasRef,
@@ -110,6 +113,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [brushSize, setBrushSize] = useState(28);
   const [eraser, setEraser] = useState(false);
   const [cursorStage, setCursorStage] = useState<{ x: number; y: number; rx: number; ry: number } | null>(null);
+  const [pixelInfo, setPixelInfo] = useState<{ x: number; y: number; r: number; g: number; b: number; hex: string; lstar: number } | null>(null);
   const [planeSize, setPlaneSize] = useState({ w: 800, h: 600 });
   const [busyScratch, setBusyScratch] = useState(false);
   const [cropAspect, setCropAspect] = useState<string>("free");
@@ -119,6 +123,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const isDrawing = useRef(false);
   const cropDrag = useRef<{ handle: CropHandle; startX: number; startY: number; orig: CropRect } | null>(null);
   const clipCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sampleCanvasRef = useRef<{ src: string; canvas: HTMLCanvasElement } | null>(null);
 
   // Recompute fitted display plane when image or container changes
   const computeFitSize = useCallback(() => {
@@ -195,6 +200,87 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const baselineSrc = result ? result.baseline_url : origSrc;
   const hasCompare = Boolean(result || livePreviewUrl);
   const effectiveView: ViewMode = spacePeek ? "original" : isRunning && livePreviewUrl ? "enhanced" : hasCompare ? viewMode : "original";
+  const inspectSrc = effectiveView === "original" ? origSrc : enhancedSrc;
+
+  // Cache lightweight sample canvas of active displayed image for live Pixel Inspector + Eyedropper WB
+  useEffect(() => {
+    if (!image || !inspectSrc) {
+      sampleCanvasRef.current = null;
+      return;
+    }
+    let alive = true;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (!alive) return;
+      const maxS = 1024;
+      const sc = Math.min(1, maxS / Math.max(1, Math.max(img.naturalWidth, img.naturalHeight)));
+      const cw = Math.max(1, Math.round(img.naturalWidth * sc));
+      const ch = Math.max(1, Math.round(img.naturalHeight * sc));
+      const cv = document.createElement("canvas");
+      cv.width = cw;
+      cv.height = ch;
+      cv.getContext("2d")?.drawImage(img, 0, 0, cw, ch);
+      sampleCanvasRef.current = { src: inspectSrc, canvas: cv };
+    };
+    img.src = inspectSrc;
+    return () => {
+      alive = false;
+    };
+  }, [image, inspectSrc]);
+
+  const sampleAtNormalized = (rx: number, ry: number) => {
+    const sc = sampleCanvasRef.current;
+    if (!sc || !image) return null;
+    const cv = sc.canvas;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return null;
+    const sx = Math.max(0, Math.min(cv.width - 1, Math.floor(rx * cv.width)));
+    const sy = Math.max(0, Math.min(cv.height - 1, Math.floor(ry * cv.height)));
+    const px = ctx.getImageData(sx, sy, 1, 1).data;
+    const r = px[0], g = px[1], b = px[2];
+    const hex = `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`.toUpperCase();
+    const toLin = (c: number) => {
+      const s = c / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const yLin = 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+    const lstar = Math.round(yLin > 0.008856 ? 116 * Math.cbrt(yLin) - 16 : 903.3 * yLin);
+    return {
+      x: Math.max(0, Math.min(image.width - 1, Math.round(rx * image.width))),
+      y: Math.max(0, Math.min(image.height - 1, Math.round(ry * image.height))),
+      r, g, b, hex, lstar,
+    };
+  };
+
+  const handleEyedropperClick = (e: React.MouseEvent) => {
+    if (toolMode !== "eyedropper" || !onPickWhiteBalance || !stageRef.current) return;
+    const sc = sampleCanvasRef.current;
+    const planeEl = stageRef.current.querySelector(".stage-plane") as HTMLElement | null;
+    if (!sc || !planeEl) return;
+    const r = planeEl.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+    const rx = (e.clientX - r.left) / Math.max(1, r.width);
+    const ry = (e.clientY - r.top) / Math.max(1, r.height);
+    const cv = sc.canvas;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const cx = Math.max(2, Math.min(cv.width - 3, Math.floor(rx * cv.width)));
+    const cy = Math.max(2, Math.min(cv.height - 3, Math.floor(ry * cv.height)));
+    const patch = ctx.getImageData(cx - 2, cy - 2, 5, 5).data;
+    let sr = 0, sg = 0, sb = 0, cnt = 0;
+    for (let i = 0; i < patch.length; i += 4) {
+      if (patch[i + 3] < 200) continue;
+      sr += patch[i]; sg += patch[i + 1]; sb += patch[i + 2]; cnt++;
+    }
+    if (cnt === 0) return;
+    const mr = sr / cnt / 255, mg = sg / cnt / 255, mb = sb / cnt / 255;
+    const avg = Math.max(0.05, (mr + mg + mb) / 3);
+    const temp = Math.round(Math.max(-1, Math.min(1, ((mb - mr) / avg) * 1.6)) * 50) / 50;
+    const tint = Math.round(Math.max(-1, Math.min(1, ((mg - 0.5 * (mr + mb)) / avg) * 1.6)) * 50) / 50;
+    onPickWhiteBalance(temp, tint);
+    onToolModeChange("inspect");
+  };
 
   // Draw highlight/shadow clipping overlay (J) on lightweight canvas
   useEffect(() => {
@@ -246,8 +332,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   };
 
   const handleStageMouseDown = (e: React.MouseEvent) => {
-    if (!image || toolMode !== "inspect") return;
-    if (e.button !== 0) return;
+    if (!image || e.button !== 0) return;
+    if (toolMode === "eyedropper") {
+      e.preventDefault();
+      handleEyedropperClick(e);
+      return;
+    }
+    if (toolMode !== "inspect") return;
     setIsDraggingPan(true);
     lastMouse.current = { x: e.clientX, y: e.clientY };
   };
@@ -293,19 +384,27 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       lastMouse.current = { x: e.clientX, y: e.clientY };
       setPan((p) => ({ x: p.x + dx, y: p.y + dy }));
     }
-    if (effectiveView === "loupe" && stageRef.current) {
+    if ((effectiveView === "loupe" || toolMode === "inspect" || toolMode === "eyedropper") && stageRef.current) {
       const stageRect = stageRef.current.getBoundingClientRect();
       const planeEl = stageRef.current.querySelector(".stage-plane") as HTMLElement | null;
       if (planeEl) {
         const r = planeEl.getBoundingClientRect();
+        const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
         const rx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
         const ry = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
-        setCursorStage({
-          x: e.clientX - stageRect.left,
-          y: e.clientY - stageRect.top,
-          rx,
-          ry,
-        });
+        if (effectiveView === "loupe") {
+          setCursorStage({
+            x: e.clientX - stageRect.left,
+            y: e.clientY - stageRect.top,
+            rx,
+            ry,
+          });
+        }
+        if (inside && (toolMode === "inspect" || toolMode === "eyedropper")) {
+          setPixelInfo(sampleAtNormalized(rx, ry));
+        } else {
+          setPixelInfo(null);
+        }
       }
     }
   };
@@ -459,6 +558,16 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             >
               <Shield size={14} /> {t(lang, "protectMask")}
             </button>
+            {onPickWhiteBalance && (
+              <button
+                className={`tool-btn ${toolMode === "eyedropper" ? "active" : ""}`}
+                onClick={() => onToolModeChange(toolMode === "eyedropper" ? "inspect" : "eyedropper")}
+                title={t(lang, "tipEyedropper")}
+                aria-label={t(lang, "eyedropper")}
+              >
+                <Pipette size={14} /> {t(lang, "eyedropper")}
+              </button>
+            )}
           </div>
 
           <div className="canvas-toolbar-group">
@@ -595,6 +704,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         onMouseLeave={() => {
           handleStageMouseUp();
           setCursorStage(null);
+          setPixelInfo(null);
         }}
         onDragOver={(e) => {
           e.preventDefault();
@@ -614,6 +724,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               <button className="primary-btn" style={{ maxWidth: 220, margin: "0 auto" }} onClick={onOpenFileDialog}>
                 {t(lang, "openImage")}
               </button>
+              <div className="paste-hint-pill">
+                <kbd className="shortcut-kbd">Ctrl+V</kbd>
+                <span>{t(lang, "pasteHint")}</span>
+              </div>
               {samples.length > 0 && (
                 <>
                   <div style={{ marginTop: 22, fontSize: 12, color: "var(--ink-muted)" }}>
@@ -890,6 +1004,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
             {/* Peek label */}
             {spacePeek && <span className="pane-label">{t(lang, "peekHoldSpace")}</span>}
+          </div>
+        )}
+
+        {/* Live Pixel Inspector HUD pill */}
+        {image && pixelInfo && (toolMode === "inspect" || toolMode === "eyedropper") && (
+          <div className="pixel-hud tabular" aria-live="off">
+            <span className="pixel-swatch" style={{ background: pixelInfo.hex }} />
+            <span>{pixelInfo.x},{pixelInfo.y}</span>
+            <span className="pixel-sep">·</span>
+            <span>RGB {pixelInfo.r},{pixelInfo.g},{pixelInfo.b}</span>
+            <span className="pixel-sep">·</span>
+            <span>{pixelInfo.hex}</span>
+            <span className="pixel-sep">·</span>
+            <span>L* {pixelInfo.lstar}</span>
           </div>
         )}
 

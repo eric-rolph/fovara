@@ -370,6 +370,75 @@ def apply_tone_curve(rgb: np.ndarray, points: list[list[float]] | list[tuple[flo
     return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
 
 
+def _hue_to_rgb(hue_deg: float) -> np.ndarray:
+    h = (float(hue_deg) % 360.0) / 60.0
+    c = 1.0
+    x = c * (1.0 - abs((h % 2.0) - 1.0))
+    if h < 1.0:
+        return np.array([c, x, 0.0], dtype=np.float32)
+    if h < 2.0:
+        return np.array([x, c, 0.0], dtype=np.float32)
+    if h < 3.0:
+        return np.array([0.0, c, x], dtype=np.float32)
+    if h < 4.0:
+        return np.array([0.0, x, c], dtype=np.float32)
+    if h < 5.0:
+        return np.array([x, 0.0, c], dtype=np.float32)
+    return np.array([c, 0.0, x], dtype=np.float32)
+
+
+def apply_optical_denoise(
+    rgb: np.ndarray,
+    denoise_luma: float = 0.0,
+    denoise_chroma: float = 0.0,
+) -> np.ndarray:
+    """Edge-preserving bilateral YCrCb denoising that removes color speckle and flat grain before sharpening."""
+    sl = float(np.clip(denoise_luma, 0.0, 1.0))
+    sc = float(np.clip(denoise_chroma, 0.0, 1.0))
+    if sl <= 0.005 and sc <= 0.005:
+        return rgb
+    ycc = cv2.cvtColor(np.clip(rgb, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2YCrCb)
+    if sc > 0.005:
+        sig_c = 0.04 + 0.22 * sc
+        cr_f = cv2.bilateralFilter(ycc[..., 1], d=5, sigmaColor=sig_c, sigmaSpace=2.5)
+        cb_f = cv2.bilateralFilter(ycc[..., 2], d=5, sigmaColor=sig_c, sigmaSpace=2.5)
+        ycc[..., 1] = ycc[..., 1] * (1.0 - sc) + cr_f * sc
+        ycc[..., 2] = ycc[..., 2] * (1.0 - sc) + cb_f * sc
+    if sl > 0.005:
+        sig_l = 0.02 + 0.10 * sl
+        y_f = cv2.bilateralFilter(ycc[..., 0], d=5, sigmaColor=sig_l, sigmaSpace=1.8)
+        w_l = sl * 0.85
+        ycc[..., 0] = ycc[..., 0] * (1.0 - w_l) + y_f * w_l
+    out = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_split_toning(
+    rgb: np.ndarray,
+    shadow_hue: float = 215.0,
+    shadow_sat: float = 0.0,
+    highlight_hue: float = 38.0,
+    highlight_sat: float = 0.0,
+) -> np.ndarray:
+    """3-way luminance-masked split toning that protects pure blacks and pure whites from clipping."""
+    ss = float(np.clip(shadow_sat, 0.0, 1.0))
+    hs = float(np.clip(highlight_sat, 0.0, 1.0))
+    if ss <= 0.005 and hs <= 0.005:
+        return rgb
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    lum = 0.2126 * out[..., 0:1] + 0.7152 * out[..., 1:2] + 0.0722 * out[..., 2:3]
+    delta = np.zeros_like(out)
+    if ss > 0.005:
+        sh_tint = (_hue_to_rgb(shadow_hue) - 0.5).reshape(1, 1, 3)
+        w_sh = np.power(np.clip(1.0 - lum, 0.0, 1.0), 1.8) * (1.0 - np.power(np.clip(1.0 - lum, 0.0, 1.0), 4.0))
+        delta += sh_tint * (0.26 * ss) * w_sh
+    if hs > 0.005:
+        hi_tint = (_hue_to_rgb(highlight_hue) - 0.5).reshape(1, 1, 3)
+        w_hi = np.power(np.clip(lum, 0.0, 1.0), 1.8) * (1.0 - np.power(np.clip(lum, 0.0, 1.0), 4.0))
+        delta += hi_tint * (0.26 * hs) * w_hi
+    return np.ascontiguousarray(np.clip(out + delta, 0.0, 1.0), dtype=np.float32)
+
+
 def apply_vignette(rgb: np.ndarray, strength: float = 0.0) -> np.ndarray:
     """Smooth radial studio vignette (negative darkens corners, positive lifts optical falloff)."""
     s = float(np.clip(strength, -1.0, 1.0))
@@ -403,16 +472,26 @@ def apply_polish(
     tint: float = 0.0,
     dehaze: float = 0.0,
     defringe: float = 0.0,
+    denoise_luma: float = 0.0,
+    denoise_chroma: float = 0.0,
     exposure: float = 0.0,  # -1..1 stops
     contrast: float = 0.0,  # -1..1
     shadows: float = 0.0,  # -1..1 smooth shadow recovery
     highlights: float = 0.0,  # -1..1 smooth highlight recovery
     vibrance: float = 0.0,  # -1..1
+    split_shadow_hue: float = 215.0,
+    split_shadow_sat: float = 0.0,
+    split_highlight_hue: float = 38.0,
+    split_highlight_sat: float = 0.0,
     vignette: float = 0.0,  # -1..1 radial studio vignette
     tone_curve: list[list[float]] | list[tuple[float, float]] | None = None,
     seed: int = 42,
 ) -> np.ndarray:
     out = rgb.astype(np.float32)
+
+    # 0. Edge-preserving YCrCb optical denoise (before sharpening so sensor noise is never amplified)
+    if denoise_luma > 0.005 or denoise_chroma > 0.005:
+        out = apply_optical_denoise(out, denoise_luma=denoise_luma, denoise_chroma=denoise_chroma)
 
     # 1. Optical chromatic aberration defringe (before sharpening so fringes don't get boosted)
     if defringe > 0.005:
@@ -486,6 +565,16 @@ def apply_polish(
     # Spline Tone Curve LUT
     if tone_curve and len(tone_curve) >= 2:
         out = apply_tone_curve(np.clip(out, 0.0, 1.0), tone_curve)
+
+    # 3-Way Luminance-Masked Split Toning
+    if split_shadow_sat > 0.005 or split_highlight_sat > 0.005:
+        out = apply_split_toning(
+            np.clip(out, 0.0, 1.0),
+            shadow_hue=split_shadow_hue,
+            shadow_sat=split_shadow_sat,
+            highlight_hue=split_highlight_hue,
+            highlight_sat=split_highlight_sat,
+        )
 
     # Smooth Radial Studio Vignette
     if abs(vignette) > 0.005:

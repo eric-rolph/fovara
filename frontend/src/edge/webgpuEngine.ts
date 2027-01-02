@@ -1,7 +1,7 @@
 import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
 import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
-import { buildToneCurveLut, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
+import { buildToneCurveLut, resizeCanvasLanczos, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
 import { buildZipBlob, type ZipEntry } from "./zipStore";
 import type {
   ArenaResult,
@@ -1115,6 +1115,14 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
   const recMicro = isColorUi ? (recScale === 1 ? 0.12 : 0.14) : useOptical1x ? 0.3 : 0;
   const recClarity = contentType === "text_ui" ? 0 : useOptical1x ? 0.15 : 0;
   const recHalo = contentType === "text_ui" ? 0.94 : useOptical1x ? 0.92 : 0.88;
+  const recDenoiseChroma =
+    (contentType === "photo" || contentType === "web_photo") && !isGrayscale && noiseSigma >= 5.5 && useOptical1x
+      ? Math.round(Math.max(0.2, Math.min(0.65, (noiseSigma - 4) / 14)) * 100) / 100
+      : 0;
+  const recDenoiseLuma =
+    (contentType === "photo" || contentType === "web_photo") && !isGrayscale && noiseSigma >= 5.5 && useOptical1x
+      ? Math.round(Math.max(0.1, Math.min(0.38, (noiseSigma - 5) / 22)) * 100) / 100
+      : 0;
 
   return {
     width: w,
@@ -1138,6 +1146,8 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
       scale_factor: recScale,
       dejpeg: false,
       denoise_strength: 0,
+      denoise_luma: recDenoiseLuma,
+      denoise_chroma: recDenoiseChroma,
       scunet_denoise: false,
       face_restore: false,
       inpaint_auto: false,
@@ -1153,6 +1163,8 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
       edge_masking: 0.015,
       halo_guard: recHalo,
       luminance_only: true,
+      split_shadow_sat: 0,
+      split_highlight_sat: 0,
     },
     reasons,
   };
@@ -1183,6 +1195,8 @@ export async function resolveEdgeAutoOptions(
     clarity: options.clarity <= 0.01 ? (rec.clarity ?? options.clarity) : options.clarity,
     halo_guard: rec.halo_guard ?? options.halo_guard,
     color_lock: rec.color_lock ?? options.color_lock,
+    denoise_luma: options.denoise_luma <= 0.005 ? (rec.denoise_luma ?? options.denoise_luma) : options.denoise_luma,
+    denoise_chroma: options.denoise_chroma <= 0.005 ? (rec.denoise_chroma ?? options.denoise_chroma) : options.denoise_chroma,
   };
   return { resolved, diag, autoUsed: true };
 }
@@ -1616,6 +1630,8 @@ async function applyPolishCanvasAsync(
 
   const { data: outBytes, meta } = await runOpticalBestBackend(d, w, h, {
     ...opts,
+    denoise_luma: 0,
+    denoise_chroma: 0,
     defringe: 0,
     temperature: 0,
     tint: 0,
@@ -1625,9 +1641,48 @@ async function applyPolishCanvasAsync(
     highlights: 0,
     contrast: 0,
     vibrance: 0,
+    split_shadow_sat: 0,
+    split_highlight_sat: 0,
     film_grain: 0,
   }, subjectMask);
   id.data.set(outBytes);
+
+  // CPU fallback for 3-way split toning
+  const shSat = Math.max(0, Math.min(1, opts.split_shadow_sat ?? 0));
+  const hiSat = Math.max(0, Math.min(1, opts.split_highlight_sat ?? 0));
+  if (shSat > 0.005 || hiSat > 0.005) {
+    const hueRgb = (deg: number): [number, number, number] => {
+      const h = (((deg % 360) + 360) % 360) / 60;
+      const x = 1 - Math.abs((h % 2) - 1);
+      if (h < 1) return [1, x, 0];
+      if (h < 2) return [x, 1, 0];
+      if (h < 3) return [0, 1, x];
+      if (h < 4) return [0, x, 1];
+      if (h < 5) return [x, 0, 1];
+      return [1, 0, x];
+    };
+    const [sr, sg, sb] = hueRgb(opts.split_shadow_hue ?? 215);
+    const [hr, hg, hb] = hueRgb(opts.split_highlight_hue ?? 38);
+    for (let i = 0; i < id.data.length; i += 4) {
+      if (id.data[i + 3] === 0) continue;
+      const r = id.data[i] / 255, g = id.data[i + 1] / 255, b = id.data[i + 2] / 255;
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      let dr = 0, dg = 0, db = 0;
+      if (shSat > 0.005) {
+        const invL = Math.max(0, Math.min(1, 1 - lum));
+        const wSh = Math.pow(invL, 1.8) * (1 - Math.pow(invL, 4)) * (0.26 * shSat);
+        dr += (sr - 0.5) * wSh; dg += (sg - 0.5) * wSh; db += (sb - 0.5) * wSh;
+      }
+      if (hiSat > 0.005) {
+        const lC = Math.max(0, Math.min(1, lum));
+        const wHi = Math.pow(lC, 1.8) * (1 - Math.pow(lC, 4)) * (0.26 * hiSat);
+        dr += (hr - 0.5) * wHi; dg += (hg - 0.5) * wHi; db += (hb - 0.5) * wHi;
+      }
+      id.data[i] = Math.round(Math.max(0, Math.min(1, r + dr)) * 255);
+      id.data[i + 1] = Math.round(Math.max(0, Math.min(1, g + dg)) * 255);
+      id.data[i + 2] = Math.round(Math.max(0, Math.min(1, b + db)) * 255);
+    }
+  }
 
   if (vibAmt !== 0) {
     for (let i = 0; i < id.data.length; i += 4) {
@@ -1899,13 +1954,8 @@ export async function runEdgeEnhance(
     targetH = Math.max(1, Math.round(targetH * cap));
   }
 
-  const baseCv = document.createElement("canvas");
-  baseCv.width = targetW;
-  baseCv.height = targetH;
+  const baseCv = await resizeCanvasLanczos(work, targetW, targetH);
   const bCtx = baseCv.getContext("2d")!;
-  bCtx.imageSmoothingEnabled = true;
-  bCtx.imageSmoothingQuality = "high";
-  bCtx.drawImage(work, 0, 0, targetW, targetH);
 
   // Merge Auto-Tone recipe if requested
   let effOpts = options;
@@ -1955,14 +2005,7 @@ export async function runEdgeEnhance(
     }
 
     if (enhCv.width !== targetW || enhCv.height !== targetH) {
-      const rCv = document.createElement("canvas");
-      rCv.width = targetW;
-      rCv.height = targetH;
-      const rCtx = rCv.getContext("2d")!;
-      rCtx.imageSmoothingEnabled = true;
-      rCtx.imageSmoothingQuality = "high";
-      rCtx.drawImage(enhCv, 0, 0, targetW, targetH);
-      enhCv = rCv;
+      enhCv = await resizeCanvasLanczos(enhCv, targetW, targetH);
     }
 
     // Restore original alpha channel cleanly after RGB neural passes
@@ -2175,6 +2218,12 @@ export async function runEdgeArena(
         tint: 0,
         dehaze: 0,
         defringe: 0,
+        denoise_luma: 0,
+        denoise_chroma: 0,
+        split_shadow_hue: 215,
+        split_shadow_sat: 0,
+        split_highlight_hue: 38,
+        split_highlight_sat: 0,
         auto_tone: false,
         bg_mode: "keep",
         bg_blur_radius: 14,

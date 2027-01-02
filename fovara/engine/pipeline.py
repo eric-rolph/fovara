@@ -81,12 +81,18 @@ class PipelineOptions:
     tint: float = 0.0
     dehaze: float = 0.0
     defringe: float = 0.0
+    denoise_luma: float = 0.0
+    denoise_chroma: float = 0.0
     auto_tone: bool = False
     exposure: float = 0.0
     contrast: float = 0.0
     shadows: float = 0.0
     highlights: float = 0.0
     vibrance: float = 0.0
+    split_shadow_hue: float = 215.0
+    split_shadow_sat: float = 0.0
+    split_highlight_hue: float = 38.0
+    split_highlight_sat: float = 0.0
     vignette: float = 0.0
     tone_curve: list[list[float]] | None = None
     # Runtime
@@ -148,6 +154,8 @@ def resolve_auto_options(
         scale_factor=resolved_scale,
         dejpeg=bool(options.dejpeg or rec.get("dejpeg", False)),
         denoise_strength=float(rec.get("denoise_strength", options.denoise_strength)),
+        denoise_luma=float(rec.get("denoise_luma", options.denoise_luma)) if options.denoise_luma <= 0.005 else options.denoise_luma,
+        denoise_chroma=float(rec.get("denoise_chroma", options.denoise_chroma)) if options.denoise_chroma <= 0.005 else options.denoise_chroma,
         scunet_denoise=bool(options.scunet_denoise or rec.get("scunet_denoise", False)),
         face_restore=bool(options.face_restore or rec.get("face_restore", False)),
         face_strength=float(rec.get("face_strength", options.face_strength)) if (options.face_restore or rec.get("face_restore")) else options.face_strength,
@@ -466,11 +474,17 @@ def run_pipeline(
         tint=options.tint,
         dehaze=options.dehaze,
         defringe=options.defringe,
+        denoise_luma=options.denoise_luma,
+        denoise_chroma=options.denoise_chroma,
         exposure=options.exposure,
         contrast=options.contrast,
         shadows=options.shadows,
         highlights=options.highlights,
         vibrance=options.vibrance,
+        split_shadow_hue=options.split_shadow_hue,
+        split_shadow_sat=options.split_shadow_sat,
+        split_highlight_hue=options.split_highlight_hue,
+        split_highlight_sat=options.split_highlight_sat,
         vignette=options.vignette,
         tone_curve=options.tone_curve,
     )

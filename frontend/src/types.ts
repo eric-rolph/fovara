@@ -160,12 +160,18 @@ export interface PipelineOptions {
   tint: number;
   dehaze: number;
   defringe: number;
+  denoise_luma: number;
+  denoise_chroma: number;
   auto_tone: boolean;
   exposure: number;
   contrast: number;
   shadows: number;
   highlights: number;
   vibrance: number;
+  split_shadow_hue: number;
+  split_shadow_sat: number;
+  split_highlight_hue: number;
+  split_highlight_sat: number;
   vignette: number;
   tone_curve: [number, number][] | null;
 }
@@ -227,7 +233,7 @@ export interface Preset {
 }
 
 export type ViewMode = "split" | "side_by_side" | "loupe" | "heatmap" | "enhanced" | "original";
-export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect";
+export type ToolMode = "inspect" | "crop" | "paint_inpaint" | "paint_protect" | "eyedropper";
 
 export interface LookSnapshot {
   id: string;
@@ -295,12 +301,18 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   tint: 0.0,
   dehaze: 0.0,
   defringe: 0.0,
+  denoise_luma: 0.0,
+  denoise_chroma: 0.0,
   auto_tone: false,
   exposure: 0.0,
   contrast: 0.0,
   shadows: 0.0,
   highlights: 0.0,
   vibrance: 0.0,
+  split_shadow_hue: 215,
+  split_shadow_sat: 0.0,
+  split_highlight_hue: 38,
+  split_highlight_sat: 0.0,
   vignette: 0.0,
   tone_curve: null,
 };

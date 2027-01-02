@@ -306,11 +306,19 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         rec_clarity = 0.15 if use_optical_1x else 0.0
         rec_halo = 0.94 if content_type == "text_ui" else (0.92 if use_optical_1x else 0.88)
 
+    rec_denoise_luma = 0.0
+    rec_denoise_chroma = 0.0
+    if content_type in ("photo", "web_photo") and (not is_gray) and noise_sigma >= 5.5 and (use_optical_1x or rec_model == "none"):
+        rec_denoise_chroma = round(float(np.clip((noise_sigma - 4.0) / 14.0, 0.2, 0.65)), 2)
+        rec_denoise_luma = round(float(np.clip((noise_sigma - 5.0) / 22.0, 0.1, 0.38)), 2)
+
     rec = {
         "model_id": rec_model,
         "scale_factor": rec_scale,
         "dejpeg": dejpeg,
         "denoise_strength": round(denoise_strength, 2),
+        "denoise_luma": rec_denoise_luma,
+        "denoise_chroma": rec_denoise_chroma,
         "scunet_denoise": scunet_denoise,
         "face_restore": face_restore,
         "face_strength": 0.72 if face_restore else 0.0,
@@ -329,6 +337,8 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         "edge_masking": 0.015,
         "halo_guard": rec_halo,
         "luminance_only": True,
+        "split_shadow_sat": 0.0,
+        "split_highlight_sat": 0.0,
     }
 
     auto_tone_recipe = estimate_auto_tone(proxy)

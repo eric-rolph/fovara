@@ -352,6 +352,198 @@ struct GradeUniform {
   grainAmp: f32,
   vignette: f32,
   useCurve: f32,
+  splitShHue: f32,
+  splitShSat: f32,
+  splitHiHue: f32,
+  splitHiSat: f32,
+}
+
+fn hueToRgb(hDeg: f32) -> vec3<f32> {
+  var h = hDeg % 360.0;
+  if (h < 0.0) { h += 360.0; }
+  let hp = h / 60.0;
+  let x = 1.0 - abs((hp % 2.0) - 1.0);
+  if (hp < 1.0) { return vec3<f32>(1.0, x, 0.0); }
+  if (hp < 2.0) { return vec3<f32>(x, 1.0, 0.0); }
+  if (hp < 3.0) { return vec3<f32>(0.0, 1.0, x); }
+  if (hp < 4.0) { return vec3<f32>(0.0, x, 1.0); }
+  if (hp < 5.0) { return vec3<f32>(x, 0.0, 1.0); }
+  return vec3<f32>(1.0, 0.0, x);
+}
+
+// 5x5 Edge-preserving YCbCr joint-bilateral optical denoise
+@group(0) @binding(0) var<uniform> bdP: Params;
+@group(0) @binding(1) var<storage, read> bdIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> bdOut: array<u32>;
+
+fn rgbToYCbCr(c: vec3<f32>) -> vec3<f32> {
+  let y = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+  return vec3<f32>(y, c.z - y, c.x - y);
+}
+
+fn yCbCrToRgb(ycc: vec3<f32>) -> vec3<f32> {
+  let r = ycc.x + ycc.z;
+  let b = ycc.x + ycc.y;
+  let g = ycc.x - (0.2126 / 0.7152) * ycc.z - (0.0722 / 0.7152) * ycc.y;
+  return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn unpackRgb(px: u32) -> vec3<f32> {
+  return vec3<f32>(f32(px & 0xffu), f32((px >> 8u) & 0xffu), f32((px >> 16u) & 0xffu)) / 255.0;
+}
+
+@compute @workgroup_size(16, 16)
+fn bilateralDenoise(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(bdP.w);
+  let h = i32(bdP.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px0 = bdIn[i];
+  let aByte = px0 & 0xff000000u;
+  if (aByte == 0u) {
+    bdOut[i] = px0;
+    return;
+  }
+  let sl = clamp(bdP.p0, 0.0, 1.0);
+  let sc = clamp(bdP.p1, 0.0, 1.0);
+  let c0 = rgbToYCbCr(unpackRgb(px0));
+  let sigY = 0.02 + 0.10 * sl;
+  let sigC = 0.04 + 0.22 * sc;
+  let invY = 1.0 / (2.0 * sigY * sigY);
+  let invC = 1.0 / (2.0 * sigC * sigC);
+  let invS = 1.0 / (2.0 * 2.0 * 2.0);
+  var sumY = 0.0; var wY = 0.0;
+  var sumCb = 0.0; var sumCr = 0.0; var wC = 0.0;
+  for (var dy = -2; dy <= 2; dy++) {
+    let yy = reflectIdx(y + dy, h);
+    let row = yy * w;
+    for (var dx = -2; dx <= 2; dx++) {
+      let xx = reflectIdx(x + dx, w);
+      let npx = bdIn[row + xx];
+      if ((npx & 0xff000000u) == 0u) { continue; }
+      let nc = rgbToYCbCr(unpackRgb(npx));
+      let d2 = f32(dx * dx + dy * dy);
+      let ws = exp(-d2 * invS);
+      let dyv = nc.x - c0.x;
+      if (sl > 0.005) {
+        let wy = ws * exp(-(dyv * dyv) * invY);
+        sumY += nc.x * wy;
+        wY += wy;
+      }
+      if (sc > 0.005) {
+        let dcb = nc.y - c0.y;
+        let dcr = nc.z - c0.z;
+        let wc = ws * exp(-((dyv * dyv) * 0.6 + dcb * dcb + dcr * dcr) * invC);
+        sumCb += nc.y * wc;
+        sumCr += nc.z * wc;
+        wC += wc;
+      }
+    }
+  }
+  var yOut = c0.x;
+  var cbOut = c0.y;
+  var crOut = c0.z;
+  if (sl > 0.005 && wY > 1e-5) {
+    yOut = mix(c0.x, sumY / wY, sl * 0.85);
+  }
+  if (sc > 0.005 && wC > 1e-5) {
+    cbOut = mix(c0.y, sumCb / wC, sc);
+    crOut = mix(c0.z, sumCr / wC, sc);
+  }
+  let rgb = yCbCrToRgb(vec3<f32>(yOut, cbOut, crOut));
+  let rb = u32(round(rgb.x * 255.0));
+  let gb = u32(round(rgb.y * 255.0));
+  let bb = u32(round(rgb.z * 255.0));
+  bdOut[i] = aByte | (bb << 16u) | (gb << 8u) | rb;
+}
+
+// Separable 6-tap Lanczos-3 resampler (crisp upscale & alias-free downscale)
+struct ResizeParams {
+  srcW: u32,
+  srcH: u32,
+  dstW: u32,
+  dstH: u32,
+}
+
+@group(0) @binding(0) var<uniform> rzP: ResizeParams;
+@group(0) @binding(1) var<storage, read> rzIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> rzOut: array<u32>;
+
+fn lanczos3(x: f32) -> f32 {
+  let ax = abs(x);
+  if (ax < 1e-5) { return 1.0; }
+  if (ax >= 3.0) { return 0.0; }
+  let pi = 3.14159265359;
+  let px = pi * ax;
+  let px3 = px / 3.0;
+  return (sin(px) / px) * (sin(px3) / px3);
+}
+
+@compute @workgroup_size(16, 16)
+fn lanczosH(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= rzP.dstW || gid.y >= rzP.srcH) { return; }
+  let srcW = i32(rzP.srcW);
+  let scale = max(1.0, f32(rzP.srcW) / max(1.0, f32(rzP.dstW)));
+  let support = 3.0 * scale;
+  let center = (f32(gid.x) + 0.5) * (f32(rzP.srcW) / max(1.0, f32(rzP.dstW))) - 0.5;
+  let startX = i32(floor(center - support));
+  let endX = i32(ceil(center + support));
+  let row = i32(gid.y) * srcW;
+  var acc = vec4<f32>(0.0);
+  var wSum = 0.0;
+  for (var sx = startX; sx <= endX; sx++) {
+    let w = lanczos3((f32(sx) - center) / scale);
+    if (w == 0.0) { continue; }
+    let px = rzIn[row + clamp(sx, 0, srcW - 1)];
+    let a = f32((px >> 24u) & 0xffu) / 255.0;
+    let rgb = unpackRgb(px);
+    acc += vec4<f32>(rgb * a, a) * w;
+    wSum += w;
+  }
+  if (abs(wSum) > 1e-6) { acc /= wSum; }
+  let aOut = clamp(acc.w, 0.0, 1.0);
+  var rgbOut = vec3<f32>(0.0);
+  if (aOut > 1e-4) { rgbOut = clamp(acc.xyz / aOut, vec3<f32>(0.0), vec3<f32>(1.0)); }
+  let rb = u32(round(rgbOut.x * 255.0));
+  let gb = u32(round(rgbOut.y * 255.0));
+  let bb = u32(round(rgbOut.z * 255.0));
+  let ab = u32(round(aOut * 255.0));
+  rzOut[gid.y * rzP.dstW + gid.x] = (ab << 24u) | (bb << 16u) | (gb << 8u) | rb;
+}
+
+@compute @workgroup_size(16, 16)
+fn lanczosV(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= rzP.dstW || gid.y >= rzP.dstH) { return; }
+  let srcH = i32(rzP.srcH);
+  let dstW = i32(rzP.dstW);
+  let scale = max(1.0, f32(rzP.srcH) / max(1.0, f32(rzP.dstH)));
+  let support = 3.0 * scale;
+  let center = (f32(gid.y) + 0.5) * (f32(rzP.srcH) / max(1.0, f32(rzP.dstH))) - 0.5;
+  let startY = i32(floor(center - support));
+  let endY = i32(ceil(center + support));
+  let col = i32(gid.x);
+  var acc = vec4<f32>(0.0);
+  var wSum = 0.0;
+  for (var sy = startY; sy <= endY; sy++) {
+    let w = lanczos3((f32(sy) - center) / scale);
+    if (w == 0.0) { continue; }
+    let px = rzIn[clamp(sy, 0, srcH - 1) * dstW + col];
+    let a = f32((px >> 24u) & 0xffu) / 255.0;
+    let rgb = unpackRgb(px);
+    acc += vec4<f32>(rgb * a, a) * w;
+    wSum += w;
+  }
+  if (abs(wSum) > 1e-6) { acc /= wSum; }
+  let aOut = clamp(acc.w, 0.0, 1.0);
+  var rgbOut = vec3<f32>(0.0);
+  if (aOut > 1e-4) { rgbOut = clamp(acc.xyz / aOut, vec3<f32>(0.0), vec3<f32>(1.0)); }
+  let rb = u32(round(rgbOut.x * 255.0));
+  let gb = u32(round(rgbOut.y * 255.0));
+  let bb = u32(round(rgbOut.z * 255.0));
+  let ab = u32(round(aOut * 255.0));
+  rzOut[gid.y * rzP.dstW + gid.x] = (ab << 24u) | (bb << 16u) | (gb << 8u) | rb;
 }
 
 @group(0) @binding(0) var<uniform> tgU: GradeUniform;
@@ -490,6 +682,26 @@ fn tonalPostGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
     r = evalCurveLut(r);
     g = evalCurveLut(g);
     b = evalCurveLut(b);
+  }
+
+  if (tgU.splitShSat > 0.005 || tgU.splitHiSat > 0.005) {
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    var dt = vec3<f32>(0.0);
+    if (tgU.splitShSat > 0.005) {
+      let shTint = hueToRgb(tgU.splitShHue) - vec3<f32>(0.5);
+      let invL = clamp(1.0 - lum, 0.0, 1.0);
+      let wSh = pow(invL, 1.8) * (1.0 - pow(invL, 4.0));
+      dt += shTint * (0.26 * tgU.splitShSat) * wSh;
+    }
+    if (tgU.splitHiSat > 0.005) {
+      let hiTint = hueToRgb(tgU.splitHiHue) - vec3<f32>(0.5);
+      let lC = clamp(lum, 0.0, 1.0);
+      let wHi = pow(lC, 1.8) * (1.0 - pow(lC, 4.0));
+      dt += hiTint * (0.26 * tgU.splitHiSat) * wHi;
+    }
+    r = clamp(r + dt.x, 0.0, 1.0);
+    g = clamp(g + dt.y, 0.0, 1.0);
+    b = clamp(b + dt.z, 0.0, 1.0);
   }
 
   if (abs(tgU.vignette) > 0.005) {
@@ -695,6 +907,9 @@ async function ensureDevice(): Promise<{ device: GpuDeviceLike; pipes: Record<st
       "combineAndReconstruct",
       "tonalPreGrade",
       "tonalPostGrade",
+      "bilateralDenoise",
+      "lanczosH",
+      "lanczosV",
     ]) {
       pipes[entry] = device.createComputePipeline({
         layout: "auto",
@@ -732,6 +947,7 @@ export async function runWebGpuFullGradeAndSharpen(
   const { device, pipes } = ctx;
   const noiseSigma = estimateQuickNoise(rgba, w, h);
 
+  const hasDenoise = (opts.denoise_luma ?? 0) > 0.005 || (opts.denoise_chroma ?? 0) > 0.005;
   const hasPreGrade =
     (opts.defringe ?? 0) > 0.005 ||
     Math.abs(opts.temperature ?? 0) > 0.005 ||
@@ -752,6 +968,8 @@ export async function runWebGpuFullGradeAndSharpen(
     Math.abs(opts.vibrance ?? 0) > 0.005 ||
     (opts.film_grain ?? 0) > 0.005 ||
     Math.abs(opts.vignette ?? 0) > 0.005 ||
+    (opts.split_shadow_sat ?? 0) > 0.005 ||
+    (opts.split_highlight_sat ?? 0) > 0.005 ||
     !curveInfo.isIdentity;
 
   const toDestroy: GpuBufferLike[] = [];
@@ -821,7 +1039,7 @@ export async function runWebGpuFullGradeAndSharpen(
     };
 
     const mkGradeUniform = () => {
-      const ab = new ArrayBuffer(80);
+      const ab = new ArrayBuffer(96);
       const uv = new Uint32Array(ab);
       const fv = new Float32Array(ab);
       const [wbR, wbG, wbB] = computeWhiteBalanceGains(opts.temperature ?? 0, opts.tint ?? 0);
@@ -846,7 +1064,11 @@ export async function runWebGpuFullGradeAndSharpen(
       fv[17] = Math.max(0, Math.min(1, opts.film_grain ?? 0)) * 0.04;
       fv[18] = Math.max(-1, Math.min(1, opts.vignette ?? 0));
       fv[19] = curveInfo.isIdentity ? 0 : 1;
-      const b = device.createBuffer({ size: 80, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      fv[20] = opts.split_shadow_hue ?? 215;
+      fv[21] = Math.max(0, Math.min(1, opts.split_shadow_sat ?? 0));
+      fv[22] = opts.split_highlight_hue ?? 38;
+      fv[23] = Math.max(0, Math.min(1, opts.split_highlight_sat ?? 0));
+      const b = device.createBuffer({ size: 96, usage: USAGE_UNIFORM | USAGE_COPY_DST });
       device.queue.writeBuffer(b, 0, new Uint8Array(ab));
       toDestroy.push(b);
       return b;
@@ -854,6 +1076,13 @@ export async function runWebGpuFullGradeAndSharpen(
 
     const gUni = hasPreGrade || hasPostGrade ? mkGradeUniform() : null;
     let curBuf: GpuBufferLike = rawInBuf;
+
+    if (hasDenoise) {
+      const bdOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const bdP = mkParams(2, Math.max(0, Math.min(1, opts.denoise_luma ?? 0)), Math.max(0, Math.min(1, opts.denoise_chroma ?? 0)));
+      dispatch("bilateralDenoise", [bdP, curBuf, bdOut]);
+      curBuf = bdOut;
+    }
 
     if (hasPreGrade && gUni) {
       const preOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
@@ -1014,4 +1243,188 @@ export async function runWebGpuOpticalSharpen(
   subjectMask?: Float32Array | null
 ): Promise<{ data: Uint8ClampedArray; meta: OpticalSharpenMeta } | null> {
   return runWebGpuFullGradeAndSharpen(rgba, w, h, opts, subjectMask);
+}
+
+function lanczos3Weight(x: number): number {
+  const ax = Math.abs(x);
+  if (ax < 1e-5) return 1;
+  if (ax >= 3) return 0;
+  const px = Math.PI * ax;
+  const px3 = px / 3;
+  return (Math.sin(px) / px) * (Math.sin(px3) / px3);
+}
+
+function resizeLanczosCpu(src: Uint8ClampedArray, srcW: number, srcH: number, dstW: number, dstH: number): Uint8ClampedArray {
+  const tmp = new Float32Array(dstW * srcH * 4);
+  const scaleX = Math.max(1, srcW / Math.max(1, dstW));
+  const supX = 3 * scaleX;
+  for (let x = 0; x < dstW; x++) {
+    const center = (x + 0.5) * (srcW / Math.max(1, dstW)) - 0.5;
+    const s0 = Math.floor(center - supX);
+    const s1 = Math.ceil(center + supX);
+    const weights: number[] = [];
+    const idxs: number[] = [];
+    let wSum = 0;
+    for (let sx = s0; sx <= s1; sx++) {
+      const w = lanczos3Weight((sx - center) / scaleX);
+      if (w === 0) continue;
+      weights.push(w);
+      idxs.push(Math.max(0, Math.min(srcW - 1, sx)));
+      wSum += w;
+    }
+    const invW = Math.abs(wSum) > 1e-6 ? 1 / wSum : 1;
+    for (let y = 0; y < srcH; y++) {
+      let r = 0, g = 0, b = 0, a = 0;
+      const rowOff = y * srcW;
+      for (let k = 0; k < idxs.length; k++) {
+        const si = (rowOff + idxs[k]) * 4;
+        const wk = weights[k];
+        const pa = src[si + 3] / 255;
+        r += (src[si] / 255) * pa * wk;
+        g += (src[si + 1] / 255) * pa * wk;
+        b += (src[si + 2] / 255) * pa * wk;
+        a += pa * wk;
+      }
+      const di = (y * dstW + x) * 4;
+      tmp[di] = r * invW;
+      tmp[di + 1] = g * invW;
+      tmp[di + 2] = b * invW;
+      tmp[di + 3] = a * invW;
+    }
+  }
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const scaleY = Math.max(1, srcH / Math.max(1, dstH));
+  const supY = 3 * scaleY;
+  for (let y = 0; y < dstH; y++) {
+    const center = (y + 0.5) * (srcH / Math.max(1, dstH)) - 0.5;
+    const s0 = Math.floor(center - supY);
+    const s1 = Math.ceil(center + supY);
+    const weights: number[] = [];
+    const idxs: number[] = [];
+    let wSum = 0;
+    for (let sy = s0; sy <= s1; sy++) {
+      const w = lanczos3Weight((sy - center) / scaleY);
+      if (w === 0) continue;
+      weights.push(w);
+      idxs.push(Math.max(0, Math.min(srcH - 1, sy)));
+      wSum += w;
+    }
+    const invW = Math.abs(wSum) > 1e-6 ? 1 / wSum : 1;
+    for (let x = 0; x < dstW; x++) {
+      let r = 0, g = 0, b = 0, a = 0;
+      for (let k = 0; k < idxs.length; k++) {
+        const si = (idxs[k] * dstW + x) * 4;
+        const wk = weights[k];
+        r += tmp[si] * wk;
+        g += tmp[si + 1] * wk;
+        b += tmp[si + 2] * wk;
+        a += tmp[si + 3] * wk;
+      }
+      const ao = Math.max(0, Math.min(1, a * invW));
+      const di = (y * dstW + x) * 4;
+      if (ao > 1e-4) {
+        out[di] = Math.round(Math.max(0, Math.min(1, (r * invW) / ao)) * 255);
+        out[di + 1] = Math.round(Math.max(0, Math.min(1, (g * invW) / ao)) * 255);
+        out[di + 2] = Math.round(Math.max(0, Math.min(1, (b * invW) / ao)) * 255);
+      }
+      out[di + 3] = Math.round(ao * 255);
+    }
+  }
+  return out;
+}
+
+export async function resizeCanvasLanczos(
+  src: HTMLCanvasElement,
+  targetW: number,
+  targetH: number
+): Promise<HTMLCanvasElement> {
+  const srcW = src.width;
+  const srcH = src.height;
+  const dstW = Math.max(1, Math.round(targetW));
+  const dstH = Math.max(1, Math.round(targetH));
+  if (srcW === dstW && srcH === dstH) {
+    const same = document.createElement("canvas");
+    same.width = dstW;
+    same.height = dstH;
+    same.getContext("2d")!.drawImage(src, 0, 0);
+    return same;
+  }
+
+  const srcData = src.getContext("2d")!.getImageData(0, 0, srcW, srcH).data;
+  const outCv = document.createElement("canvas");
+  outCv.width = dstW;
+  outCv.height = dstH;
+  const oCtx = outCv.getContext("2d")!;
+
+  const ctx = await ensureDevice();
+  const midBytes = dstW * srcH * 4;
+  const dstBytes = dstW * dstH * 4;
+  if (ctx && midBytes <= 200 * 1024 * 1024 && dstBytes <= 200 * 1024 * 1024) {
+    const { device, pipes } = ctx;
+    const toDestroy: GpuBufferLike[] = [];
+    try {
+      device.pushErrorScope("validation");
+      const u32Src = new Uint32Array(srcData.buffer, srcData.byteOffset, srcW * srcH);
+      const inBuf = device.createBuffer({ size: u32Src.byteLength, usage: USAGE_STORAGE | USAGE_COPY_DST });
+      device.queue.writeBuffer(inBuf, 0, u32Src);
+      const midBuf = device.createBuffer({ size: midBytes, usage: USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST });
+      const outBuf = device.createBuffer({ size: dstBytes, usage: USAGE_STORAGE | USAGE_COPY_SRC });
+      const readBuf = device.createBuffer({ size: dstBytes, usage: USAGE_MAP_READ | USAGE_COPY_DST });
+      const uniBuf = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(uniBuf, 0, new Uint32Array([srcW, srcH, dstW, dstH]));
+      toDestroy.push(inBuf, midBuf, outBuf, readBuf, uniBuf);
+
+      const enc = device.createCommandEncoder();
+      const bgH = device.createBindGroup({
+        layout: pipes.lanczosH.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uniBuf } },
+          { binding: 1, resource: { buffer: inBuf } },
+          { binding: 2, resource: { buffer: midBuf } },
+        ],
+      });
+      const pH = enc.beginComputePass();
+      pH.setPipeline(pipes.lanczosH);
+      pH.setBindGroup(0, bgH);
+      pH.dispatchWorkgroups(Math.ceil(dstW / 16), Math.ceil(srcH / 16));
+      pH.end();
+
+      const bgV = device.createBindGroup({
+        layout: pipes.lanczosV.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uniBuf } },
+          { binding: 1, resource: { buffer: midBuf } },
+          { binding: 2, resource: { buffer: outBuf } },
+        ],
+      });
+      const pV = enc.beginComputePass();
+      pV.setPipeline(pipes.lanczosV);
+      pV.setBindGroup(0, bgV);
+      pV.dispatchWorkgroups(Math.ceil(dstW / 16), Math.ceil(dstH / 16));
+      pV.end();
+
+      enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, dstBytes);
+      device.queue.submit([enc.finish()]);
+      const valErr = await device.popErrorScope();
+      if (!valErr) {
+        await readBuf.mapAsync(MAP_MODE_READ);
+        const resBytes = new Uint8ClampedArray(readBuf.getMappedRange().slice(0));
+        readBuf.unmap();
+        oCtx.putImageData(new ImageData(resBytes, dstW, dstH), 0, 0);
+        return outCv;
+      }
+    } catch {
+      // fall through to CPU Lanczos-3
+    } finally {
+      for (const b of toDestroy) {
+        try { b.destroy(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  const cpuBytes = resizeLanczosCpu(srcData, srcW, srcH, dstW, dstH);
+  const imgData = oCtx.createImageData(dstW, dstH);
+  imgData.data.set(cpuBytes);
+  oCtx.putImageData(imgData, 0, 0);
+  return outCv;
 }

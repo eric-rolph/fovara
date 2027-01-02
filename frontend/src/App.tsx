@@ -19,6 +19,7 @@ import {
   Command,
   Sparkles,
   Image as ImageIcon,
+  Keyboard,
 } from "lucide-react";
 import {
   api,
@@ -37,6 +38,8 @@ import { ArenaModal } from "./components/ArenaModal";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
 import { HistogramPanel } from "./components/HistogramPanel";
 import { ModelManagerModal } from "./components/ModelManagerModal";
+import { ResettableSlider } from "./components/ResettableSlider";
+import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToneCurvePanel } from "./components/ToneCurvePanel";
 import { ViewportCanvas } from "./components/ViewportCanvas";
 import {
@@ -173,7 +176,15 @@ export default function App() {
   const [showClipping, setShowClipping] = useState<boolean>(false);
   const [showCmdPalette, setShowCmdPalette] = useState<boolean>(false);
   const [showCustomSize, setShowCustomSize] = useState<boolean>(false);
+  const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [copiedPng, setCopiedPng] = useState<boolean>(false);
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2600);
+  }, []);
   const [hasGradedSinceOpen, setHasGradedSinceOpen] = useState<boolean>(false);
   const prevEdgeViewRef = useRef<ViewMode>("split");
   const desiredLocalViewRef = useRef<ViewMode | null>(null);
@@ -418,18 +429,28 @@ export default function App() {
     [addImageRecord]
   );
 
-  // Global clipboard paste support
+  // Global clipboard paste support (gives unnamed screenshots clean timestamped filenames)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      const imgs = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
-      if (imgs.length > 0) {
+      const rawImgs = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
+      if (rawImgs.length > 0) {
         e.preventDefault();
-        handleFiles(imgs);
+        const now = new Date();
+        const stamp = [now.getHours(), now.getMinutes(), now.getSeconds()]
+          .map((n) => String(n).padStart(2, "0"))
+          .join("");
+        const named = rawImgs.map((f, idx) => {
+          if (f.name && f.name !== "image.png") return f;
+          const ext = (f.type.split("/")[1] || "png").replace("jpeg", "jpg");
+          return new File([f], `clipboard_${stamp}${idx ? `_${idx + 1}` : ""}.${ext}`, { type: f.type });
+        });
+        void handleFiles(named);
+        showToast(t(lang, "pastedToast"));
       }
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [handleFiles]);
+  }, [handleFiles, showToast, lang]);
 
   const commitOptions = useCallback((updater: (prev: PipelineOptions) => PipelineOptions) => {
     setHasGradedSinceOpen(true);
@@ -475,6 +496,11 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShowCmdPalette((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        if (activeItem && activeJob?.status !== "running") {
+          e.preventDefault();
+          void handleEnhance();
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -488,6 +514,11 @@ export default function App() {
           void handleCopyPng();
         }
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === "?") {
+          e.preventDefault();
+          setShowShortcuts((v) => !v);
+          return;
+        }
         if (e.key.toLowerCase() === "j" && activeItem) {
           setShowClipping((v) => !v);
           return;
@@ -1152,8 +1183,25 @@ export default function App() {
 
         <div className="topbar-right">
           <div className="segmented" aria-label={t(lang, "zoom")}>
+            <button
+              className={`segmented-btn tabular ${Math.abs(zoom - 1) < 0.08 ? "active" : ""}`}
+              onClick={() => setZoom(1)}
+              disabled={!activeItem}
+            >
+              {t(lang, "fit")}
+            </button>
+            <button
+              className={`segmented-btn tabular ${Math.abs(displayScalePct - 100) <= 3 && Math.abs(zoom - 1) >= 0.08 ? "active" : ""}`}
+              onClick={() => {
+                const nextZoom = Math.max(0.25, Math.min(12, zoom * (100 / Math.max(1, displayScalePct))));
+                setZoom(nextZoom);
+              }}
+              disabled={!activeItem}
+              title="1:1 actual pixels"
+            >
+              {t(lang, "actualSize")}
+            </button>
             {[
-              { label: t(lang, "fit"), val: 1 },
               { label: "2×", val: 2 },
               { label: "4×", val: 4 },
             ].map((z) => (
@@ -1180,6 +1228,14 @@ export default function App() {
             aria-label={t(lang, "commandPalette")}
           >
             <Command size={14} />
+          </button>
+          <button
+            className="tool-btn tool-btn-quiet"
+            onClick={() => setShowShortcuts(true)}
+            title={`${t(lang, "shortcutsTitle")} (?)`}
+            aria-label={t(lang, "shortcutsTitle")}
+          >
+            <Keyboard size={14} />
           </button>
           <button
             className="tool-btn tool-btn-quiet"
@@ -1318,6 +1374,10 @@ export default function App() {
             straightenDeg={options.straighten_deg}
             onStraightenChange={(d) => updateOpt("straighten_deg", d)}
             onAutoLevel={edgeReady ? handleAutoLevel : undefined}
+            onPickWhiteBalance={(temp, tint) => {
+              commitOptions((prev) => ({ ...prev, temperature: temp, tint }));
+              showToast(t(lang, "wbPickedToast"));
+            }}
             onAutoScratchMask={async () => {
               if (!activeItem) return null;
               const r = await api.autoScratchMask(activeItem.record.id, {
@@ -1888,7 +1948,31 @@ export default function App() {
             <section className="section">
               <div className="section-header" style={{ cursor: "pointer" }} onClick={() => setShowOptical((v) => !v)}>
                 <h2 className="section-title">{t(lang, "opticalSharpen")}</h2>
-                {showOptical ? <ChevronUp size={15} color="var(--ink-secondary)" /> : <ChevronDown size={15} color="var(--ink-secondary)" />}
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    title={t(lang, "resetSection")}
+                    aria-label={t(lang, "resetSection")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      commitOptions((prev) => ({
+                        ...prev,
+                        deblur_mode: "off",
+                        sharpen_amount: 0,
+                        micro_detail: 0,
+                        clarity: 0,
+                        edge_masking: 0.015,
+                        halo_guard: 0.9,
+                        denoise_luma: 0,
+                        denoise_chroma: 0,
+                      }));
+                    }}
+                  >
+                    <RotateCcw size={12} />
+                  </button>
+                  {showOptical ? <ChevronUp size={15} color="var(--ink-secondary)" /> : <ChevronDown size={15} color="var(--ink-secondary)" />}
+                </div>
               </div>
               {showOptical && (
                 <>
@@ -1913,118 +1997,109 @@ export default function App() {
                     </select>
                   </div>
                   {(options.deblur_mode === "defocus" || options.deblur_mode === "motion") && (
-                    <div className="field">
-                      <div className="field-label">
-                        <span>{t(lang, "deblurRadius")}</span>
-                        <span className="field-value tabular">
-                          {options.deblur_mode === "motion"
-                            ? `${Math.round(options.deblur_radius)} px`
-                            : `${options.deblur_radius.toFixed(1)} σ`}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        className="slider"
-                        min={options.deblur_mode === "motion" ? 3 : 0.6}
-                        max={options.deblur_mode === "motion" ? 15 : 4.0}
-                        step={options.deblur_mode === "motion" ? 1 : 0.1}
-                        value={options.deblur_radius}
-                        onChange={(e) => updateOpt("deblur_radius", Number(e.target.value))}
-                      />
-                    </div>
+                    <ResettableSlider
+                      label={t(lang, "deblurRadius")}
+                      value={options.deblur_radius}
+                      defaultValue={1.4}
+                      min={options.deblur_mode === "motion" ? 3 : 0.6}
+                      max={options.deblur_mode === "motion" ? 15 : 4.0}
+                      step={options.deblur_mode === "motion" ? 1 : 0.1}
+                      formatValue={(v) => (options.deblur_mode === "motion" ? `${Math.round(v)} px` : `${v.toFixed(1)} σ`)}
+                      onChange={(v) => updateOpt("deblur_radius", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
                   )}
                   {options.deblur_mode === "motion" && (
-                    <div className="field">
-                      <div className="field-label">
-                        <span>{t(lang, "deblurAngle")}</span>
-                        <span className="field-value tabular">{Math.round(options.deblur_angle)}°</span>
-                      </div>
-                      <input
-                        type="range"
-                        className="slider"
-                        min={-90}
-                        max={90}
-                        step={1}
-                        value={options.deblur_angle}
-                        onChange={(e) => updateOpt("deblur_angle", Number(e.target.value))}
-                      />
-                    </div>
+                    <ResettableSlider
+                      label={t(lang, "deblurAngle")}
+                      value={options.deblur_angle}
+                      defaultValue={0}
+                      min={-90}
+                      max={90}
+                      step={1}
+                      bipolar
+                      formatValue={(v) => `${Math.round(v)}°`}
+                      onChange={(v) => updateOpt("deblur_angle", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
                   )}
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "adaptiveSharpen")}</span>
-                      <span className="field-value tabular">{Math.round(options.sharpen_amount * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1.2}
-                      step={0.01}
-                      value={options.sharpen_amount}
-                      onChange={(e) => updateOpt("sharpen_amount", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "microDetail")}</span>
-                      <span className="field-value tabular">{Math.round(options.micro_detail * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1.0}
-                      step={0.01}
-                      value={options.micro_detail}
-                      onChange={(e) => updateOpt("micro_detail", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "clarity")}</span>
-                      <span className="field-value tabular">{Math.round(options.clarity * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1.0}
-                      step={0.01}
-                      value={options.clarity}
-                      onChange={(e) => updateOpt("clarity", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "edgeMasking")}</span>
-                      <span className="field-value tabular">{Math.round(options.edge_masking * 1000) / 10}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={0.08}
-                      step={0.002}
-                      value={options.edge_masking}
-                      onChange={(e) => updateOpt("edge_masking", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "haloGuard")}</span>
-                      <span className="field-value tabular">{Math.round(options.halo_guard * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1.0}
-                      step={0.01}
-                      value={options.halo_guard}
-                      onChange={(e) => updateOpt("halo_guard", Number(e.target.value))}
-                    />
-                  </div>
+                  <ResettableSlider
+                    label={t(lang, "adaptiveSharpen")}
+                    value={options.sharpen_amount}
+                    defaultValue={0.12}
+                    min={0}
+                    max={1.2}
+                    step={0.01}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("sharpen_amount", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "microDetail")}
+                    value={options.micro_detail}
+                    defaultValue={0}
+                    min={0}
+                    max={1.0}
+                    step={0.01}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("micro_detail", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "clarity")}
+                    value={options.clarity}
+                    defaultValue={0}
+                    min={0}
+                    max={1.0}
+                    step={0.01}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("clarity", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "denoiseLuma")}
+                    value={options.denoise_luma ?? 0}
+                    defaultValue={0}
+                    min={0}
+                    max={1.0}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("denoise_luma", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "denoiseChroma")}
+                    value={options.denoise_chroma ?? 0}
+                    defaultValue={0}
+                    min={0}
+                    max={1.0}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("denoise_chroma", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "edgeMasking")}
+                    value={options.edge_masking}
+                    defaultValue={0.015}
+                    min={0}
+                    max={0.08}
+                    step={0.002}
+                    formatValue={(v) => `${Math.round(v * 1000) / 10}%`}
+                    onChange={(v) => updateOpt("edge_masking", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "haloGuard")}
+                    value={options.halo_guard}
+                    defaultValue={0.9}
+                    min={0}
+                    max={1.0}
+                    step={0.01}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("halo_guard", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
                   <Toggle
                     title={t(lang, "luminanceOnly")}
                     desc={t(lang, "luminanceOnlyDesc")}
@@ -2133,7 +2208,7 @@ export default function App() {
             <section className="section">
               <div className="section-header" style={{ cursor: "pointer" }} onClick={() => setShowPolish((v) => !v)}>
                 <h2 className="section-title">{t(lang, "colorPolish")}</h2>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   {activeItem && (
                     <button
                       type="button"
@@ -2146,190 +2221,274 @@ export default function App() {
                       <Sparkles size={12} /> {t(lang, "autoTone")}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    title={t(lang, "resetSection")}
+                    aria-label={t(lang, "resetSection")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      commitOptions((prev) => ({
+                        ...prev,
+                        temperature: 0,
+                        tint: 0,
+                        dehaze: 0,
+                        defringe: 0,
+                        exposure: 0,
+                        contrast: 0,
+                        shadows: 0,
+                        highlights: 0,
+                        vibrance: 0,
+                        vignette: 0,
+                        film_grain: 0,
+                        split_shadow_hue: 215,
+                        split_shadow_sat: 0,
+                        split_highlight_hue: 38,
+                        split_highlight_sat: 0,
+                        tone_curve: null,
+                      }));
+                    }}
+                  >
+                    <RotateCcw size={12} />
+                  </button>
                   {showPolish ? <ChevronUp size={15} color="var(--ink-secondary)" /> : <ChevronDown size={15} color="var(--ink-secondary)" />}
                 </div>
               </div>
               {showPolish && (
                 <>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "temperature")}</span>
-                      <span className="field-value tabular">{Math.round((options.temperature ?? 0) * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-1}
-                      max={1}
-                      step={0.02}
-                      value={options.temperature ?? 0}
-                      onChange={(e) => updateOpt("temperature", Number(e.target.value))}
-                    />
+                  <div className="field-label" style={{ marginBottom: 4 }}>
+                    <span>{t(lang, "filmLooks")}</span>
                   </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "tint")}</span>
-                      <span className="field-value tabular">{Math.round((options.tint ?? 0) * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-1}
-                      max={1}
-                      step={0.02}
-                      value={options.tint ?? 0}
-                      onChange={(e) => updateOpt("tint", Number(e.target.value))}
-                    />
+                  <div className="film-looks-grid">
+                    {(
+                      [
+                        {
+                          label: t(lang, "lookNatural"),
+                          patch: { temperature: 0, tint: 0, contrast: 0, shadows: 0, highlights: 0, vibrance: 0, vignette: 0, film_grain: 0, split_shadow_sat: 0, split_highlight_sat: 0, tone_curve: null },
+                        },
+                        {
+                          label: t(lang, "lookPortra"),
+                          patch: { temperature: 0.14, tint: -0.04, exposure: 0.05, contrast: -0.06, shadows: 0.18, highlights: -0.14, vibrance: 0.12, vignette: -0.12, film_grain: 0.14, split_shadow_hue: 34, split_shadow_sat: 0.12, split_highlight_hue: 42, split_highlight_sat: 0.24, tone_curve: [[0, 0.04], [0.25, 0.24], [0.75, 0.78], [1, 0.96]] as [number, number][] },
+                        },
+                        {
+                          label: t(lang, "lookKodak"),
+                          patch: { temperature: 0.08, tint: 0, contrast: 0.14, shadows: 0.08, highlights: -0.12, vibrance: 0.16, vignette: -0.22, film_grain: 0.18, split_shadow_hue: 196, split_shadow_sat: 0.36, split_highlight_hue: 36, split_highlight_sat: 0.32, tone_curve: [[0, 0.02], [0.25, 0.2], [0.5, 0.5], [0.75, 0.82], [1, 0.98]] as [number, number][] },
+                        },
+                        {
+                          label: t(lang, "lookFuji"),
+                          patch: { temperature: -0.08, tint: 0.06, contrast: 0.1, shadows: 0.14, highlights: -0.08, vibrance: 0.22, vignette: -0.08, film_grain: 0.06, split_shadow_hue: 175, split_shadow_sat: 0.18, split_highlight_hue: 52, split_highlight_sat: 0.1, tone_curve: null },
+                        },
+                        {
+                          label: t(lang, "lookNoir"),
+                          patch: { temperature: 0, tint: 0, contrast: 0.28, shadows: -0.12, highlights: 0.1, vibrance: -1, vignette: -0.35, film_grain: 0.22, split_shadow_sat: 0, split_highlight_sat: 0, tone_curve: [[0, 0], [0.22, 0.14], [0.5, 0.5], [0.78, 0.86], [1, 1]] as [number, number][] },
+                        },
+                        {
+                          label: t(lang, "lookMatte"),
+                          patch: { contrast: -0.08, shadows: 0.22, highlights: -0.18, vibrance: -0.12, vignette: -0.16, film_grain: 0.16, split_shadow_hue: 225, split_shadow_sat: 0.16, split_highlight_hue: 40, split_highlight_sat: 0.12, tone_curve: [[0, 0.09], [0.28, 0.26], [0.74, 0.74], [1, 0.93]] as [number, number][] },
+                        },
+                      ] as { label: string; patch: Partial<PipelineOptions> }[]
+                    ).map((look) => (
+                      <button
+                        key={look.label}
+                        type="button"
+                        className="film-look-chip"
+                        onClick={() => commitOptions((prev) => ({ ...prev, ...look.patch }))}
+                      >
+                        {look.label}
+                      </button>
+                    ))}
                   </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "dehaze")}</span>
-                      <span className="field-value tabular">{Math.round((options.dehaze ?? 0) * 100)}%</span>
+                  <ResettableSlider
+                    label={t(lang, "temperature")}
+                    value={options.temperature ?? 0}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    bipolar
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("temperature", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "tint")}
+                    value={options.tint ?? 0}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    bipolar
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("tint", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "dehaze")}
+                    value={options.dehaze ?? 0}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("dehaze", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "defringe")}
+                    value={options.defringe ?? 0}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("defringe", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "colorLock")}
+                    value={options.color_lock}
+                    defaultValue={0.4}
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("color_lock", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "filmGrain")}
+                    value={options.film_grain}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("film_grain", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "exposure")}
+                    value={options.exposure}
+                    min={-1}
+                    max={1}
+                    step={0.05}
+                    bipolar
+                    formatValue={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} EV`}
+                    onChange={(v) => updateOpt("exposure", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "contrast")}
+                    value={options.contrast}
+                    min={-0.6}
+                    max={0.6}
+                    step={0.02}
+                    bipolar
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("contrast", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "shadows")}
+                    value={options.shadows}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    bipolar
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("shadows", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "highlights")}
+                    value={options.highlights}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    bipolar
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("highlights", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "vibrance")}
+                    value={options.vibrance}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    bipolar
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("vibrance", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "vignette")}
+                    value={options.vignette ?? 0}
+                    min={-1}
+                    max={1}
+                    step={0.02}
+                    bipolar
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("vignette", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <div className="split-tone-box">
+                    <div className="field-label" style={{ marginBottom: 2 }}>
+                      <span>{t(lang, "splitToning")}</span>
                     </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1}
-                      step={0.02}
-                      value={options.dehaze ?? 0}
-                      onChange={(e) => updateOpt("dehaze", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "defringe")}</span>
-                      <span className="field-value tabular">{Math.round((options.defringe ?? 0) * 100)}%</span>
+                    <div className="split-tone-row">
+                      <div className="split-tone-head">
+                        <span>
+                          <span className="split-hue-dot" style={{ background: `hsl(${options.split_shadow_hue ?? 215}, 90%, 58%)` }} />
+                          {t(lang, "splitShadow")}
+                        </span>
+                        <span className="tabular">{Math.round(options.split_shadow_hue ?? 215)}° · {Math.round((options.split_shadow_sat ?? 0) * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        className="hue-slider"
+                        aria-label={`${t(lang, "splitShadow")} ${t(lang, "hueLabel")}`}
+                        min={0}
+                        max={360}
+                        step={1}
+                        value={options.split_shadow_hue ?? 215}
+                        onChange={(e) => updateOpt("split_shadow_hue", Number(e.target.value))}
+                      />
+                      <input
+                        type="range"
+                        className="slider"
+                        aria-label={t(lang, "splitShadow")}
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={options.split_shadow_sat ?? 0}
+                        onChange={(e) => updateOpt("split_shadow_sat", Number(e.target.value))}
+                      />
                     </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1}
-                      step={0.02}
-                      value={options.defringe ?? 0}
-                      onChange={(e) => updateOpt("defringe", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "colorLock")}</span>
-                      <span className="field-value tabular">{Math.round(options.color_lock * 100)}%</span>
+                    <div className="split-tone-row">
+                      <div className="split-tone-head">
+                        <span>
+                          <span className="split-hue-dot" style={{ background: `hsl(${options.split_highlight_hue ?? 38}, 92%, 60%)` }} />
+                          {t(lang, "splitHighlight")}
+                        </span>
+                        <span className="tabular">{Math.round(options.split_highlight_hue ?? 38)}° · {Math.round((options.split_highlight_sat ?? 0) * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        className="hue-slider"
+                        aria-label={`${t(lang, "splitHighlight")} ${t(lang, "hueLabel")}`}
+                        min={0}
+                        max={360}
+                        step={1}
+                        value={options.split_highlight_hue ?? 38}
+                        onChange={(e) => updateOpt("split_highlight_hue", Number(e.target.value))}
+                      />
+                      <input
+                        type="range"
+                        className="slider"
+                        aria-label={t(lang, "splitHighlight")}
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={options.split_highlight_sat ?? 0}
+                        onChange={(e) => updateOpt("split_highlight_sat", Number(e.target.value))}
+                      />
                     </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={options.color_lock}
-                      onChange={(e) => updateOpt("color_lock", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "filmGrain")}</span>
-                      <span className="field-value tabular">{Math.round(options.film_grain * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={0}
-                      max={1}
-                      step={0.02}
-                      value={options.film_grain}
-                      onChange={(e) => updateOpt("film_grain", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "exposure")}</span>
-                      <span className="field-value tabular">{options.exposure >= 0 ? "+" : ""}{options.exposure.toFixed(2)} EV</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-1}
-                      max={1}
-                      step={0.05}
-                      value={options.exposure}
-                      onChange={(e) => updateOpt("exposure", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "contrast")}</span>
-                      <span className="field-value tabular">{Math.round(options.contrast * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-0.6}
-                      max={0.6}
-                      step={0.02}
-                      value={options.contrast}
-                      onChange={(e) => updateOpt("contrast", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "shadows")}</span>
-                      <span className="field-value tabular">{Math.round(options.shadows * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-1}
-                      max={1}
-                      step={0.02}
-                      value={options.shadows}
-                      onChange={(e) => updateOpt("shadows", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "highlights")}</span>
-                      <span className="field-value tabular">{Math.round(options.highlights * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-1}
-                      max={1}
-                      step={0.02}
-                      value={options.highlights}
-                      onChange={(e) => updateOpt("highlights", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "vibrance")}</span>
-                      <span className="field-value tabular">{Math.round(options.vibrance * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-1}
-                      max={1}
-                      step={0.02}
-                      value={options.vibrance}
-                      onChange={(e) => updateOpt("vibrance", Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field">
-                    <div className="field-label">
-                      <span>{t(lang, "vignette")}</span>
-                      <span className="field-value tabular">{Math.round((options.vignette ?? 0) * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="slider"
-                      min={-1}
-                      max={1}
-                      step={0.02}
-                      value={options.vignette ?? 0}
-                      onChange={(e) => updateOpt("vignette", Number(e.target.value))}
-                    />
                   </div>
                   <ToneCurvePanel
                     lang={lang}
@@ -2542,6 +2701,42 @@ export default function App() {
               },
             });
             list.push({
+              id: "copy-recipe",
+              group: t(lang, "preset"),
+              label: t(lang, "copyRecipe"),
+              run: () => {
+                void navigator.clipboard?.writeText(JSON.stringify(options, null, 2));
+                showToast(t(lang, "recipeCopied"));
+              },
+            });
+            list.push({
+              id: "paste-recipe",
+              group: t(lang, "preset"),
+              label: t(lang, "pasteRecipe"),
+              run: () => {
+                const raw = window.prompt(t(lang, "pasteRecipe"));
+                if (!raw) return;
+                try {
+                  const parsed = JSON.parse(raw);
+                  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    commitOptions((prev) => ({ ...prev, ...parsed }));
+                    showToast(t(lang, "recipeImported"));
+                  } else {
+                    showToast(t(lang, "recipeInvalid"));
+                  }
+                } catch {
+                  showToast(t(lang, "recipeInvalid"));
+                }
+              },
+            });
+            list.push({
+              id: "shortcuts",
+              group: lang === "en" ? "UI" : "界面",
+              label: t(lang, "shortcutsTitle"),
+              shortcut: "?",
+              run: () => setShowShortcuts(true),
+            });
+            list.push({
               id: "lang",
               group: lang === "en" ? "UI" : "界面",
               label: lang === "en" ? "切换至中文 (Chinese)" : "切换至英文 (EN)",
@@ -2593,6 +2788,16 @@ export default function App() {
           onClose={() => setShowModels(false)}
           activeDownloads={activeDownloads}
         />
+      )}
+
+      {/* Keyboard Shortcuts Cheat-Sheet Modal (?) */}
+      {showShortcuts && <ShortcutsModal lang={lang} onClose={() => setShowShortcuts(false)} />}
+
+      {/* Transient Toast Banner */}
+      {toastMsg && (
+        <div className="toast-banner" role="status" aria-live="polite">
+          {toastMsg}
+        </div>
       )}
     </div>
   );
