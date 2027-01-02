@@ -21,6 +21,7 @@ import {
   saveEdgePreset,
   uploadEdgeImage,
 } from "./edge/webgpuEngine";
+import type { WatermarkOptions } from "./edge/commercialTools";
 import type {
   ArenaResult,
   CropRect,
@@ -430,8 +431,9 @@ export const api = {
     options: PipelineOptions,
     fmt: string,
     quality: number,
-    onProgress?: (frac: number, msg: string) => void
-  ) => runEdgeBatchZip(imageIds, options, fmt, quality, onProgress),
+    onProgress?: (frac: number, msg: string) => void,
+    exportExtras?: { watermark?: WatermarkOptions; targetKb?: number }
+  ) => runEdgeBatchZip(imageIds, options, fmt, quality, onProgress, exportExtras),
   uploadEdgeBlobToLocal: async (edgeImageId: string): Promise<ImageRecord | null> => {
     if (!isEdgeImageId(edgeImageId)) return null;
     const item = await getEdgeImageBlob(edgeImageId);
@@ -497,10 +499,11 @@ export const api = {
       preserve_mtime: boolean;
       filename?: string;
       frameOpts?: { style: "none" | "white" | "dark" | "polaroid"; caption?: string };
+      exportExtras?: { watermark?: WatermarkOptions; targetKb?: number };
     }
   ) => {
     if (edgeMode) {
-      return exportEdgeJob(jobId, payload.fmt, payload.quality, payload.frameOpts);
+      return exportEdgeJob(jobId, payload.fmt, payload.quality, payload.frameOpts, payload.exportExtras);
     }
     const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/export`), {
       method: "POST",

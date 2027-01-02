@@ -2,6 +2,7 @@ import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
 import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
 import { evalLut3dPixel, wheelToRgbDelta } from "./lut3d";
+import { applyWatermarkCanvas, encodeCanvasToTargetKb, type WatermarkOptions } from "./commercialTools";
 import { injectPngRecipe } from "./pngRecipe";
 import { buildLayeredPsdBlob } from "./psdWriter";
 import { buildToneCurveLut, resizeCanvasLanczos, runWebGpuDepthBokeh, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
@@ -1612,7 +1613,7 @@ function makeHeatmapDataUrl(enhanced: HTMLCanvasElement, baseline: HTMLCanvasEle
   return { url: cv.toDataURL("image/png"), mad: sumDiff / Math.max(1, opaqueCnt) };
 }
 
-async function computeEdgeSubjectMask(
+export async function computeEdgeSubjectMask(
   srcCanvas: HTMLCanvasElement,
   featherPx: number,
   onProgress?: (frac: number, msg: string) => void,
@@ -1806,7 +1807,18 @@ export async function runEdgeSamClickMask(
  * Neural LaMa FFC 512px cropped-ROI object eraser with harmonic diffusion fallback.
  * Leaves unmasked pixels bit-identical by feather-blending strictly inside the mask.
  */
-async function runEdgeLamaInpaint(
+export async function computeEdgeSubjectMaskById(
+  imageId: string,
+  cutoutModel: "fast" | "pro" = "fast"
+): Promise<Float32Array | null> {
+  const entry = EDGE_IMAGES.get(imageId);
+  if (!entry) return null;
+  const img = await loadHtmlImage(entry.url);
+  const cv = imageToCanvas(img, 1800);
+  return computeEdgeSubjectMask(cv, 4, undefined, cutoutModel);
+}
+
+export async function runEdgeLamaInpaint(
   srcCanvas: HTMLCanvasElement,
   maskDataUrl: string,
   onProgress?: (frac: number, msg: string) => void
@@ -2803,14 +2815,15 @@ export async function runEdgeBatchZip(
   options: PipelineOptions,
   fmt: string,
   quality: number,
-  onProgress?: (frac: number, msg: string) => void
+  onProgress?: (frac: number, msg: string) => void,
+  exportExtras?: { watermark?: WatermarkOptions; targetKb?: number }
 ): Promise<{ blob: Blob; filename: string; count: number }> {
   const entries: ZipEntry[] = [];
   for (let i = 0; i < imageIds.length; i++) {
     const id = imageIds[i];
     onProgress?.(i / Math.max(1, imageIds.length), `Batch ${i + 1}/${imageIds.length}...`);
     const { jobId } = await runEdgeEnhance(id, options);
-    const { blob, filename } = await exportEdgeJob(jobId, fmt, quality);
+    const { blob, filename } = await exportEdgeJob(jobId, fmt, quality, undefined, exportExtras);
     entries.push({ name: filename, data: new Uint8Array(await blob.arrayBuffer()) });
   }
   onProgress?.(1, `Bundled ${entries.length} image(s) into ZIP`);
@@ -2983,7 +2996,8 @@ export async function exportEdgeJob(
   jobId: string,
   fmt: string,
   quality: number,
-  frameOpts?: { style: "none" | "white" | "dark" | "polaroid"; caption?: string }
+  frameOpts?: { style: "none" | "white" | "dark" | "polaroid"; caption?: string },
+  extras?: { watermark?: WatermarkOptions; targetKb?: number }
 ): Promise<{ blob: Blob; filename: string }> {
   const art = edgeArtifacts.get(jobId);
   if (!art) throw new Error("Enhanced image not found in memory");
@@ -3004,13 +3018,22 @@ export async function exportEdgeJob(
   const mime = fmt === "jpg" || fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
   const ext = fmt === "jpg" || fmt === "jpeg" ? "jpg" : fmt === "webp" ? "webp" : "png";
   const wantFrame = Boolean(frameOpts && frameOpts.style !== "none");
-  if (mime === "image/png" && !wantFrame) return { blob: art.blob, filename: `${stem}.png` };
+  const wantWm = Boolean(extras?.watermark?.text.trim() && extras.watermark.opacity > 0.01);
+  const wantTargetKb = Boolean(extras?.targetKb && extras.targetKb > 0 && (mime === "image/jpeg" || mime === "image/webp"));
+  if (mime === "image/png" && !wantFrame && !wantWm) return { blob: art.blob, filename: `${stem}.png` };
   const url = URL.createObjectURL(art.blob);
   const img = await loadHtmlImage(url);
   let cv = imageToCanvas(img, 4096);
   URL.revokeObjectURL(url);
+  if (wantWm && extras?.watermark) {
+    cv = applyWatermarkCanvas(cv, extras.watermark);
+  }
   if (wantFrame && frameOpts) {
     cv = applyStudioFrameCanvas(cv, frameOpts.style, frameOpts.caption || "");
+  }
+  if (wantTargetKb && extras?.targetKb && (mime === "image/jpeg" || mime === "image/webp")) {
+    const { blob } = await encodeCanvasToTargetKb(cv, mime, extras.targetKb);
+    return { blob, filename: `${stem}.${ext}` };
   }
   const rawBlob = await canvasToBlob(cv, mime, Math.max(0.1, Math.min(1, quality / 100)));
   const blob = mime === "image/png" && art.options ? await injectPngRecipe(rawBlob, art.options) : rawBlob;

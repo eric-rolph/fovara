@@ -19,6 +19,7 @@ import {
   Sparkles,
   Aperture,
   Sliders,
+  Briefcase,
   X,
 } from "lucide-react";
 import { getImageSrc, getThumbSrc, resolveApiUrl } from "../api";
@@ -56,6 +57,7 @@ interface ViewportCanvasProps {
   onFilesDropped: (files: FileList | File[]) => void;
   onPickSample: (sample: ImageRecord) => void;
   onOpenFileDialog: () => void;
+  onOpenStudioTools?: () => void;
   onQuickIntent?: (intent: "upscale" | "erase" | "bg" | "color") => void;
   crop: CropRect | null;
   onCropChange: (c: CropRect | null) => void;
@@ -112,6 +114,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onFilesDropped,
   onPickSample,
   onOpenFileDialog,
+  onOpenStudioTools,
   onQuickIntent,
   crop,
   onCropChange,
@@ -844,6 +847,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 >
                   <Grid size={16} />
                   {guideMode !== "off" && <span className="rail-dot" />}
+                </button>
+              </>
+            )}
+            {onOpenStudioTools && (
+              <>
+                <div className="tool-rail-sep" />
+                <button
+                  type="button"
+                  className="rail-btn"
+                  onClick={onOpenStudioTools}
+                  title={t(lang, "tipStudioTools")}
+                  aria-label={t(lang, "studioToolsTitle")}
+                >
+                  <Briefcase size={16} />
                 </button>
               </>
             )}

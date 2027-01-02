@@ -1137,3 +1137,62 @@ def test_multi_point_sam_prompt_normalization():
     assert c2 == [(0.0, 0.3), (1.0, 0.8)]
     assert l2 == [1, 0]
 
+
+def test_product_studio_centering_shadow_and_reflection():
+    from fovara.engine.studio_tools import compose_product_studio
+
+    img = np.full((100, 100, 3), 0.2, dtype=np.float32)
+    mask = np.zeros((100, 100), dtype=np.float32)
+    img[25:75, 35:65, :] = (0.9, 0.2, 0.2)
+    mask[25:75, 35:65] = 1.0
+    out = compose_product_studio(img, mask, preset="amazon", contact_shadow=0.6, drop_shadow=0.4, reflection=0.3)
+    assert out.shape == (2000, 2000, 3)
+    # Corners remain clean pure white
+    assert float(out[:20, :20].min()) > 0.98
+    # Center contains red product pixels
+    assert float(out[920:980, 960:1040, 0].mean()) > 0.75
+    assert float(out[920:980, 960:1040, 1].mean()) < 0.35
+
+
+def test_passport_photo_and_4x6_sheet_dimensions():
+    from fovara.engine.studio_tools import build_passport_sheet
+
+    img = np.full((400, 300, 3), 0.5, dtype=np.float32)
+    mask = np.zeros((400, 300), dtype=np.float32)
+    mask[100:360, 80:220] = 1.0
+    single, sheet, comp = build_passport_sheet(img, mask, template_id="us_2x2")
+    assert single.shape == (600, 600, 3)
+    assert sheet.shape == (1200, 1800, 3)
+    assert comp["bg_uniformity_pct"] >= 90.0
+    assert comp["overall_pass"] is True
+
+
+def test_document_4corner_unwarp_and_shadow_clean():
+    from fovara.engine.studio_tools import unwarp_document_quad
+
+    img = np.full((200, 200, 3), 0.65, dtype=np.float32)
+    img[50:150, 50:150] = 0.85
+    # Add dark illumination gradient across the page
+    yy = np.linspace(0.4, 1.0, 200, dtype=np.float32)[:, None, None]
+    img = np.clip(img * yy, 0.0, 1.0)
+    unwarped = unwarp_document_quad(img, [(0.1, 0.1), (0.9, 0.15), (0.85, 0.9), (0.15, 0.85)], clean_shadows=True)
+    assert unwarped.ndim == 3 and unwarped.shape[2] == 3
+    assert unwarped.shape[0] >= 100 and unwarped.shape[1] >= 100
+    assert float(unwarped.mean()) > 0.85
+
+
+def test_watermark_and_target_kb_encoder():
+    from fovara.engine.studio_tools import apply_text_watermark, encode_target_kb_jpeg
+
+    rng = np.random.default_rng(7)
+    noisy = rng.random((400, 600, 3), dtype=np.float32)
+    wm = apply_text_watermark(noisy, "FOVARA", position="center", opacity=0.7)
+    assert wm.shape == noisy.shape
+    assert float(np.abs(wm - noisy).max()) > 0.1
+
+    data, q = encode_target_kb_jpeg(noisy, target_kb=45)
+    assert isinstance(data, bytes) and len(data) > 0
+    assert 12 <= q <= 96
+    assert len(data) <= 45 * 1024 + 512
+
+

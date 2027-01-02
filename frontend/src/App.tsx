@@ -57,13 +57,16 @@ import {
   parseCubeLut,
   wheelToRgbDelta,
 } from "./edge/lut3d";
-import { getCachedDepthMap } from "./edge/webgpuEngine";
+import { getCachedDepthMap, computeEdgeSubjectMaskById } from "./edge/webgpuEngine";
+import { buildContactSheetCanvas, type WatermarkOptions } from "./edge/commercialTools";
+import type { StudioToolTab } from "./components/StudioToolsModal";
 import { buildToneCurveLut, computeCanvasLabProfile } from "./edge/webgpuOptical";
 
 const ArenaModal = lazy(() => import("./components/ArenaModal").then((m) => ({ default: m.ArenaModal })));
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const ModelManagerModal = lazy(() => import("./components/ModelManagerModal").then((m) => ({ default: m.ModelManagerModal })));
 const ShortcutsModal = lazy(() => import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })));
+const StudioToolsModal = lazy(() => import("./components/StudioToolsModal").then((m) => ({ default: m.StudioToolsModal })));
 import {
   t,
   translateDiagReason,
@@ -252,6 +255,12 @@ export default function App() {
   const [guideMode, setGuideMode] = useState<GuideMode>("off");
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
   const [showTelemetry, setShowTelemetry] = useState<boolean>(false);
+  const [showStudioTools, setShowStudioTools] = useState<boolean>(false);
+  const [studioToolsTab, setStudioToolsTab] = useState<StudioToolTab>("product");
+  const [wmText, setWmText] = useState<string>("");
+  const [wmOpacity, setWmOpacity] = useState<number>(0.45);
+  const [wmPosition, setWmPosition] = useState<WatermarkOptions["position"]>("bottom-right");
+  const [targetKb, setTargetKb] = useState<number>(0);
   const [focusMode, setFocusMode] = useState<boolean>(false);
   const [scopesCollapsed, setScopesCollapsed] = useState<boolean>(false);
   const [showDiagDetails, setShowDiagDetails] = useState<boolean>(false);
@@ -1030,7 +1039,11 @@ export default function App() {
           options,
           exportFmt,
           exportQuality,
-          (frac, msg) => setActiveJob((prev) => (prev ? { ...prev, progress: frac, message: msg } : prev))
+          (frac, msg) => setActiveJob((prev) => (prev ? { ...prev, progress: frac, message: msg } : prev)),
+          {
+            watermark: wmText.trim() ? { text: wmText, opacity: wmOpacity, position: wmPosition } : undefined,
+            targetKb: targetKb > 0 ? targetKb : undefined,
+          }
         );
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -1075,6 +1088,10 @@ export default function App() {
           preserve_exif: preserveExif,
           preserve_mtime: preserveMtime,
           frameOpts: { style: exportFrame, caption: exportCaption },
+          exportExtras: {
+            watermark: wmText.trim() ? { text: wmText, opacity: wmOpacity, position: wmPosition } : undefined,
+            targetKb: targetKb > 0 ? targetKb : undefined,
+          },
         });
         blob = out.blob;
         filename = out.filename;
@@ -1701,6 +1718,7 @@ export default function App() {
             onFilesDropped={handleFiles}
             onPickSample={(s) => addImageRecord(s)}
             onOpenFileDialog={() => fileInputRef.current?.click()}
+            onOpenStudioTools={() => { setStudioToolsTab("product"); setShowStudioTools(true); }}
             onQuickIntent={(intent) => {
               const targetSample =
                 intent === "erase"
@@ -3754,8 +3772,62 @@ export default function App() {
                   />
                 </div>
                 <Toggle title={t(lang, "keepExif")} checked={preserveExif} onChange={setPreserveExif} />
+                {!preserveExif && (
+                  <div className="privacy-badge">✓ {t(lang, "privacyScrubOn")}</div>
+                )}
                 <Toggle title={t(lang, "keepMtime")} checked={preserveMtime} onChange={setPreserveMtime} />
                 <Toggle title={t(lang, "cmykSoftProof")} checked={softProofCmyk} onChange={setSoftProofCmyk} />
+
+                <div className="colormatch-box">
+                  <div className="field-label" style={{ marginBottom: 4 }}>
+                    <span>{t(lang, "watermarkTitle")}</span>
+                  </div>
+                  <div className="two-col field" style={{ marginBottom: wmText.trim() ? 6 : 0 }}>
+                    <input
+                      type="text"
+                      className="num-input"
+                      placeholder={t(lang, "watermarkText")}
+                      value={wmText}
+                      onChange={(e) => setWmText(e.target.value)}
+                    />
+                    <select
+                      className="select-input"
+                      aria-label={t(lang, "watermarkPos")}
+                      value={wmPosition}
+                      onChange={(e) => setWmPosition(e.target.value as WatermarkOptions["position"])}
+                    >
+                      <option value="bottom-right">↘</option>
+                      <option value="bottom-left">↙</option>
+                      <option value="center">◎</option>
+                      <option value="tiled">⊞</option>
+                    </select>
+                  </div>
+                  {wmText.trim() && (
+                    <ResettableSlider
+                      label={t(lang, "watermarkOpacity")}
+                      value={wmOpacity}
+                      min={0.05}
+                      max={1}
+                      step={0.05}
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onChange={setWmOpacity}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
+                  )}
+                  <div className="field-label" style={{ marginTop: 6, marginBottom: 2 }}>
+                    <span>{t(lang, "targetKbLabel")}</span>
+                  </div>
+                  <input
+                    type="number"
+                    className="num-input tabular"
+                    min={0}
+                    max={25000}
+                    step={10}
+                    value={targetKb}
+                    disabled={exportFmt !== "jpg" && exportFmt !== "webp"}
+                    onChange={(e) => setTargetKb(Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
 
                 <div className="colormatch-box">
                   <div className="field-label" style={{ marginBottom: 6 }}>
@@ -3816,6 +3888,48 @@ export default function App() {
                 >
                   <Download size={14} /> {t(lang, "exportCubeLut")}
                 </button>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ width: "100%", justifyContent: "center" }}
+                  onClick={() => {
+                    setStudioToolsTab("product");
+                    setShowStudioTools(true);
+                  }}
+                >
+                  <Sparkles size={14} color="var(--accent)" /> {t(lang, "studioToolsTitle")}
+                </button>
+                {items.length >= 1 && (
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    style={{ width: "100%", justifyContent: "center" }}
+                    onClick={() => {
+                      void buildContactSheetCanvas(
+                        items.map((it) => ({
+                          name: it.record.name,
+                          width: it.record.width,
+                          height: it.record.height,
+                          src: it.result?.result_url || getImageSrc(it.record),
+                        }))
+                      ).then((cv) => {
+                        cv.toBlob((blob) => {
+                          if (!blob) return;
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement("a");
+                          a.href = url;
+                          a.download = `fovara_contact_sheet_${items.length}.png`;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                          URL.revokeObjectURL(url);
+                        }, "image/png");
+                      });
+                    }}
+                  >
+                    <LayoutGrid size={14} /> {t(lang, "exportContactSheet")}
+                  </button>
+                )}
 
                 {res && (
                   <button
@@ -4062,6 +4176,9 @@ export default function App() {
               }
               list.push({ id: "clip", group: t(lang, "histogram"), label: t(lang, "clippingOverlay"), shortcut: "J", run: () => setShowClipping((v) => !v) });
               list.push({ id: "focus", group: t(lang, "focusMode"), label: t(lang, "focusMode"), shortcut: "Tab", run: () => setFocusMode((v) => !v) });
+              list.push({ id: "st-prod", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabProduct"), run: () => { setStudioToolsTab("product"); setShowStudioTools(true); } });
+              list.push({ id: "st-pass", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabPassport"), run: () => { setStudioToolsTab("passport"); setShowStudioTools(true); } });
+              list.push({ id: "st-scan", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabScanner"), run: () => { setStudioToolsTab("scanner"); setShowStudioTools(true); } });
               list.push({ id: "cmyk", group: t(lang, "histogram"), label: t(lang, "cmykSoftProof"), run: () => setSoftProofCmyk((v) => !v) });
               list.push({
                 id: "guides",
@@ -4183,6 +4300,33 @@ export default function App() {
 
       {/* Keyboard Shortcuts Cheat-Sheet Modal (?) */}
       {showShortcuts && <ShortcutsModal lang={lang} onClose={() => setShowShortcuts(false)} />}
+
+      {/* Wave A Studio Tools Modal */}
+      {showStudioTools && (
+        <StudioToolsModal
+          lang={lang}
+          open={showStudioTools}
+          initialTab={studioToolsTab}
+          activeImage={activeItem?.record ?? null}
+          activeSrc={activeItem ? (livePreviewUrl || res?.result_url || getImageSrc(activeItem.record)) : null}
+          onClose={() => setShowStudioTools(false)}
+          onComputeSubjectMask={async (imageId) => {
+            if (isEdgeMode()) return computeEdgeSubjectMaskById(imageId, options.cutout_model);
+            return null;
+          }}
+          onAddCanvasToQueue={async (canvas, filename) => {
+            await new Promise<void>((resolve) => {
+              canvas.toBlob((blob) => {
+                if (blob) {
+                  const file = new File([blob], filename, { type: "image/png" });
+                  void handleFiles([file]);
+                }
+                resolve();
+              }, "image/png");
+            });
+          }}
+        />
+      )}
       </Suspense>
 
       {/* Transient Toast Banner */}
