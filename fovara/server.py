@@ -324,9 +324,42 @@ async def api_import_model(file: UploadFile = File(...)) -> dict[str, Any]:
 
 @app.get("/api/samples")
 def api_samples() -> dict[str, Any]:
-    items = [v for v in IMAGES.values() if v.get("is_sample")]
+    manifest_path = get_samples_dir() / "showcase" / "manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+    items = []
+    for v in IMAGES.values():
+        if not v.get("is_sample"):
+            continue
+        rec = dict(v)
+        sc = manifest.get(rec["id"])
+        if sc:
+            rec["showcase"] = {
+                "after_url": sc["after_url"],
+                "heatmap_url": sc["heatmap_url"],
+                "output_size": sc["output_size"],
+                "total_ms": sc["total_ms"],
+                "sharpness_gain_pct": sc["sharpness_gain_pct"],
+                "model_id": sc["model_id"],
+                "method_en": sc["method_en"],
+                "method_zh": sc["method_zh"],
+            }
+        items.append(rec)
     items.sort(key=lambda x: x["name"])
     return {"samples": items}
+
+
+@app.get("/samples/showcase/{filename}")
+def api_sample_showcase_file(filename: str):
+    showcase_dir = (get_samples_dir() / "showcase").resolve()
+    target = (showcase_dir / Path(filename).name).resolve()
+    if not str(target).startswith(str(showcase_dir)) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Showcase asset not found")
+    return FileResponse(target)
 
 
 @app.post("/api/images/upload")

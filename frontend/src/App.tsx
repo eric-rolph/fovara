@@ -174,6 +174,7 @@ export default function App() {
   const [showCmdPalette, setShowCmdPalette] = useState<boolean>(false);
   const [showCustomSize, setShowCustomSize] = useState<boolean>(false);
   const [copiedPng, setCopiedPng] = useState<boolean>(false);
+  const [hasGradedSinceOpen, setHasGradedSinceOpen] = useState<boolean>(false);
   const prevEdgeViewRef = useRef<ViewMode>("split");
   const desiredLocalViewRef = useRef<ViewMode | null>(null);
 
@@ -351,6 +352,27 @@ export default function App() {
   }, [activeItem]);
 
   const addImageRecord = useCallback((rec: ImageRecord) => {
+    const showcaseResult: EnhanceResult | null = rec.showcase
+      ? {
+          image_id: rec.id,
+          input_size: [rec.width, rec.height],
+          output_size: rec.showcase.output_size,
+          total_ms: rec.showcase.total_ms,
+          stage_timings_ms: { showcase_rtx5090: rec.showcase.total_ms },
+          metrics: {
+            sharpness_before: 1,
+            sharpness_after: 1 + rec.showcase.sharpness_gain_pct / 100,
+            sharpness_gain_pct: rec.showcase.sharpness_gain_pct,
+            mean_abs_diff: 0.08,
+            faces_restored: 0,
+            resolved_model_id: rec.showcase.model_id,
+          },
+          notes: [`Showcase processed with Fovara (${rec.showcase.method_en})`],
+          result_url: resolveApiUrl(rec.showcase.after_url),
+          baseline_url: getImageSrc(rec),
+          heatmap_url: resolveApiUrl(rec.showcase.heatmap_url),
+        }
+      : null;
     setItems((prev) => {
       if (prev.some((x) => x.record.id === rec.id)) return prev;
       return [
@@ -358,13 +380,17 @@ export default function App() {
         {
           record: rec,
           diagnostics: null,
-          result: null,
+          result: showcaseResult,
+          edgeResult: showcaseResult,
           jobId: null,
-          status: "idle",
+          status: showcaseResult ? "done" : "idle",
         },
       ];
     });
     setActiveId(rec.id);
+    setHasGradedSinceOpen(false);
+    setLivePreviewUrl(null);
+    if (showcaseResult) setViewMode("split");
     setZoom(1);
     setErrorMsg(null);
     setOptions((prev) => ({ ...prev, crop: null, rotate_deg: 0, straighten_deg: 0, flip_h: false, flip_v: false, enabled_face_indices: null }));
@@ -406,6 +432,7 @@ export default function App() {
   }, [handleFiles]);
 
   const commitOptions = useCallback((updater: (prev: PipelineOptions) => PipelineOptions) => {
+    setHasGradedSinceOpen(true);
     setOptions((prev) => {
       const next = updater(prev);
       if (next === prev) return prev;
@@ -632,10 +659,12 @@ export default function App() {
     const autoPicksOptical =
       options.model_id === "auto" && activeItem?.diagnostics?.recommended_pipeline?.model_id === "none";
     const hasCachedAi = Boolean(activeItem?.result);
+    const isShowcaseClean = Boolean(activeItem?.result && !activeItem.jobId && !hasGradedSinceOpen);
     if (
       !edgeReady ||
       !livePreviewOn ||
       !activeItem ||
+      isShowcaseClean ||
       (options.model_id !== "none" && !autoPicksOptical && !hasCachedAi) ||
       options.deblur_mode === "ai"
     ) {
@@ -667,6 +696,8 @@ export default function App() {
     activeItem?.record.id,
     activeItem?.diagnostics?.recommended_pipeline?.model_id,
     activeItem?.result?.result_url,
+    activeItem?.jobId,
+    hasGradedSinceOpen,
     activeJob?.status,
     options.model_id,
     options.deblur_mode,
@@ -738,14 +769,28 @@ export default function App() {
   };
 
   const handleExport = async () => {
-    if (!activeItem?.jobId) return;
+    if (!activeItem) return;
     try {
-      const { blob, filename } = await api.exportJob(activeItem.jobId, {
-        fmt: exportFmt,
-        quality: exportQuality,
-        preserve_exif: preserveExif,
-        preserve_mtime: preserveMtime,
-      });
+      let blob: Blob;
+      let filename: string;
+      if (activeItem.jobId) {
+        const out = await api.exportJob(activeItem.jobId, {
+          fmt: exportFmt,
+          quality: exportQuality,
+          preserve_exif: preserveExif,
+          preserve_mtime: preserveMtime,
+        });
+        blob = out.blob;
+        filename = out.filename;
+      } else if (activeItem.result?.result_url) {
+        const resp = await fetch(activeItem.result.result_url);
+        if (!resp.ok) throw new Error(`Export failed (HTTP ${resp.status})`);
+        blob = await resp.blob();
+        const ext = activeItem.result.result_url.toLowerCase().endsWith(".png") ? "png" : "jpg";
+        filename = `${activeItem.record.name.replace(/\.[^.]+$/, "")}_fovara_after.${ext}`;
+      } else {
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -760,14 +805,33 @@ export default function App() {
   };
 
   const handleCopyPng = async () => {
-    if (!activeItem?.jobId) return;
+    if (!activeItem) return;
     try {
-      const { blob } = await api.exportJob(activeItem.jobId, {
-        fmt: "png",
-        quality: 100,
-        preserve_exif: false,
-        preserve_mtime: false,
-      });
+      let blob: Blob;
+      if (activeItem.jobId) {
+        const out = await api.exportJob(activeItem.jobId, {
+          fmt: "png",
+          quality: 100,
+          preserve_exif: false,
+          preserve_mtime: false,
+        });
+        blob = out.blob;
+      } else if (activeItem.result?.result_url) {
+        const resp = await fetch(activeItem.result.result_url);
+        if (!resp.ok) throw new Error(`Copy failed (HTTP ${resp.status})`);
+        const raw = await resp.blob();
+        if (raw.type === "image/png") {
+          blob = raw;
+        } else {
+          const bm = await createImageBitmap(raw);
+          const cv = document.createElement("canvas");
+          cv.width = bm.width; cv.height = bm.height;
+          cv.getContext("2d")!.drawImage(bm, 0, 0);
+          blob = await new Promise<Blob>((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error("PNG encode failed"))), "image/png"));
+        }
+      } else {
+        return;
+      }
       if (navigator.clipboard && typeof ClipboardItem !== "undefined") {
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
       }

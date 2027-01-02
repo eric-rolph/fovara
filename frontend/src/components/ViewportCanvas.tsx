@@ -14,7 +14,7 @@ import {
   MousePointer2,
   X,
 } from "lucide-react";
-import { getImageSrc, getThumbSrc } from "../api";
+import { getImageSrc, getThumbSrc, resolveApiUrl } from "../api";
 import { t, translateRuntimeStatus, translateSampleName, type Lang } from "../i18n";
 import type { CropRect, EnhanceResult, ImageRecord, JobRecord, ToolMode, ViewMode } from "../types";
 
@@ -113,6 +113,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [planeSize, setPlaneSize] = useState({ w: 800, h: 600 });
   const [busyScratch, setBusyScratch] = useState(false);
   const [cropAspect, setCropAspect] = useState<string>("free");
+  const [sampleSplits, setSampleSplits] = useState<Record<string, number>>({});
 
   const lastMouse = useRef({ x: 0, y: 0 });
   const isDrawing = useRef(false);
@@ -619,17 +620,48 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                     {t(lang, "orSample")}
                   </div>
                   <div className="sample-strip">
-                    {samples.map((s) => (
-                      <button
-                        key={s.id}
-                        className="sample-tile"
-                        onClick={() => onPickSample(s)}
-                        title={s.name}
-                      >
-                        <img src={getThumbSrc(s)} alt={translateSampleName(lang, s.name)} />
-                        <span>{translateSampleName(lang, s.name)}</span>
-                      </button>
-                    ))}
+                    {samples.map((s) => {
+                      const splitPct = sampleSplits[s.id] ?? 0.5;
+                      const afterUrl = s.showcase ? resolveApiUrl(s.showcase.after_url) : "";
+                      const methodLabel = s.showcase ? (lang === "zh" ? s.showcase.method_zh : s.showcase.method_en) : "";
+                      return (
+                        <button
+                          key={s.id}
+                          className="sample-tile"
+                          onClick={() => onPickSample(s)}
+                          onMouseMove={(e) => {
+                            if (!s.showcase) return;
+                            const wipe = e.currentTarget.querySelector(".sample-wipe") as HTMLElement | null;
+                            if (!wipe) return;
+                            const r = wipe.getBoundingClientRect();
+                            const frac = Math.max(0.08, Math.min(0.92, (e.clientX - r.left) / Math.max(1, r.width)));
+                            setSampleSplits((prev) => ({ ...prev, [s.id]: frac }));
+                          }}
+                          onMouseLeave={() => setSampleSplits((prev) => ({ ...prev, [s.id]: 0.5 }))}
+                          title={methodLabel ? `${translateSampleName(lang, s.name)} — ${methodLabel}` : s.name}
+                        >
+                          <div className="sample-wipe">
+                            {s.showcase ? (
+                              <>
+                                <img src={afterUrl} alt={`${translateSampleName(lang, s.name)} ${t(lang, "after")}`} />
+                                <img
+                                  src={getThumbSrc(s)}
+                                  alt={`${translateSampleName(lang, s.name)} ${t(lang, "before")}`}
+                                  style={{ clipPath: `inset(0 ${(1 - splitPct) * 100}% 0 0)` }}
+                                />
+                                <div className="sample-wipe-divider" style={{ left: `${splitPct * 100}%` }} />
+                                <span className="sample-wipe-tag l">{t(lang, "before")}</span>
+                                <span className="sample-wipe-tag r">{t(lang, "after")}</span>
+                              </>
+                            ) : (
+                              <img src={getThumbSrc(s)} alt={translateSampleName(lang, s.name)} />
+                            )}
+                          </div>
+                          <span className="sample-tile-title">{translateSampleName(lang, s.name)}</span>
+                          {methodLabel && <span className="sample-tile-method">{methodLabel}</span>}
+                        </button>
+                      );
+                    })}
                   </div>
                 </>
               )}

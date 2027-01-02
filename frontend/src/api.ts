@@ -278,10 +278,26 @@ export const api = {
       return data;
     } catch {
       const fallback: ImageRecord[] = [
-        { id: "sample_compressed_landscape", name: "compressed_landscape.jpg", url: "/samples/compressed_landscape.jpg", width: 480, height: 320, has_alpha: false, bit_depth: 8, original_format: "JPEG", is_sample: true, size_bytes: 5866 },
-        { id: "sample_soft_ui_screenshot", name: "soft_ui_screenshot.jpg", url: "/samples/soft_ui_screenshot.jpg", width: 280, height: 160, has_alpha: false, bit_depth: 8, original_format: "JPEG", is_sample: true, size_bytes: 4285 },
-        { id: "sample_cel_illustration", name: "cel_illustration.png", url: "/samples/cel_illustration.png", width: 192, height: 192, has_alpha: false, bit_depth: 8, original_format: "PNG", is_sample: true, size_bytes: 7069 },
-        { id: "sample_vintage_scratched_bw", name: "vintage_scratched_bw.png", url: "/samples/vintage_scratched_bw.png", width: 480, height: 320, has_alpha: false, bit_depth: 8, original_format: "PNG", is_sample: true, size_bytes: 142126 },
+        {
+          id: "sample_compressed_landscape", name: "compressed_landscape.jpg", url: "/samples/compressed_landscape.jpg",
+          width: 640, height: 426, has_alpha: false, bit_depth: 8, original_format: "JPEG", is_sample: true, size_bytes: 24731,
+          showcase: { after_url: "/samples/showcase/compressed_landscape_after.jpg", heatmap_url: "/samples/showcase/compressed_landscape_heatmap.jpg", output_size: [2560, 1704], total_ms: 3905.7, sharpness_gain_pct: 27390.5, model_id: "web_photo", method_en: "De-JPEG + Web Photo 4×", method_zh: "去块 + 网络照片 4×" },
+        },
+        {
+          id: "sample_soft_ui_screenshot", name: "soft_ui_screenshot.jpg", url: "/samples/soft_ui_screenshot.jpg",
+          width: 960, height: 600, has_alpha: false, bit_depth: 8, original_format: "JPEG", is_sample: true, size_bytes: 63364,
+          showcase: { after_url: "/samples/showcase/soft_ui_screenshot_after.png", heatmap_url: "/samples/showcase/soft_ui_screenshot_heatmap.jpg", output_size: [1920, 1200], total_ms: 1667.3, sharpness_gain_pct: 806.5, model_id: "general", method_en: "Crisp UI 2×", method_zh: "清晰界面 2×" },
+        },
+        {
+          id: "sample_cel_illustration", name: "cel_illustration.png", url: "/samples/cel_illustration.png",
+          width: 384, height: 384, has_alpha: false, bit_depth: 8, original_format: "PNG", is_sample: true, size_bytes: 269612,
+          showcase: { after_url: "/samples/showcase/cel_illustration_after.jpg", heatmap_url: "/samples/showcase/cel_illustration_heatmap.jpg", output_size: [1536, 1536], total_ms: 414.7, sharpness_gain_pct: 596.9, model_id: "art", method_en: "Art & Anime 4×", method_zh: "动漫插画 4×" },
+        },
+        {
+          id: "sample_vintage_scratched_bw", name: "vintage_scratched_bw.png", url: "/samples/vintage_scratched_bw.png",
+          width: 640, height: 426, has_alpha: false, bit_depth: 8, original_format: "PNG", is_sample: true, size_bytes: 350964,
+          showcase: { after_url: "/samples/showcase/vintage_scratched_bw_after.jpg", heatmap_url: "/samples/showcase/vintage_scratched_bw_heatmap.jpg", output_size: [1280, 852], total_ms: 1885.5, sharpness_gain_pct: 826.1, model_id: "general", method_en: "LaMa + Colorize 2×", method_zh: "去划痕 + 上色 2×" },
+        },
       ];
       registerEdgeSamples(fallback);
       return { samples: fallback };

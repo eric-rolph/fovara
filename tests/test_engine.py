@@ -432,8 +432,17 @@ def test_autopilot_resolves_distinct_models_per_archetype():
     assert m_ui["auto_used"] is True
     assert r_ui.model_id in ("text", "web_photo", "general", "balanced_2x")
 
-    # 2. Cel illustration -> art / general (4x)
-    art = load_image(SAMPLES_DIR / "cel_illustration.png").rgb
+    # 2. Painterly studio illustration sample routes cleanly via Autopilot; flat-cel fixture must route to art/general (4x)
+    cel_sample = load_image(SAMPLES_DIR / "cel_illustration.png").rgb
+    r_cel, m_cel = resolve_auto_options(cel_sample, PipelineOptions(model_id="auto"))
+    assert m_cel["auto_used"] is True and r_cel.model_id in ("art", "general", "web_photo", "photo_pro")
+
+    art = np.full((256, 256, 3), (0.94, 0.90, 0.78), dtype=np.float32)
+    cv2.rectangle(art, (24, 140), (232, 240), (0.20, 0.42, 0.68), -1)
+    cv2.circle(art, (128, 108), 54, (0.95, 0.45, 0.32), -1)
+    cv2.circle(art, (128, 108), 54, (0.08, 0.08, 0.12), 4)
+    cv2.rectangle(art, (40, 152), (100, 224), (0.30, 0.72, 0.52), -1)
+    cv2.rectangle(art, (40, 152), (100, 224), (0.08, 0.08, 0.12), 3)
     r_art, m_art = resolve_auto_options(art, PipelineOptions(model_id="auto"))
     assert m_art["auto_used"] is True
     assert r_art.model_id in ("art", "general")

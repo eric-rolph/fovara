@@ -46,6 +46,17 @@ export interface ModelInfo {
   terms_notice?: string;
 }
 
+export interface SampleShowcase {
+  after_url: string;
+  heatmap_url: string;
+  output_size: [number, number];
+  total_ms: number;
+  sharpness_gain_pct: number;
+  model_id: string;
+  method_en: string;
+  method_zh: string;
+}
+
 export interface ImageRecord {
   id: string;
   name: string;
@@ -58,6 +69,7 @@ export interface ImageRecord {
   original_format: string;
   is_sample: boolean;
   size_bytes: number;
+  showcase?: SampleShowcase;
 }
 
 export interface FaceDetection {
