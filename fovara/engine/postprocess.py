@@ -9,6 +9,48 @@ import numpy as np
 from .sharpen import SharpenOptions, apply_optical_sharpen
 
 
+def apply_lens_geometry(
+    rgb: np.ndarray,
+    alpha: np.ndarray | None = None,
+    *,
+    lens_distortion: float = 0.0,
+    perspective_v: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Correct radial barrel/pincushion lens distortion and vertical architectural keystone without black corners."""
+    k = float(np.clip(lens_distortion, -1.0, 1.0)) * 0.28
+    pv = float(np.clip(perspective_v, -1.0, 1.0))
+    if abs(k) < 1e-3 and abs(pv) < 1e-3:
+        return rgb, alpha
+    h, w = rgb.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx = (xx / max(1.0, w - 1.0)) * 2.0 - 1.0
+    ny = (yy / max(1.0, h - 1.0)) * 2.0 - 1.0
+
+    # Gentle edge-inscribe zoom prevents corner clipping
+    zoom = 1.0 / ((1.0 + max(0.0, k) * 1.4) * (1.0 + abs(pv) * 0.22))
+    zx = nx * zoom
+    zy = ny * zoom
+
+    # Vertical keystone inverse warp
+    denom = np.maximum(0.45, 1.0 + pv * 0.14 * zy)
+    kx = zx * (1.0 + pv * 0.22 * zy)
+    ky = zy / denom
+
+    # Radial barrel/pincushion warp
+    r2 = kx * kx + ky * ky
+    radial = 1.0 + k * r2
+    sx = ((kx * radial + 1.0) * 0.5) * max(1.0, w - 1.0)
+    sy = ((ky * radial + 1.0) * 0.5) * max(1.0, h - 1.0)
+
+    out = cv2.remap(rgb.astype(np.float32), sx, sy, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+    out = np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+    a_out = None
+    if alpha is not None:
+        a_out = cv2.remap(alpha.astype(np.float32), sx, sy, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        a_out = np.ascontiguousarray(np.clip(a_out, 0.0, 1.0), dtype=np.float32)
+    return out, a_out
+
+
 def apply_pre_edits(
     rgb: np.ndarray,
     alpha: np.ndarray | None,
@@ -18,6 +60,8 @@ def apply_pre_edits(
     straighten_deg: float = 0.0,
     flip_h: bool = False,
     flip_v: bool = False,
+    lens_distortion: float = 0.0,
+    perspective_v: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Apply normalized crop, 90-deg rotation, straighten angle, and flips."""
     out = rgb
@@ -82,6 +126,9 @@ def apply_pre_edits(
         out = np.ascontiguousarray(out[::-1, :, :])
         if a is not None:
             a = np.ascontiguousarray(a[::-1, :])
+
+    if abs(lens_distortion) > 0.005 or abs(perspective_v) > 0.005:
+        out, a = apply_lens_geometry(out, a, lens_distortion=lens_distortion, perspective_v=perspective_v)
 
     return out, a
 

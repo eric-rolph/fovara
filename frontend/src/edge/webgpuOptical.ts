@@ -834,6 +834,64 @@ fn depthBokeh(@builtin(global_invocation_id) gid: vec3<u32>) {
   dbOut[i] = packRgba(acc / max(1e-5, wSum), aByte);
 }
 
+// 6. Lens Distortion & Vertical Architectural Keystone Warp
+struct LensUniform {
+  w: u32,
+  h: u32,
+  k1: f32,
+  perspV: f32,
+}
+
+@group(0) @binding(0) var<uniform> lwU: LensUniform;
+@group(0) @binding(1) var<storage, read> lwIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> lwOut: array<u32>;
+
+fn sampleRgbaBilinear(fx: f32, fy: f32, w: i32, h: i32) -> vec4<f32> {
+  let x0 = clamp(i32(floor(fx)), 0, w - 1);
+  let y0 = clamp(i32(floor(fy)), 0, h - 1);
+  let x1 = min(w - 1, x0 + 1);
+  let y1 = min(h - 1, y0 + 1);
+  let tx = clamp(fx - floor(fx), 0.0, 1.0);
+  let ty = clamp(fy - floor(fy), 0.0, 1.0);
+  let p00 = lwIn[y0 * w + x0];
+  let p10 = lwIn[y0 * w + x1];
+  let p01 = lwIn[y1 * w + x0];
+  let p11 = lwIn[y1 * w + x1];
+  let c00 = vec4<f32>(unpackRgb(p00), f32((p00 >> 24u) & 0xffu) / 255.0);
+  let c10 = vec4<f32>(unpackRgb(p10), f32((p10 >> 24u) & 0xffu) / 255.0);
+  let c01 = vec4<f32>(unpackRgb(p01), f32((p01 >> 24u) & 0xffu) / 255.0);
+  let c11 = vec4<f32>(unpackRgb(p11), f32((p11 >> 24u) & 0xffu) / 255.0);
+  return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+@compute @workgroup_size(16, 16)
+fn lensWarp(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(lwU.w);
+  let h = i32(lwU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let fw = max(1.0, f32(w - 1));
+  let fh = max(1.0, f32(h - 1));
+  let nx = (f32(x) / fw) * 2.0 - 1.0;
+  let ny = (f32(y) / fh) * 2.0 - 1.0;
+  let k = lwU.k1 * 0.28;
+  let pv = lwU.perspV;
+  let zoom = 1.0 / ((1.0 + max(0.0, k) * 1.4) * (1.0 + abs(pv) * 0.22));
+  let zx = nx * zoom;
+  let zy = ny * zoom;
+  let denom = max(0.45, 1.0 + pv * 0.14 * zy);
+  let kx = zx * (1.0 + pv * 0.22 * zy);
+  let ky = zy / denom;
+  let r2 = kx * kx + ky * ky;
+  let radial = 1.0 + k * r2;
+  let sx = ((kx * radial + 1.0) * 0.5) * fw;
+  let sy = ((ky * radial + 1.0) * 0.5) * fh;
+  let c = sampleRgbaBilinear(sx, sy, w, h);
+  let ab = u32(round(clamp(c.w, 0.0, 1.0) * 255.0)) << 24u;
+  lwOut[y * w + x] = packRgba(c.xyz, ab);
+}
+
 @compute @workgroup_size(16, 16)
 fn lanczosV(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= rzP.dstW || gid.y >= rzP.dstH) { return; }
@@ -1186,6 +1244,64 @@ fn depthBokeh(@builtin(global_invocation_id) gid: vec3<u32>) {
     wSum += wBloom;
   }
   dbOut[i] = packRgba(acc / max(1e-5, wSum), aByte);
+}
+
+// 6. Lens Distortion & Vertical Architectural Keystone Warp
+struct LensUniform {
+  w: u32,
+  h: u32,
+  k1: f32,
+  perspV: f32,
+}
+
+@group(0) @binding(0) var<uniform> lwU: LensUniform;
+@group(0) @binding(1) var<storage, read> lwIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> lwOut: array<u32>;
+
+fn sampleRgbaBilinear(fx: f32, fy: f32, w: i32, h: i32) -> vec4<f32> {
+  let x0 = clamp(i32(floor(fx)), 0, w - 1);
+  let y0 = clamp(i32(floor(fy)), 0, h - 1);
+  let x1 = min(w - 1, x0 + 1);
+  let y1 = min(h - 1, y0 + 1);
+  let tx = clamp(fx - floor(fx), 0.0, 1.0);
+  let ty = clamp(fy - floor(fy), 0.0, 1.0);
+  let p00 = lwIn[y0 * w + x0];
+  let p10 = lwIn[y0 * w + x1];
+  let p01 = lwIn[y1 * w + x0];
+  let p11 = lwIn[y1 * w + x1];
+  let c00 = vec4<f32>(unpackRgb(p00), f32((p00 >> 24u) & 0xffu) / 255.0);
+  let c10 = vec4<f32>(unpackRgb(p10), f32((p10 >> 24u) & 0xffu) / 255.0);
+  let c01 = vec4<f32>(unpackRgb(p01), f32((p01 >> 24u) & 0xffu) / 255.0);
+  let c11 = vec4<f32>(unpackRgb(p11), f32((p11 >> 24u) & 0xffu) / 255.0);
+  return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+@compute @workgroup_size(16, 16)
+fn lensWarp(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(lwU.w);
+  let h = i32(lwU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let fw = max(1.0, f32(w - 1));
+  let fh = max(1.0, f32(h - 1));
+  let nx = (f32(x) / fw) * 2.0 - 1.0;
+  let ny = (f32(y) / fh) * 2.0 - 1.0;
+  let k = lwU.k1 * 0.28;
+  let pv = lwU.perspV;
+  let zoom = 1.0 / ((1.0 + max(0.0, k) * 1.4) * (1.0 + abs(pv) * 0.22));
+  let zx = nx * zoom;
+  let zy = ny * zoom;
+  let denom = max(0.45, 1.0 + pv * 0.14 * zy);
+  let kx = zx * (1.0 + pv * 0.22 * zy);
+  let ky = zy / denom;
+  let r2 = kx * kx + ky * ky;
+  let radial = 1.0 + k * r2;
+  let sx = ((kx * radial + 1.0) * 0.5) * fw;
+  let sy = ((ky * radial + 1.0) * 0.5) * fh;
+  let c = sampleRgbaBilinear(sx, sy, w, h);
+  let ab = u32(round(clamp(c.w, 0.0, 1.0) * 255.0)) << 24u;
+  lwOut[y * w + x] = packRgba(c.xyz, ab);
 }
 
 @group(0) @binding(0) var<uniform> tgU: GradeUniform;
@@ -1557,6 +1673,7 @@ async function ensureDevice(): Promise<{ device: GpuDeviceLike; pipes: Record<st
       "freqSeparation",
       "studioRelight",
       "depthBokeh",
+      "lensWarp",
     ]) {
       pipes[entry] = device.createComputePipeline({
         layout: "auto",
@@ -1596,6 +1713,7 @@ export async function runWebGpuFullGradeAndSharpen(
   const noiseSigma = estimateQuickNoise(rgba, w, h);
   const bypass = new Set(opts.bypass_stages ?? []);
 
+  const hasLens = !bypass.has("lens") && (Math.abs(opts.lens_distortion ?? 0) > 0.005 || Math.abs(opts.perspective_v ?? 0) > 0.005);
   const hasDenoise = !bypass.has("denoise") && ((opts.denoise_luma ?? 0) > 0.005 || (opts.denoise_chroma ?? 0) > 0.005);
   const hasPreGrade =
     (opts.defringe ?? 0) > 0.005 ||
@@ -1733,6 +1851,20 @@ export async function runWebGpuFullGradeAndSharpen(
 
     const gUni = hasPreGrade || hasPostGrade ? mkGradeUniform() : null;
     let curBuf: GpuBufferLike = rawInBuf;
+
+    if (hasLens) {
+      const lwOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const ab = new ArrayBuffer(16);
+      new Uint32Array(ab)[0] = w;
+      new Uint32Array(ab)[1] = h;
+      new Float32Array(ab)[2] = Math.max(-1, Math.min(1, opts.lens_distortion ?? 0));
+      new Float32Array(ab)[3] = Math.max(-1, Math.min(1, opts.perspective_v ?? 0));
+      const lwU = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(lwU, 0, new Uint8Array(ab));
+      toDestroy.push(lwU);
+      dispatch("lensWarp", [lwU, curBuf, lwOut]);
+      curBuf = lwOut;
+    }
 
     if (hasDenoise) {
       const bdOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);

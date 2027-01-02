@@ -1931,15 +1931,17 @@ function preserveAlphaChannel(src: HTMLCanvasElement, dst: HTMLCanvasElement): v
 
 export async function runEdgeOpticalPreview(
   imageId: string,
-  rawOptions: PipelineOptions
+  rawOptions: PipelineOptions,
+  preferredSourceUrl?: string | null
 ): Promise<string | null> {
   const entry = EDGE_IMAGES.get(imageId);
   if (!entry) return null;
   const { resolved: options } = await resolveEdgeAutoOptions(imageId, rawOptions);
+  const depthMap = getCachedDepthMap(imageId);
 
-  // Instant non-destructive re-grade on cached post-AI canvas (or optical proxy)
+  // Instant non-destructive re-grade on cached post-AI canvas (when available)
   const aiCached = AI_BASE_CACHE.get(imageId);
-  if (aiCached && options.model_id !== "none") {
+  if (aiCached && options.model_id !== "none" && !preferredSourceUrl) {
     const maxPrev = 1080;
     const sc = Math.min(1, maxPrev / Math.max(aiCached.canvas.width, aiCached.canvas.height));
     const pw = Math.max(1, Math.round(aiCached.canvas.width * sc));
@@ -1950,16 +1952,26 @@ export async function runEdgeOpticalPreview(
     const bClone = document.createElement("canvas");
     bClone.width = pw; bClone.height = ph;
     bClone.getContext("2d")!.drawImage(aiCached.baseline, 0, 0, pw, ph);
-    await applyPolishCanvasAsync(clone, bClone, options, null, `ai_prev_${imageId}_${aiCached.sig}_${pw}x${ph}`);
+    await applyPolishCanvasAsync(
+      clone,
+      bClone,
+      options,
+      null,
+      `ai_prev_${imageId}_${aiCached.sig}_${pw}x${ph}`,
+      depthMap && depthMap.length === pw * ph ? depthMap : null
+    );
     const blob = await canvasToBlob(clone, entry.record.has_alpha ? "image/png" : "image/jpeg", 0.9);
     return URL.createObjectURL(blob);
   }
 
-  let proxy = PREVIEW_PROXY_CACHE.get(imageId);
+  // Grade crisp preferred source (e.g. RTX 5090 showcase after_url or enhanced result) live on WebGPU!
+  const srcUrl = preferredSourceUrl || entry.url;
+  const proxyKey = preferredSourceUrl ? `${imageId}::${preferredSourceUrl}` : imageId;
+  let proxy = PREVIEW_PROXY_CACHE.get(proxyKey);
   if (!proxy) {
-    const img = await loadHtmlImage(entry.url);
-    proxy = imageToCanvas(img, 960);
-    PREVIEW_PROXY_CACHE.set(imageId, proxy);
+    const img = await loadHtmlImage(srcUrl);
+    proxy = imageToCanvas(img, preferredSourceUrl ? 1080 : 960);
+    PREVIEW_PROXY_CACHE.set(proxyKey, proxy);
   }
   const work = applyPreEditsCanvas(
     proxy,
@@ -1978,7 +1990,8 @@ export async function runEdgeOpticalPreview(
     work,
     options,
     null,
-    `opt_prev_${imageId}_${work.width}x${work.height}_${options.rotate_deg}_${options.flip_h}_${options.flip_v}`
+    `opt_prev_${proxyKey}_${work.width}x${work.height}_${options.rotate_deg}_${options.flip_h}_${options.flip_v}`,
+    depthMap && depthMap.length === work.width * work.height ? depthMap : null
   );
   const blob = await canvasToBlob(clone, entry.record.has_alpha ? "image/png" : "image/jpeg", 0.9);
   return URL.createObjectURL(blob);
@@ -2355,6 +2368,8 @@ export async function runEdgeArena(
         relight_y: -0.45,
         relight_warmth: 0.25,
         bypass_stages: [],
+        lens_distortion: 0,
+        perspective_v: 0,
         auto_tone: false,
         bg_mode: "keep",
         bg_blur_radius: 14,
@@ -2377,7 +2392,51 @@ export async function runEdgeArena(
   return { entries, baseline_url: "", input_size: [0, 0] };
 }
 
-export async function exportEdgeJob(jobId: string, fmt: string, quality: number): Promise<{ blob: Blob; filename: string }> {
+export function applyStudioFrameCanvas(
+  src: HTMLCanvasElement,
+  style: "none" | "white" | "dark" | "polaroid",
+  caption = ""
+): HTMLCanvasElement {
+  if (style === "none") return src;
+  const w = src.width;
+  const h = src.height;
+  const shortSide = Math.min(w, h);
+  const pad = Math.max(16, Math.round(shortSide * (style === "polaroid" ? 0.06 : 0.055)));
+  const bottom =
+    style === "polaroid"
+      ? Math.max(48, Math.round(shortSide * 0.16))
+      : caption.trim()
+      ? Math.max(40, Math.round(shortSide * 0.10))
+      : pad;
+  const out = document.createElement("canvas");
+  out.width = w + pad * 2;
+  out.height = h + pad + bottom;
+  const ctx = out.getContext("2d")!;
+  const isDark = style === "dark";
+  ctx.fillStyle = isDark ? "#121318" : "#f7f6f2";
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(src, pad, pad);
+  // Subtle gallery hairline around print
+  ctx.strokeStyle = isDark ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.12)";
+  ctx.lineWidth = Math.max(1, Math.round(shortSide * 0.002));
+  ctx.strokeRect(pad - 0.5, pad - 0.5, w + 1, h + 1);
+  if (caption.trim()) {
+    const fSize = Math.max(14, Math.round(shortSide * 0.032));
+    ctx.fillStyle = isDark ? "#c8cdd8" : "#3a3d45";
+    ctx.font = `500 ${fSize}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(caption.trim(), out.width / 2, h + pad + bottom / 2);
+  }
+  return out;
+}
+
+export async function exportEdgeJob(
+  jobId: string,
+  fmt: string,
+  quality: number,
+  frameOpts?: { style: "none" | "white" | "dark" | "polaroid"; caption?: string }
+): Promise<{ blob: Blob; filename: string }> {
   const art = edgeArtifacts.get(jobId);
   if (!art) throw new Error("Enhanced image not found in memory");
   const stem = art.filename.replace(/\.[^.]+$/, "");
@@ -2396,12 +2455,17 @@ export async function exportEdgeJob(jobId: string, fmt: string, quality: number)
   }
   const mime = fmt === "jpg" || fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
   const ext = fmt === "jpg" || fmt === "jpeg" ? "jpg" : fmt === "webp" ? "webp" : "png";
-  if (mime === "image/png") return { blob: art.blob, filename: `${stem}.png` };
+  const wantFrame = Boolean(frameOpts && frameOpts.style !== "none");
+  if (mime === "image/png" && !wantFrame) return { blob: art.blob, filename: `${stem}.png` };
   const url = URL.createObjectURL(art.blob);
   const img = await loadHtmlImage(url);
-  const cv = imageToCanvas(img, 4096);
+  let cv = imageToCanvas(img, 4096);
   URL.revokeObjectURL(url);
-  const blob = await canvasToBlob(cv, mime, Math.max(0.1, Math.min(1, quality / 100)));
+  if (wantFrame && frameOpts) {
+    cv = applyStudioFrameCanvas(cv, frameOpts.style, frameOpts.caption || "");
+  }
+  const rawBlob = await canvasToBlob(cv, mime, Math.max(0.1, Math.min(1, quality / 100)));
+  const blob = mime === "image/png" && art.options ? await injectPngRecipe(rawBlob, art.options) : rawBlob;
   return { blob, filename: `${stem}.${ext}` };
 }
 

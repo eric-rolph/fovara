@@ -137,6 +137,8 @@ export interface PipelineOptions {
   straighten_deg: number;
   flip_h: boolean;
   flip_v: boolean;
+  lens_distortion: number;
+  perspective_v: number;
   color_lock: number;
   deblur_mode: "off" | "auto" | "auto_motion" | "defocus" | "motion" | "ai";
   deblur_radius: number;
@@ -296,6 +298,8 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   straighten_deg: 0,
   flip_h: false,
   flip_v: false,
+  lens_distortion: 0.0,
+  perspective_v: 0.0,
   color_lock: 0.4,
   deblur_mode: "off",
   deblur_radius: 1.4,

@@ -57,6 +57,8 @@ class PipelineOptions:
     straighten_deg: float = 0.0
     flip_h: bool = False
     flip_v: bool = False
+    lens_distortion: float = 0.0
+    perspective_v: float = 0.0
     # Post-processing polish & optical sharpening
     color_lock: float = 0.0
     sharpen_amount: float = 0.0
@@ -212,8 +214,9 @@ def run_pipeline(
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Enhancement cancelled")
 
-    # 1. Pre-edits (crop / rotate / straighten / flip)
+    # 1. Pre-edits (crop / rotate / straighten / flip / lens geometry)
     t0 = time.perf_counter()
+    bypass_early = set(options.bypass_stages or [])
     work, work_alpha = apply_pre_edits(
         rgb,
         alpha,
@@ -222,6 +225,8 @@ def run_pipeline(
         straighten_deg=options.straighten_deg,
         flip_h=options.flip_h,
         flip_v=options.flip_v,
+        lens_distortion=0.0 if "lens" in bypass_early else options.lens_distortion,
+        perspective_v=0.0 if "lens" in bypass_early else options.perspective_v,
     )
     # 1b. Resolve Autopilot `model_id="auto"` per image (works identically for single & mixed batches)
     options, auto_meta = resolve_auto_options(work, options, has_alpha=work_alpha is not None)

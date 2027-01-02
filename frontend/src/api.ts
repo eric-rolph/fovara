@@ -376,8 +376,8 @@ export const api = {
     );
     return res.recipe;
   },
-  runEdgeOpticalPreview: (imageId: string, options: PipelineOptions): Promise<string | null> =>
-    runEdgeOpticalPreview(imageId, options),
+  runEdgeOpticalPreview: (imageId: string, options: PipelineOptions, preferredSourceUrl?: string | null): Promise<string | null> =>
+    runEdgeOpticalPreview(imageId, options, preferredSourceUrl),
   estimateHorizonAngle: (imageId: string): Promise<number> => estimateHorizonAngle(imageId),
   runEdgeBatchZip: (
     imageIds: string[],
@@ -450,10 +450,11 @@ export const api = {
       preserve_exif: boolean;
       preserve_mtime: boolean;
       filename?: string;
+      frameOpts?: { style: "none" | "white" | "dark" | "polaroid"; caption?: string };
     }
   ) => {
     if (edgeMode) {
-      return exportEdgeJob(jobId, payload.fmt, payload.quality);
+      return exportEdgeJob(jobId, payload.fmt, payload.quality, payload.frameOpts);
     }
     const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/export`), {
       method: "POST",

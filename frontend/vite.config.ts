@@ -38,5 +38,22 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom"],
+          icons: ["lucide-react"],
+          "edge-engine": [
+            "./src/edge/webgpuEngine.ts",
+            "./src/edge/webgpuOptical.ts",
+            "./src/edge/opticalSharpen.ts",
+            "./src/edge/inpaintBrowser.ts",
+            "./src/edge/pngRecipe.ts",
+            "./src/edge/psdWriter.ts",
+            "./src/edge/zipStore.ts",
+          ],
+        },
+      },
+    },
   },
 });

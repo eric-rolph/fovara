@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { t, type Lang } from "../i18n";
 import type { EnhanceResult } from "../types";
 
+export type ScopeMode = "hist" | "parade" | "wave";
+
 interface HistogramPanelProps {
   lang: Lang;
   sourceUrl: string | null;
@@ -27,6 +29,7 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [stats, setStats] = useState<HistStats | null>(null);
+  const [scope, setScope] = useState<ScopeMode>("hist");
 
   useEffect(() => {
     if (!sourceUrl || !canvasRef.current) {
@@ -38,7 +41,7 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
     img.crossOrigin = "anonymous";
     img.onload = () => {
       if (!alive || !canvasRef.current) return;
-      const sampleW = 224;
+      const sampleW = 240;
       const sampleH = Math.max(24, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * sampleW));
       const off = document.createElement("canvas");
       off.width = sampleW;
@@ -76,7 +79,6 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
         return;
       }
 
-      // Dynamic range from p02..p98 of luminance
       let acc = 0, p02 = 0, p98 = 255;
       const t02 = opaque * 0.02;
       const t98 = opaque * 0.98;
@@ -101,55 +103,115 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
       ctx.fillStyle = "#0b0c0f";
       ctx.fillRect(0, 0, W, H);
 
-      // Subtle quartile gridlines
-      ctx.strokeStyle = "rgba(255,255,255,0.06)";
+      if (scope === "hist") {
+        ctx.strokeStyle = "rgba(255,255,255,0.06)";
+        ctx.lineWidth = 1;
+        for (const q of [0.25, 0.5, 0.75]) {
+          const x = Math.round(W * q) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, H);
+          ctx.stroke();
+        }
+        let maxVal = 1;
+        for (let i = 3; i < 253; i++) {
+          if (rBins[i] > maxVal) maxVal = rBins[i];
+          if (gBins[i] > maxVal) maxVal = gBins[i];
+          if (bBins[i] > maxVal) maxVal = bBins[i];
+        }
+        const drawChannel = (bins: Uint32Array, fill: string, stroke: string) => {
+          ctx.beginPath();
+          ctx.moveTo(0, H);
+          for (let i = 0; i < 256; i++) {
+            const x = (i / 255) * W;
+            const v = Math.min(1, bins[i] / maxVal);
+            ctx.lineTo(x, H - v * (H - 4));
+          }
+          ctx.lineTo(W, H);
+          ctx.closePath();
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        };
+        ctx.globalCompositeOperation = "screen";
+        drawChannel(rBins, "rgba(239, 68, 68, 0.28)", "rgba(239, 68, 68, 0.78)");
+        drawChannel(gBins, "rgba(34, 197, 94, 0.25)", "rgba(34, 197, 94, 0.78)");
+        drawChannel(bBins, "rgba(59, 130, 246, 0.28)", "rgba(59, 130, 246, 0.82)");
+        ctx.globalCompositeOperation = "source-over";
+        drawChannel(lBins, "rgba(244, 245, 247, 0.14)", "rgba(244, 245, 247, 0.52)");
+        return;
+      }
+
+      // Broadcast IRE graticule lines (25/50/75%) for Parade & Waveform
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
       ctx.lineWidth = 1;
       for (const q of [0.25, 0.5, 0.75]) {
-        const x = Math.round(W * q) + 0.5;
+        const y = Math.round(H * q) + 0.5;
         ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, H);
+        ctx.moveTo(0, y);
+        ctx.lineTo(W, y);
         ctx.stroke();
       }
 
-      // Soft max ignores pure 0/255 spikes so midtones stay readable
-      let maxVal = 1;
-      for (let i = 3; i < 253; i++) {
-        if (rBins[i] > maxVal) maxVal = rBins[i];
-        if (gBins[i] > maxVal) maxVal = gBins[i];
-        if (bBins[i] > maxVal) maxVal = bBins[i];
-      }
+      const outImg = ctx.getImageData(0, 0, W, H);
+      const outD = outImg.data;
+      const gain = Math.max(8, Math.round(620 / Math.max(24, sampleH)));
 
-      const drawChannel = (bins: Uint32Array, fill: string, stroke: string) => {
-        ctx.beginPath();
-        ctx.moveTo(0, H);
-        for (let i = 0; i < 256; i++) {
-          const x = (i / 255) * W;
-          const v = Math.min(1, bins[i] / maxVal);
-          const y = H - v * (H - 4);
-          ctx.lineTo(x, y);
+      if (scope === "parade") {
+        const colW = Math.floor(W / 3);
+        const addDot = (x: number, y: number, ch: 0 | 1 | 2) => {
+          if (x < 0 || x >= W || y < 0 || y >= H) return;
+          const idx = (y * W + x) * 4;
+          outD[idx + ch] = Math.min(255, outD[idx + ch] + gain);
+          // Slight desaturation tint so bright trace hits read vividly
+          const other = Math.round(gain * 0.22);
+          outD[idx + ((ch + 1) % 3)] = Math.min(255, outD[idx + ((ch + 1) % 3)] + other);
+          outD[idx + ((ch + 2) % 3)] = Math.min(255, outD[idx + ((ch + 2) % 3)] + other);
+          outD[idx + 3] = 255;
+        };
+        for (let sx = 0; sx < sampleW; sx++) {
+          const bx = Math.min(colW - 1, Math.floor((sx / sampleW) * colW));
+          for (let sy = 0; sy < sampleH; sy++) {
+            const p = (sy * sampleW + sx) * 4;
+            if (data[p + 3] < 200) continue;
+            addDot(bx, H - 1 - Math.floor((data[p] / 255) * (H - 1)), 0);
+            addDot(colW + bx, H - 1 - Math.floor((data[p + 1] / 255) * (H - 1)), 1);
+            addDot(colW * 2 + bx, H - 1 - Math.floor((data[p + 2] / 255) * (H - 1)), 2);
+          }
         }
-        ctx.lineTo(W, H);
-        ctx.closePath();
-        ctx.fillStyle = fill;
-        ctx.fill();
-        ctx.strokeStyle = stroke;
-        ctx.lineWidth = 1;
+        ctx.putImageData(outImg, 0, 0);
+        // Thin divider lines between R | G | B parade columns
+        ctx.strokeStyle = "rgba(255,255,255,0.12)";
+        ctx.beginPath();
+        ctx.moveTo(colW + 0.5, 0); ctx.lineTo(colW + 0.5, H);
+        ctx.moveTo(colW * 2 + 0.5, 0); ctx.lineTo(colW * 2 + 0.5, H);
         ctx.stroke();
-      };
-
-      ctx.globalCompositeOperation = "screen";
-      drawChannel(rBins, "rgba(239, 68, 68, 0.28)", "rgba(239, 68, 68, 0.78)");
-      drawChannel(gBins, "rgba(34, 197, 94, 0.25)", "rgba(34, 197, 94, 0.78)");
-      drawChannel(bBins, "rgba(59, 130, 246, 0.28)", "rgba(59, 130, 246, 0.82)");
-      ctx.globalCompositeOperation = "source-over";
-      drawChannel(lBins, "rgba(244, 245, 247, 0.14)", "rgba(244, 245, 247, 0.52)");
+      } else {
+        // Broadcast Luma Waveform
+        for (let sx = 0; sx < sampleW; sx++) {
+          const bx = Math.min(W - 1, Math.floor((sx / sampleW) * W));
+          for (let sy = 0; sy < sampleH; sy++) {
+            const p = (sy * sampleW + sx) * 4;
+            if (data[p + 3] < 200) continue;
+            const l = 0.2126 * data[p] + 0.7152 * data[p + 1] + 0.0722 * data[p + 2];
+            const y = H - 1 - Math.floor((l / 255) * (H - 1));
+            const idx = (y * W + bx) * 4;
+            outD[idx] = Math.min(255, outD[idx] + Math.round(gain * 0.85));
+            outD[idx + 1] = Math.min(255, outD[idx + 1] + gain);
+            outD[idx + 2] = Math.min(255, outD[idx + 2] + Math.round(gain * 0.72));
+            outD[idx + 3] = 255;
+          }
+        }
+        ctx.putImageData(outImg, 0, 0);
+      }
     };
     img.src = sourceUrl;
     return () => {
       alive = false;
     };
-  }, [sourceUrl]);
+  }, [sourceUrl, scope]);
 
   if (!sourceUrl) return null;
 
@@ -159,8 +221,27 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
 
   return (
     <section className="section histogram-section">
-      <div className="section-header">
-        <h2 className="section-title">{t(lang, "histogram")}</h2>
+      <div className="section-header" style={{ gap: 6 }}>
+        <div className="scope-tabs" role="tablist" aria-label={t(lang, "histogram")}>
+          {(
+            [
+              { id: "hist", label: t(lang, "scopeHist") },
+              { id: "parade", label: t(lang, "scopeParade") },
+              { id: "wave", label: t(lang, "scopeWave") },
+            ] as const
+          ).map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              role="tab"
+              aria-selected={scope === s.id}
+              className={`scope-tab-btn ${scope === s.id ? "active" : ""}`}
+              onClick={() => setScope(s.id)}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
         <div className="hist-badges tabular">
           <button
             type="button"
@@ -177,7 +258,7 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
           </button>
         </div>
       </div>
-      <canvas ref={canvasRef} width={300} height={64} className="hist-canvas" />
+      <canvas ref={canvasRef} width={300} height={74} className="hist-canvas" />
       {result && stats && (
         <div className="scorecard-strip tabular">
           <span className="score-pill gain">

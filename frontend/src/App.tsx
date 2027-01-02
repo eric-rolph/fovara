@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Aperture,
   FolderOpen,
@@ -37,19 +37,21 @@ import {
   setEngineTarget,
   type BridgeState,
 } from "./api";
-import { ArenaModal } from "./components/ArenaModal";
-import { CommandPalette, type CommandItem } from "./components/CommandPalette";
+import { type CommandItem } from "./components/CommandPalette";
 import { HistogramPanel } from "./components/HistogramPanel";
 import { HslMixerPanel } from "./components/HslMixerPanel";
-import { ModelManagerModal } from "./components/ModelManagerModal";
 import { RelightOrb } from "./components/RelightOrb";
 import { ResettableSlider } from "./components/ResettableSlider";
-import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToneCurvePanel } from "./components/ToneCurvePanel";
 import { ViewportCanvas } from "./components/ViewportCanvas";
 import { extractPngRecipe } from "./edge/pngRecipe";
 import { getCachedDepthMap } from "./edge/webgpuEngine";
 import { computeCanvasLabProfile } from "./edge/webgpuOptical";
+
+const ArenaModal = lazy(() => import("./components/ArenaModal").then((m) => ({ default: m.ArenaModal })));
+const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const ModelManagerModal = lazy(() => import("./components/ModelManagerModal").then((m) => ({ default: m.ModelManagerModal })));
+const ShortcutsModal = lazy(() => import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })));
 import {
   t,
   translateDiagReason,
@@ -164,9 +166,11 @@ export default function App() {
   const [showModels, setShowModels] = useState(false);
   const [showOptical, setShowOptical] = useState(true);
   const [showPolish, setShowPolish] = useState(true);
-  const [showExport, setShowExport] = useState(false);
+  const [studioTab, setStudioTab] = useState<"enhance" | "optics" | "color" | "export">("enhance");
   const [exportFmt, setExportFmt] = useState("png");
   const [exportQuality, setExportQuality] = useState(92);
+  const [exportFrame, setExportFrame] = useState<"none" | "white" | "dark" | "polaroid">("none");
+  const [exportCaption, setExportCaption] = useState<string>("");
   const [preserveExif, setPreserveExif] = useState(true);
   const [preserveMtime, setPreserveMtime] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -704,28 +708,26 @@ export default function App() {
     }
   };
 
-  // Real-time live GPU grade & optical slider preview (WebGPU WGSL persistent buffer, 100ms debounce)
+  // Real-time live GPU grade & optical slider preview across ALL controls & upscaled showcase images (45ms debounce)
+  const previewOptsSig = JSON.stringify({
+    crop: options.crop,
+    curve: options.tone_curve,
+    hsl: options.hsl_adjust,
+    cm: options.color_match_profile,
+    bp: options.bypass_stages,
+  });
   useEffect(() => {
-    const autoPicksOptical =
-      options.model_id === "auto" && activeItem?.diagnostics?.recommended_pipeline?.model_id === "none";
-    const hasCachedAi = Boolean(activeItem?.result);
     const isShowcaseClean = Boolean(activeItem?.result && !activeItem.jobId && !hasGradedSinceOpen);
-    if (
-      !edgeReady ||
-      !livePreviewOn ||
-      !activeItem ||
-      isShowcaseClean ||
-      (options.model_id !== "none" && !autoPicksOptical && !hasCachedAi) ||
-      options.deblur_mode === "ai"
-    ) {
+    if (!edgeReady || !livePreviewOn || !activeItem || isShowcaseClean || options.deblur_mode === "ai") {
       return;
     }
     const isRunningNow = activeJob?.status === "queued" || activeJob?.status === "running";
     if (isRunningNow) return;
+    const preferredSrc = activeItem.result && !activeItem.jobId ? activeItem.result.result_url : null;
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const url = await api.runEdgeOpticalPreview(activeItem.record.id, options);
+        const url = await api.runEdgeOpticalPreview(activeItem.record.id, options, preferredSrc);
         if (!cancelled && url) {
           setLivePreviewUrl((prev) => {
             if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
@@ -735,7 +737,7 @@ export default function App() {
       } catch {
         // ignore transient preview failures
       }
-    }, 100);
+    }, 45);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -750,6 +752,12 @@ export default function App() {
     hasGradedSinceOpen,
     activeJob?.status,
     options.model_id,
+    options.rotate_deg,
+    options.straighten_deg,
+    options.flip_h,
+    options.flip_v,
+    options.lens_distortion,
+    options.perspective_v,
     options.deblur_mode,
     options.deblur_radius,
     options.deblur_angle,
@@ -760,6 +768,15 @@ export default function App() {
     options.edge_masking,
     options.halo_guard,
     options.luminance_only,
+    options.denoise_luma,
+    options.denoise_chroma,
+    options.freq_skin_smooth,
+    options.freq_texture_guard,
+    options.relight_strength,
+    options.relight_x,
+    options.relight_y,
+    options.relight_warmth,
+    options.color_match_strength,
     options.temperature,
     options.tint,
     options.dehaze,
@@ -769,8 +786,14 @@ export default function App() {
     options.shadows,
     options.highlights,
     options.vibrance,
+    options.split_shadow_hue,
+    options.split_shadow_sat,
+    options.split_highlight_hue,
+    options.split_highlight_sat,
     options.vignette,
-    options.tone_curve,
+    options.film_grain,
+    options.color_lock,
+    previewOptsSig,
   ]);
 
   const handleBatchAll = async () => {
@@ -829,6 +852,7 @@ export default function App() {
           quality: exportQuality,
           preserve_exif: preserveExif,
           preserve_mtime: preserveMtime,
+          frameOpts: { style: exportFrame, caption: exportCaption },
         });
         blob = out.blob;
         filename = out.filename;
@@ -1539,6 +1563,7 @@ export default function App() {
             {activeItem && (() => {
               const bypass = options.bypass_stages ?? [];
               const stageList: { id: string; label: string; active: boolean }[] = [
+                { id: "lens", label: lang === "zh" ? "镜头" : "Lens", active: Math.abs(options.lens_distortion ?? 0) > 0.005 || Math.abs(options.perspective_v ?? 0) > 0.005 },
                 { id: "denoise", label: lang === "zh" ? "降噪" : "Denoise", active: (options.denoise_luma ?? 0) > 0.005 || (options.denoise_chroma ?? 0) > 0.005 },
                 { id: "sharpen", label: lang === "zh" ? "锐化" : "Sharpen", active: options.sharpen_amount > 0.005 || options.micro_detail > 0.005 || options.clarity > 0.005 || options.deblur_mode !== "off" },
                 { id: "freq", label: lang === "zh" ? "高低频" : "Freq Sep", active: (options.freq_skin_smooth ?? 0) > 0.005 || (options.freq_texture_guard ?? 0) > 0.005 },
@@ -1583,6 +1608,32 @@ export default function App() {
               );
             })()}
 
+            {/* Zero-Scroll 4-Tab Studio Inspector */}
+            <div className="studio-tab-bar" role="tablist" aria-label="Studio Inspector Tabs">
+              {(
+                [
+                  { id: "enhance", label: t(lang, "tabEnhance"), dot: options.dejpeg || options.face_restore || options.inpaint_auto || options.colorize },
+                  { id: "optics", label: t(lang, "tabOptics"), dot: options.deblur_mode !== "off" || (options.denoise_luma ?? 0) > 0.005 || (options.denoise_chroma ?? 0) > 0.005 || (options.freq_skin_smooth ?? 0) > 0.005 || Math.abs(options.lens_distortion ?? 0) > 0.005 || Math.abs(options.perspective_v ?? 0) > 0.005 || options.bg_mode !== "keep" },
+                  { id: "color", label: t(lang, "tabColor"), dot: Math.abs(options.temperature ?? 0) > 0.005 || Math.abs(options.exposure) > 0.005 || Math.abs(options.contrast) > 0.005 || Math.abs(options.vibrance) > 0.005 || (options.relight_strength ?? 0) > 0.005 || Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) || Boolean(options.color_match_profile) },
+                  { id: "export", label: t(lang, "tabExport"), dot: exportFrame !== "none" || exportFmt !== "png" },
+                ] as const
+              ).map((tb) => (
+                <button
+                  key={tb.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={studioTab === tb.id}
+                  className={`studio-tab-btn ${studioTab === tb.id ? "active" : ""}`}
+                  onClick={() => setStudioTab(tb.id)}
+                >
+                  <span>{tb.label}</span>
+                  {tb.dot && <span className="tab-mod-dot" aria-hidden="true" />}
+                </button>
+              ))}
+            </div>
+
+            {studioTab === "enhance" && (
+            <>
             {/* Auto-Pilot Diagnostics */}
             {diag && (
               <section className="section">
@@ -2075,6 +2126,11 @@ export default function App() {
               )}
             </section>
 
+            </>
+            )}
+
+            {studioTab === "optics" && (
+            <>
             {/* Optical Sharpen & Deblur */}
             <section className="section">
               <div className="section-header" style={{ cursor: "pointer" }} onClick={() => setShowOptical((v) => !v)}>
@@ -2288,6 +2344,33 @@ export default function App() {
                       onChange={setLivePreviewOn}
                     />
                   )}
+                  <div className="colormatch-box" style={{ marginTop: 10 }}>
+                    <div className="field-label" style={{ marginBottom: 4 }}>
+                      <span>{t(lang, "lensGeometry")}</span>
+                    </div>
+                    <ResettableSlider
+                      label={t(lang, "lensDistortion")}
+                      value={options.lens_distortion ?? 0}
+                      min={-1}
+                      max={1}
+                      step={0.02}
+                      bipolar
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(v) => updateOpt("lens_distortion", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
+                    <ResettableSlider
+                      label={t(lang, "perspectiveV")}
+                      value={options.perspective_v ?? 0}
+                      min={-1}
+                      max={1}
+                      step={0.02}
+                      bipolar
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(v) => updateOpt("perspective_v", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
+                  </div>
                   <div className="field" style={{ marginTop: 8 }}>
                     <div className="field-label">
                       <span>{t(lang, "bgStudio")}</span>
@@ -2390,6 +2473,11 @@ export default function App() {
               )}
             </section>
 
+            </>
+            )}
+
+            {studioTab === "color" && (
+            <>
             {/* Polish & Color */}
             <section className="section">
               <div className="section-header" style={{ cursor: "pointer" }} onClick={() => setShowPolish((v) => !v)}>
@@ -2764,6 +2852,142 @@ export default function App() {
                 </>
               )}
             </section>
+            </>
+            )}
+
+            {studioTab === "export" && (
+              <section className="section export-tab-card">
+                <div className="section-header">
+                  <h2 className="section-title">{t(lang, "exportLabel")}</h2>
+                  {res && (
+                    <span className="field-value tabular">
+                      {estimateExportSizeLabel(res.output_size[0], res.output_size[1], exportFmt, exportQuality)}
+                    </span>
+                  )}
+                </div>
+                <div className="two-col field">
+                  <select
+                    className="select-input"
+                    value={exportFmt}
+                    onChange={(e) => setExportFmt(e.target.value)}
+                  >
+                    <option value="png">PNG (8-bit)</option>
+                    <option value="png16">PNG (16-bit)</option>
+                    <option value="jpg">JPEG</option>
+                    <option value="webp">WebP</option>
+                    <option value="psd">PSD (Layered)</option>
+                    <option value="tiff">TIFF (LZW)</option>
+                    <option value="tiff16">TIFF (16-bit)</option>
+                  </select>
+                  <input
+                    type="number"
+                    className="num-input tabular"
+                    min={50}
+                    max={100}
+                    value={exportQuality}
+                    onChange={(e) => setExportQuality(Number(e.target.value))}
+                    disabled={exportFmt === "png" || exportFmt === "png16" || exportFmt === "tiff" || exportFmt === "tiff16" || exportFmt === "psd"}
+                  />
+                </div>
+                <Toggle title={t(lang, "keepExif")} checked={preserveExif} onChange={setPreserveExif} />
+                <Toggle title={t(lang, "keepMtime")} checked={preserveMtime} onChange={setPreserveMtime} />
+
+                <div className="colormatch-box">
+                  <div className="field-label" style={{ marginBottom: 6 }}>
+                    <span>{t(lang, "galleryFrame")}</span>
+                  </div>
+                  <div className="segmented" style={{ width: "100%", marginBottom: exportFrame !== "none" ? 8 : 0 }}>
+                    {(
+                      [
+                        { id: "none", label: t(lang, "frameNone") },
+                        { id: "white", label: t(lang, "frameWhite") },
+                        { id: "dark", label: t(lang, "frameDark") },
+                        { id: "polaroid", label: t(lang, "framePolaroid") },
+                      ] as const
+                    ).map((fr) => (
+                      <button
+                        key={fr.id}
+                        type="button"
+                        className={`segmented-btn ${exportFrame === fr.id ? "active" : ""}`}
+                        style={{ flex: 1, fontSize: 11, padding: "4px 2px" }}
+                        onClick={() => setExportFrame(fr.id)}
+                      >
+                        {fr.label}
+                      </button>
+                    ))}
+                  </div>
+                  {exportFrame !== "none" && (
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <div className="field-label"><span>{t(lang, "frameCaption")}</span></div>
+                      <input
+                        type="text"
+                        className="num-input"
+                        placeholder={t(lang, "frameCaptionPlaceholder")}
+                        value={exportCaption}
+                        onChange={(e) => setExportCaption(e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {res && (
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    style={{ width: "100%", justifyContent: "center" }}
+                    onClick={handleExportSplitCard}
+                  >
+                    <ImageIcon size={14} /> {t(lang, "exportSplitCard")}
+                  </button>
+                )}
+                {items.length >= 1 && (
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    style={{ width: "100%", justifyContent: "center" }}
+                    disabled={isRunning}
+                    onClick={handleBatchAll}
+                  >
+                    <Download size={14} /> {edgeReady ? t(lang, "exportZip") : t(lang, "exportAll")} ({items.length})
+                  </button>
+                )}
+                <div className="recipe-io-row">
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    style={{ justifyContent: "center", fontSize: 11 }}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(JSON.stringify(options, null, 2));
+                      showToast(t(lang, "recipeCopied"));
+                    }}
+                  >
+                    {t(lang, "copyRecipe")}
+                  </button>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    style={{ justifyContent: "center", fontSize: 11 }}
+                    onClick={() => {
+                      const raw = window.prompt(t(lang, "pasteRecipe"));
+                      if (!raw) return;
+                      try {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                          commitOptions((prev) => ({ ...prev, ...parsed }));
+                          showToast(t(lang, "recipeImported"));
+                        } else {
+                          showToast(t(lang, "recipeInvalid"));
+                        }
+                      } catch {
+                        showToast(t(lang, "recipeInvalid"));
+                      }
+                    }}
+                  >
+                    {t(lang, "pasteRecipe")}
+                  </button>
+                </div>
+              </section>
+            )}
           </div>
 
           <div className="inspector-footer">
@@ -2795,69 +3019,25 @@ export default function App() {
             )}
 
             {res && (
-              <div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button className="tool-btn" style={{ flex: 1, justifyContent: "center" }} onClick={handleExport}>
-                    <Download size={14} /> {t(lang, "exportLabel")} {exportFmt.toUpperCase()}
-                  </button>
-                  <button
-                    className="tool-btn"
-                    onClick={handleCopyPng}
-                    title={`${t(lang, "copyPng")} PNG (Ctrl+Shift+C)`}
-                  >
-                    {copiedPng ? <Check size={14} color="var(--success)" /> : <Copy size={14} />}
-                    {copiedPng ? t(lang, "copiedPng") : t(lang, "copyPng")}
-                  </button>
-                  <button
-                    className="tool-btn"
-                    onClick={() => setShowExport((v) => !v)}
-                    title={t(lang, "tipExportOptions")}
-                  >
-                    {t(lang, "options")}
-                  </button>
-                </div>
-                {showExport && (
-                  <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border-subtle)" }}>
-                    <div className="two-col field">
-                      <select
-                        className="select-input"
-                        value={exportFmt}
-                        onChange={(e) => setExportFmt(e.target.value)}
-                      >
-                        <option value="png">PNG (8-bit)</option>
-                        <option value="png16">PNG (16-bit)</option>
-                        <option value="jpg">JPEG</option>
-                        <option value="webp">WebP</option>
-                        <option value="psd">PSD (Layered)</option>
-                        <option value="tiff">TIFF (LZW)</option>
-                        <option value="tiff16">TIFF (16-bit)</option>
-                      </select>
-                      <input
-                        type="number"
-                        className="num-input tabular"
-                        min={50}
-                        max={100}
-                        value={exportQuality}
-                        onChange={(e) => setExportQuality(Number(e.target.value))}
-                        disabled={exportFmt === "png" || exportFmt === "png16" || exportFmt === "tiff" || exportFmt === "tiff16"}
-                      />
-                    </div>
-                    <Toggle title={t(lang, "keepExif")} checked={preserveExif} onChange={setPreserveExif} />
-                    <Toggle title={t(lang, "keepMtime")} checked={preserveMtime} onChange={setPreserveMtime} />
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--ink-muted)", margin: "6px 0" }}>
-                      <span>{t(lang, "estSize")}</span>
-                      <span className="tabular">{estimateExportSizeLabel(res.output_size[0], res.output_size[1], exportFmt, exportQuality)}</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="tool-btn"
-                      style={{ width: "100%", justifyContent: "center", marginTop: 4 }}
-                      onClick={handleExportSplitCard}
-                    >
-                      <ImageIcon size={14} /> {t(lang, "exportSplitCard")}
-                    </button>
-                  </div>
-                )}
+              <div style={{ display: "flex", gap: 6 }}>
+                <button className="tool-btn" style={{ flex: 1, justifyContent: "center" }} onClick={handleExport}>
+                  <Download size={14} /> {t(lang, "exportLabel")} {exportFmt.toUpperCase()}
+                </button>
+                <button
+                  className="tool-btn"
+                  onClick={handleCopyPng}
+                  title={`${t(lang, "copyPng")} PNG (Ctrl+Shift+C)`}
+                >
+                  {copiedPng ? <Check size={14} color="var(--success)" /> : <Copy size={14} />}
+                  {copiedPng ? t(lang, "copiedPng") : t(lang, "copyPng")}
+                </button>
+                <button
+                  className="tool-btn"
+                  onClick={() => setStudioTab("export")}
+                  title={t(lang, "tipExportOptions")}
+                >
+                  {t(lang, "options")}
+                </button>
               </div>
             )}
           </div>
@@ -2913,21 +3093,22 @@ export default function App() {
         </footer>
       )}
 
-      {/* Arena Modal */}
-      {showArena && activeItem && (
-        <ArenaModal
-          lang={lang}
-          imageId={activeItem.record.id}
-          models={models}
-          recommendedModelId={String(activeItem.diagnostics?.recommended_pipeline?.model_id || "")}
-          scaleFactor={options.scale_factor}
-          crop={options.crop}
-          dejpeg={options.dejpeg}
-          colorLock={options.color_lock}
-          onUseWinner={(mid) => updateOpt("model_id", mid)}
-          onClose={() => setShowArena(false)}
-        />
-      )}
+      {/* Lazy-Loaded Modals */}
+      <Suspense fallback={null}>
+        {showArena && activeItem && (
+          <ArenaModal
+            lang={lang}
+            imageId={activeItem.record.id}
+            models={models}
+            recommendedModelId={String(activeItem.diagnostics?.recommended_pipeline?.model_id || "")}
+            scaleFactor={options.scale_factor}
+            crop={options.crop}
+            dejpeg={options.dejpeg}
+            colorLock={options.color_lock}
+            onUseWinner={(mid) => updateOpt("model_id", mid)}
+            onClose={() => setShowArena(false)}
+          />
+        )}
 
       {/* Command Palette (Ctrl+K) */}
       {showCmdPalette && (
@@ -3059,6 +3240,7 @@ export default function App() {
 
       {/* Keyboard Shortcuts Cheat-Sheet Modal (?) */}
       {showShortcuts && <ShortcutsModal lang={lang} onClose={() => setShowShortcuts(false)} />}
+      </Suspense>
 
       {/* Transient Toast Banner */}
       {toastMsg && (

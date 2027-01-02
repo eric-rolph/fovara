@@ -826,3 +826,27 @@ def test_png_recipe_roundtrip_and_layered_psd_export(tmp_path: Path):
     assert b"Background" in data
     assert b"Subject (Fovara)" in data
     assert out_psd.stat().st_size > 48 * 64 * 4
+
+
+def test_lens_distortion_and_vertical_keystone_geometry():
+    from fovara.engine.postprocess import apply_lens_geometry
+
+    # Synthetic architectural grid with crisp white lines on dark slate
+    grid = np.full((160, 160, 3), 0.14, dtype=np.float32)
+    for p in range(20, 160, 28):
+        cv2.line(grid, (p, 0), (p, 159), (0.90, 0.90, 0.90), 2)
+        cv2.line(grid, (0, p), (159, p), (0.90, 0.90, 0.90), 2)
+
+    barrel, _ = apply_lens_geometry(grid, lens_distortion=-0.6)
+    keystone, _ = apply_lens_geometry(grid, perspective_v=0.65)
+    both, _ = apply_lens_geometry(grid, lens_distortion=0.45, perspective_v=-0.5)
+
+    for arr in (barrel, keystone, both):
+        assert arr.shape == grid.shape
+        assert np.isfinite(arr).all()
+        # No black clipped corners (edges stay >= background slate luminance)
+        assert float(arr[:8, :8].mean()) >= 0.10
+        assert float(arr[-8:, -8:].mean()) >= 0.10
+    # Geometry actually transforms pixel coordinates cleanly
+    assert float(np.mean(np.abs(barrel - grid))) > 0.04
+    assert float(np.mean(np.abs(keystone - grid))) > 0.04
