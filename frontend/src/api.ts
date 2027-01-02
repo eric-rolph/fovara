@@ -1,5 +1,6 @@
 import {
   analyzeEdgeImage,
+  buildBeforeAfterCardBlob,
   deleteEdgePreset,
   exportEdgeJob,
   fetchModelBytes,
@@ -338,9 +339,26 @@ export const api = {
     imageId: string,
     options: PipelineOptions,
     onProgress?: (frac: number, msg: string) => void,
-    onLivePreview?: (url: string) => void
+    onLivePreview?: (url: string) => void,
+    masks?: { inpaintMaskDataUrl?: string | null; protectMaskDataUrl?: string | null }
   ): Promise<{ jobId: string; result: EnhanceResult }> =>
-    runEdgeEnhance(imageId, options, onProgress, onLivePreview),
+    runEdgeEnhance(imageId, options, onProgress, onLivePreview, masks),
+  buildBeforeAfterCardBlob: (
+    beforeUrl: string,
+    afterUrl: string,
+    opts: { labelBefore: string; labelAfter: string; footerText: string; splitPct?: number }
+  ) => buildBeforeAfterCardBlob(beforeUrl, afterUrl, opts),
+  requestAutoTone: async (imageId: string): Promise<Record<string, number>> => {
+    if (edgeMode) {
+      const diag = await analyzeEdgeImage(imageId);
+      return diag.auto_tone_recipe ?? {};
+    }
+    const res = await jsonFetch<{ recipe: Record<string, number> }>(
+      apiUrl(`/api/images/${encodeURIComponent(imageId)}/auto-tone`),
+      { method: "POST" }
+    );
+    return res.recipe;
+  },
   runEdgeOpticalPreview: (imageId: string, options: PipelineOptions): Promise<string | null> =>
     runEdgeOpticalPreview(imageId, options),
   runEdgeBatchZip: (

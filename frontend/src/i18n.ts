@@ -182,6 +182,26 @@ const DICT = {
     arenaEmpty: "Install at least one upscaling model in Model Manager to run comparisons.",
     arenaStarting: "Starting Arena comparison...",
     arenaRunning: "Running...",
+    temperature: "Temperature",
+    tint: "Tint",
+    dehaze: "Dehaze",
+    defringe: "Defringe (CA)",
+    autoTone: "Auto-Tone",
+    autoToneApplied: "Auto-Tone applied",
+    histogram: "Histogram",
+    clippingOverlay: "Clipping warning",
+    shadowClip: "Shadows",
+    highlightClip: "Highlights",
+    copyPng: "Copy",
+    copiedPng: "Copied",
+    exportSplitCard: "Export split card",
+    commandPalette: "Command Palette",
+    cmdSearchPlaceholder: "Search commands, presets, views...",
+    cmdNoResults: "No matching commands",
+    sizingOptions: "Custom size",
+    qualityScorecard: "Scorecard",
+    dynamicRange: "DR",
+    haloSafe: "Zero-Halo",
   },
   zh: {
     open: "打开",
@@ -364,6 +384,26 @@ const DICT = {
     arenaEmpty: "请先在模型管理器中安装至少一个放大模型。",
     arenaStarting: "正在启动多模型对比...",
     arenaRunning: "运行中...",
+    temperature: "色温",
+    tint: "色调",
+    dehaze: "去雾",
+    defringe: "去紫边 / 绿边",
+    autoTone: "自动影调",
+    autoToneApplied: "已应用自动影调",
+    histogram: "直方图",
+    clippingOverlay: "过曝/死黑警告",
+    shadowClip: "暗部",
+    highlightClip: "亮部",
+    copyPng: "复制",
+    copiedPng: "已复制",
+    exportSplitCard: "导出对比卡片",
+    commandPalette: "命令面板",
+    cmdSearchPlaceholder: "搜索命令、预设、视图...",
+    cmdNoResults: "未找到匹配命令",
+    sizingOptions: "自定义尺寸",
+    qualityScorecard: "质量评分",
+    dynamicRange: "动态范围",
+    haloSafe: "零光晕",
   },
 } as const;
 
@@ -411,6 +451,10 @@ const MODEL_NAME_ZH: Record<string, string> = {
   face_restore: "人脸修复 (GFPGAN v1.4)",
   inpaint_lama: "去划痕修复 (LaMa)",
   colorize: "黑白上色 (SIGGRAPH17)",
+  vhs_restore: "VHS 与模拟信号修复 2×",
+  fbcnn: "FBCNN JPEG 修复",
+  fine_detail: "精细纹理生成 (Kandinsky 2.0)",
+  fine_detail_flash: "精细纹理生成 Flash",
 };
 
 const MODEL_DESC_ZH: Record<string, string> = {
@@ -430,6 +474,10 @@ const MODEL_DESC_ZH: Record<string, string> = {
   face_restore: "FFHQ 对齐的 GFPGAN v1.4 人脸细节恢复。",
   inpaint_lama: "自动修补老照片划痕与灰尘斑点。",
   colorize: "保留原始 CIE Lab 亮度的黑白照片自然上色。",
+  vhs_restore: "在 2× 放大同时清理模拟信号模糊、磁带振铃与色点。",
+  fbcnn: "可调节质量因子的灵活盲 JPEG 伪影去除模型。",
+  fine_detail: "可选 1 步扩散模型，合成真实发丝、皮肤与微纹理（需安装 kandinsky-image-sr）。",
+  fine_detail_flash: "快速生成式精细纹理合成模型。",
 };
 
 export function translateModelName(lang: Lang, id: string, fallback: string): string {
@@ -438,6 +486,15 @@ export function translateModelName(lang: Lang, id: string, fallback: string): st
 
 export function translateModelDesc(lang: Lang, id: string, fallback: string): string {
   return lang === "zh" ? MODEL_DESC_ZH[id] ?? fallback : fallback;
+}
+
+export function translateLicense(lang: Lang, license: string): string {
+  if (lang !== "zh") return license;
+  return license
+    .replace("(code)", "（代码）")
+    .replace("(model)", "（模型）")
+    .replace("Open community weights", "开源社区权重")
+    .replace("Non-commercial FFHQ training data notice", "FFHQ 非商用训练数据声明");
 }
 
 export function translateDiagReason(lang: Lang, reason: string): string {
@@ -464,4 +521,47 @@ export function translateDiagReason(lang: Lang, reason: string): string {
   if (r.includes("pre-pass de-jpeg")) return "已自动启用 De-JPEG 预处理以抑制块效应";
   if (r.includes("lama repair")) return "检测到高反差灰尘/划痕，建议使用 LaMa 自动修复";
   return reason;
+}
+
+export function translateRuntimeStatus(lang: Lang, msg: string): string {
+  if (lang !== "zh" || !msg) return msg;
+  const s = msg.trim();
+  const sl = s.toLowerCase();
+  if (sl.includes("preparing webgpu")) return "正在准备 WebGPU 引擎...";
+  if (sl.includes("running webgpu / worker optical sharpen")) return "正在运行 WebGPU / 光学锐化...";
+  if (sl.includes("computing heatmap and polish")) return "正在生成差异热力图与微调...";
+  if (sl.includes("isolating foreground subject")) return "正在分割前景主体 (U²-Netp)...";
+  if (sl.includes("running nafnet neural blind deblur")) return "正在运行 NAFNet 神经盲去模糊...";
+  if (sl.includes("inpainting masked regions in browser")) return "正在浏览器中修复划痕遮罩...";
+  if (sl.includes("starting browser batch zip")) return "正在启动浏览器批量 ZIP 导出...";
+  if (sl.includes("webgpu fallback: initializing wasm")) return "正在回退至 WASM 引擎初始化...";
+  if (sl.includes("detecting dust and scratches")) return "正在检测灰尘与划痕...";
+  if (sl.includes("inpainting scratches with lama")) return "正在使用 LaMa 修复划痕...";
+  if (sl.includes("denoising with scunet")) return "正在使用 SCUNet 降噪...";
+  if (sl.includes("restoring detected faces")) return "正在修复检测到的人脸 (GFPGAN v1.4)...";
+  if (sl.includes("colorizing with siggraph17")) return "正在使用 SIGGRAPH17 上色...";
+  if (sl.includes("applying color lock and polish")) return "正在应用色彩锁定与微调...";
+  if (sl.includes("running second pass")) return "正在执行第二遍超分以达到目标分辨率...";
+  if (sl === "done") return "已完成";
+  const mDone = s.match(/^Done in ([\d.]+s)$/i);
+  if (mDone) return `已完成（耗时 ${mDone[1]}）`;
+  const mTile = s.match(/^Upscaling tile (\d+\/\d+)/i);
+  if (mTile) return `正在放大分块 ${mTile[1]}...`;
+  const mBatch = s.match(/^Batch (\d+\/\d+)/i);
+  if (mBatch) return `批量处理 ${mBatch[1]}...`;
+  const mBundled = s.match(/^Bundled (\d+) image/i);
+  if (mBundled) return `已打包 ${mBundled[1]} 张图片为 ZIP`;
+  const mExported = s.match(/^Exported (\d+) image/i);
+  if (mExported) return `已导出 ${mExported[1]} 张图片为 ZIP`;
+  const mComp = s.match(/^Comparing .+ \((\d+\/\d+)\)/i);
+  if (mComp) return `正在对比模型 (${mComp[1]})...`;
+  const mInit = s.match(/^Initializing (\w+) session/i);
+  if (mInit) return `正在初始化 ${mInit[1]} 会话...`;
+  const mDl = s.match(/^Downloading /i);
+  if (mDl) return s.replace(/^Downloading /i, "正在下载 ");
+  const mRepair = s.match(/^Repairing JPEG/i);
+  if (mRepair) return "正在修复 JPEG 压缩伪影...";
+  const mRun = s.match(/^Running /i);
+  if (mRun) return "正在处理图像...";
+  return msg;
 }

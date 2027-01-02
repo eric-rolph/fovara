@@ -371,6 +371,18 @@ def api_analyze_image(image_id: str) -> dict[str, Any]:
     return {"image_id": image_id, "diagnostics": diag.to_dict()}
 
 
+@app.post("/api/images/{image_id}/auto-tone")
+def api_auto_tone(image_id: str) -> dict[str, Any]:
+    from .engine.postprocess import estimate_auto_tone
+
+    info = IMAGES.get(image_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="Image not found")
+    loaded = load_image(info["path"])
+    recipe = estimate_auto_tone(loaded.rgb)
+    return {"image_id": image_id, "recipe": recipe}
+
+
 @app.post("/api/images/{image_id}/auto-scratch-mask")
 def api_auto_scratch_mask(image_id: str, req: AutoScratchRequest) -> dict[str, Any]:
     info = IMAGES.get(image_id)

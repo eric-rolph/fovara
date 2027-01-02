@@ -479,3 +479,54 @@ def test_tonal_recovery_shadows_highlights_vibrance():
     sat_in = float(img[:, 64:128, :].max(axis=2).mean() - img[:, 64:128, :].min(axis=2).mean())
     sat_out = float(vib[:, 64:128, :].max(axis=2).mean() - vib[:, 64:128, :].min(axis=2).mean())
     assert sat_out > sat_in + 0.05
+
+
+def test_defringe_reduces_purple_edge_fringe_without_muting_flat_purple():
+    from fovara.engine.postprocess import apply_defringe
+
+    img = np.full((128, 128, 3), 0.12, dtype=np.float32)
+    img[:, 64:, :] = 0.92  # high-contrast backlit edge
+    # Synthetic purple CA fringe strip right on the edge
+    img[:, 62:65, 0] = 0.72
+    img[:, 62:65, 1] = 0.15
+    img[:, 62:65, 2] = 0.78
+    # Flat purple patch far from any edge (must stay saturated!)
+    img[20:52, 12:44, :] = (0.65, 0.20, 0.72)
+
+    out = apply_defringe(img, strength=0.9)
+    fringe_in = float(np.minimum(img[:, 62:65, 0] - img[:, 62:65, 1], img[:, 62:65, 2] - img[:, 62:65, 1]).mean())
+    fringe_out = float(np.minimum(out[:, 62:65, 0] - out[:, 62:65, 1], out[:, 62:65, 2] - out[:, 62:65, 1]).mean())
+    flat_diff = float(np.abs(out[26:46, 18:38, :] - img[26:46, 18:38, :]).mean())
+    assert fringe_out < fringe_in * 0.5, f"Expected edge fringe reduction: in={fringe_in:.3f} out={fringe_out:.3f}"
+    assert flat_diff < 0.015, f"Flat purple patch mutated too much: diff={flat_diff:.4f}"
+
+
+def test_dehaze_recovers_contrast_without_clipping():
+    from fovara.engine.postprocess import apply_dehaze
+
+    rng = np.random.default_rng(19)
+    base = np.zeros((160, 160, 3), dtype=np.float32)
+    base[40:120, 40:120, :] = (0.12, 0.28, 0.18)
+    base[60:100, 60:100, :] = (0.55, 0.35, 0.22)
+    base = np.clip(base + rng.normal(0.0, 0.015, base.shape).astype(np.float32), 0.0, 1.0)
+    # Apply synthetic atmospheric veil
+    hazy = np.clip(base * 0.45 + 0.48, 0.0, 1.0).astype(np.float32)
+    dehazed = apply_dehaze(hazy, strength=0.75)
+    assert float(dehazed.std()) > float(hazy.std()) * 1.18
+    assert float(dehazed.min()) >= 0.0 and float(dehazed.max()) <= 1.0
+
+
+def test_white_balance_and_auto_tone_correct_dark_warm_cast():
+    from fovara.engine.postprocess import apply_white_balance, estimate_auto_tone
+
+    # Dark, warm-tinted low-contrast scene
+    scene = np.full((128, 128, 3), (0.34, 0.23, 0.15), dtype=np.float32)
+    scene[32:96, 32:96, :] = (0.48, 0.34, 0.22)
+    recipe = estimate_auto_tone(scene)
+    assert recipe["temperature"] < -0.1, f"Expected cooling shift on warm cast, got {recipe}"
+    assert recipe["exposure"] > 0.1, f"Expected lift on dark scene, got {recipe}"
+    balanced = apply_white_balance(scene, temperature=recipe["temperature"], tint=recipe["tint"])
+    lum_in = float((0.2126 * scene[..., 0] + 0.7152 * scene[..., 1] + 0.0722 * scene[..., 2]).mean())
+    lum_out = float((0.2126 * balanced[..., 0] + 0.7152 * balanced[..., 1] + 0.0722 * balanced[..., 2]).mean())
+    assert abs(lum_out - lum_in) < 0.01, "White balance should preserve luminance"
+    assert abs(float(balanced[..., 0].mean() - balanced[..., 2].mean())) < abs(float(scene[..., 0].mean() - scene[..., 2].mean()))

@@ -2,7 +2,7 @@
 
 Local, private, GPU-accelerated AI image upscaling, restoration, diagnostics, and multi-model comparison studio. Runs in **two modes** using the exact same UI with zero accounts, subscriptions, or cloud photo uploads:
 
-- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — static SPA (`COOP: same-origin` / `COEP: credentialless`, `crossOriginIsolated`) + streaming CORS model proxy (`5.77 KiB` Worker) with lazy-loaded `onnxruntime-web` (`383 kB` initial JS / `119 kB` gzip; `0` `.wasm`/`.onnx` bytes fetched at boot), full-resolution 1× WebGPU WGSL compute shaders with off-main-thread Web Worker fallback, end-to-end alpha preservation, live slider preview, `U²-Netp` subject-only bokeh protection, and client-side batch ZIP export.
+- **Live Web App (Cloudflare Workers Free Tier + Browser WebGPU):** https://fovara.ericrolph.workers.dev — installable PWA (`manifest.json`), static SPA (`COOP: same-origin` / `COEP: credentialless`, `crossOriginIsolated`) + streaming CORS model proxy (`5.77 KiB` Worker) with lazy-loaded `onnxruntime-web` (`421 kB` initial JS / `131 kB` gzip; `0` `.wasm`/`.onnx` bytes fetched at boot), fused WebGPU WGSL darkroom grading & full-resolution 1× optical compute shaders with persistent GPU buffers and off-main-thread Web Worker fallback, end-to-end alpha preservation, instant post-AI live re-grading, `U²-Netp` subject-only bokeh protection, client-side Protect Mask & harmonic Scratch Inpaint, and batch ZIP export.
 - **Hybrid Local Workstation Bridge (`http://127.0.0.1:8765`):** Connects the hosted Cloudflare Workers UI directly to a local workstation (`fovara bridge --port 8765` or `.\launch-bridge.ps1`) via Chrome Private Network Access (PNA) with automatic `Browser → Local` image handoff when you want top-25% workstation power: RTX/CUDA speed (`0.44 s` on `2048×1365` RGBA), 40 Spandrel architectures, `NAFNet` neural blind deblur, `U²-Netp` subject masking, Camera RAW (`rawpy`), true 16-bit RGB PNG/TIFF I/O, GFPGAN face restoration, LaMa scratch removal, SIGGRAPH17 colorization, HEIC, and FFmpeg video upscaling.
 
 ## Features
@@ -23,7 +23,12 @@ Local, private, GPU-accelerated AI image upscaling, restoration, diagnostics, an
   - Transparent inline readout (`Auto → ...`) explains the choice and lets you click **`Customize`** or pick any model/scale manually at any time — backed by 30-step **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`) and **Reset**.
 - **Auto-Pilot Diagnostics:** Inspects images for 8x8 JPEG macroblocking, noise (`sigma`), sharpness, grayscale status, dust/scratch spikes, and faces (`YuNet` + Haar fallback), then suggests a pipeline with one-click apply. Works both locally and in the browser.
 - **Multi-Model Arena (with Optical 1× Shootout):** Compare 2 to 4 models — including **`Optical Sharpen 1× (Zero Halo)`** head-to-head against AI models — on the same image or crop with synchronized `2.8×` hover zoom, **`Recommended`** winner badge, runtime (`ms`), and sharpness gain.
-- **Production Photo-Finishing & Shortcuts:** Smooth luminance-weighted **`Shadows`**, **`Highlights`**, and **`Vibrance`** recovery curves alongside Exposure, Contrast, Color Lock, and Film Grain, plus keyboard view shortcuts (`1–6`).
+- **Production Photo-Finishing & Darkroom Physics (Fovara 2.0):**
+  - **1-Click `Auto-Tone`** estimator (`POST /api/images/{id}/auto-tone` + browser parity + `--auto-tone` CLI), luminance-preserving **White Balance (`Temperature` / `Tint`)**, fast Dark-Channel Prior **`Dehaze`**, edge-guided Chromatic Aberration **`Defringe (CA)`**, smooth **`Shadows`**, **`Highlights`**, **`Vibrance`**, Exposure, Contrast, Color Lock, and Film Grain.
+  - **Live RGB + Luminance Histogram** with Shadow/Highlight clipping `%`, toggleable **Clipping Overlay (`J`)**, and **Quality Scorecard** (`+gain%`, `DR`, `MP`, `Zero-Halo`).
+  - **Fused GPU-Resident Re-Grading:** Persistent WebGPU input buffers + `AI_BASE_CACHE` re-grade `1×` or post-AI results live without re-running upscaling.
+  - **Power UX & Export:** **`Ctrl+K` Command Palette**, **`Copy` PNG to clipboard (`Ctrl+Shift+C`)**, **`Export split card`** (Before/After showcase PNG), keyboard view shortcuts (`1–6`), client-side **Protect Mask**, and multi-scale harmonic **Scratch Inpaint** in Browser mode.
+  - **100% Static + Mid-Flight `中文`:** Localized progress HUD, Command Palette, diagnostics, Model Manager, and Arena.
 - **Interactive Darkroom Viewport:**
   - View modes: Split wipe, Side by side, Dual magnifier Loupe (Before/After lens), Difference Heatmap (`|Enhanced - Bicubic|`), Enhanced, and Original (`Space` hold-to-peek).
   - Live progressive tile preview rendered directly on the canvas during multi-tile runs.
@@ -166,9 +171,9 @@ Engine verification checks:
 python -m pytest -p no:xonsh tests -v -s
 ```
 
-- **Backend suite:** `20/20 passed` (includes Autopilot archetype routing, tonal recovery, Arena `"none"` shootout, mixed-folder `model_id="auto"` batch routing, SHA-256 integrity, `12 MP` CPU optical latency, and legacy-brand scrub check).
+- **Backend suite:** `23/23 passed` (includes `defringe`, `dehaze`, `white_balance_and_auto_tone`, `/api/images/{id}/auto-tone`, `/api/enhance` with darkroom physics flags, Autopilot archetype routing, Arena `"none"` shootout, mixed-folder `model_id="auto"` batch routing, SHA-256 integrity, `12 MP` CPU optical latency `2011 ms`, and legacy-brand scrub check).
 - **Governed RSI locks:** `Locks intact: 2 immutable, 1 held-out`.
-- **Live Chrome QA (Cloudflare Workers + RTX 5090 bridge):** **`59 / 60`** across Boot/COI/Lazy Bundle (`10/10`), Autopilot 2.0 & Full-Res Optical (`10/10`), Tonal Finishing & Arena Optical 1× (`10/10`), Hybrid Bridge `Browser → Local → Browser` Round-Trip (`10/10`), `中文` Localization (`9.5/10`), and Visual Polish & Layout (`9.5/10`).
+- **Live Chrome QA (Cloudflare Workers + RTX 5090 bridge, Fovara 2.0):** **`58 / 60`** across Boot/COI/PWA/Lazy Bundle (`10/10`), Autopilot & Fast GPU Optical (`10/10`), Pro Darkroom Physics / Histogram / Clipping / Arena (`10/10`), Browser Parity / Power UX / Hybrid Bridge Round-Trip (`9/10`), Static + Mid-Flight `中文` Localization (`9/10`), and Visual Polish & Layout at `1280×800` (`10/10`).
 
 ## Model Licensing
 

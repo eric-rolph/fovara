@@ -120,6 +120,37 @@ def test_api_end_to_end():
         assert len(bj["result"]["items"]) == len(batch_ids)
         assert all("resolved_model_id" in item["metrics"] for item in bj["result"]["items"])
 
+        # Auto-Tone endpoint + Fovara 2.0 darkroom physics parameters in /api/enhance
+        r_at = client.post(f"/api/images/{samples[0]['id']}/auto-tone")
+        assert r_at.status_code == 200
+        recipe = r_at.json()["recipe"]
+        assert set(("temperature", "tint", "exposure", "shadows", "highlights", "dehaze", "vibrance")).issubset(recipe.keys())
+
+        r_phys = client.post(
+            "/api/enhance",
+            json={
+                "image_id": samples[0]["id"],
+                "options": {
+                    "model_id": "none",
+                    "scale_factor": 1.0,
+                    "auto_tone": True,
+                    "dehaze": 0.35,
+                    "defringe": 0.5,
+                    "temperature": 0.15,
+                    "tint": -0.05,
+                },
+            },
+        )
+        assert r_phys.status_code == 200
+        pjid = r_phys.json()["job"]["id"]
+        for _ in range(120):
+            pj = client.get(f"/api/jobs/{pjid}").json()["job"]
+            if pj["status"] in ("done", "error", "cancelled"):
+                break
+            time.sleep(0.2)
+        assert pj["status"] == "done", pj
+        assert any("Auto-Tone" in n for n in pj["result"]["notes"])
+
 
 def test_cli_commands(tmp_path: Path):
     py = sys.executable

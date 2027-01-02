@@ -73,6 +73,16 @@ def _cmd_upscale(args: argparse.Namespace) -> int:
         opts_dict["color_lock"] = args.color_lock
     if args.sharpen is not None:
         opts_dict["sharpen_amount"] = args.sharpen
+    if args.auto_tone:
+        opts_dict["auto_tone"] = True
+    if args.dehaze is not None:
+        opts_dict["dehaze"] = args.dehaze
+    if args.defringe is not None:
+        opts_dict["defringe"] = args.defringe
+    if args.temp is not None:
+        opts_dict["temperature"] = args.temp
+    if args.tint is not None:
+        opts_dict["tint"] = args.tint
 
     opts = PipelineOptions.from_dict(opts_dict)
     in_path = Path(args.input)
@@ -228,6 +238,11 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--colorize", action="store_true")
     p_up.add_argument("--color-lock", type=float)
     p_up.add_argument("--sharpen", type=float)
+    p_up.add_argument("--auto-tone", action="store_true", help="Apply 1-click Auto-Tone correction")
+    p_up.add_argument("--dehaze", type=float, help="Dark-channel atmospheric dehaze (0..1)")
+    p_up.add_argument("--defringe", type=float, help="Edge-guided chromatic aberration defringe (0..1)")
+    p_up.add_argument("--temp", type=float, help="White balance temperature (-1..1)")
+    p_up.add_argument("--tint", type=float, help="White balance tint (-1..1)")
     p_up.add_argument("--format", default="png", choices=["png", "png16", "jpg", "webp", "tiff", "tiff16"])
     p_up.add_argument("--quality", type=int, default=92)
     p_up.add_argument("--strip-exif", action="store_true")

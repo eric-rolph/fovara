@@ -1,6 +1,7 @@
 import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
-import { runWebGpuOpticalSharpen } from "./webgpuOptical";
+import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
+import { runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
 import { buildZipBlob, type ZipEntry } from "./zipStore";
 import type {
   ArenaResult,
@@ -62,10 +63,11 @@ async function runOpticalBestBackend(
   w: number,
   h: number,
   opts: PipelineOptions,
-  subjectMask?: Float32Array | null
+  subjectMask?: Float32Array | null,
+  cacheKey?: string
 ): Promise<{ data: Uint8ClampedArray; meta: OpticalSharpenMeta }> {
-  // 1. Try real GPU-accelerated WebGPU WGSL compute shaders first
-  const gpuRes = await runWebGpuOpticalSharpen(data, w, h, opts, subjectMask);
+  // 1. Try real GPU-accelerated fused WebGPU WGSL grade + optical compute shaders first
+  const gpuRes = await runWebGpuFullGradeAndSharpen(data, w, h, opts, subjectMask, cacheKey);
   if (gpuRes) return gpuRes;
 
   // 2. Fallback to off-main-thread Web Worker (transferable ArrayBuffer, zero UI freeze)
@@ -84,6 +86,102 @@ async function runOpticalBestBackend(
   // 3. Final synchronous fallback (rare legacy env without Worker)
   const meta = applyOpticalSharpenImageData(data, w, h, opts, subjectMask);
   return { data, meta };
+}
+
+const AI_BASE_CACHE = new Map<
+  string,
+  {
+    sig: string;
+    canvas: HTMLCanvasElement;
+    baseline: HTMLCanvasElement;
+    alphaRef: HTMLCanvasElement;
+    subjectMask: Float32Array | null;
+    hasAlpha: boolean;
+  }
+>();
+
+function estimateEdgeAutoTone(rgba: Uint8ClampedArray, w: number, h: number): {
+  recipe: Record<string, number>;
+  colorCast: "neutral" | "warm" | "cool" | "magenta" | "green";
+  hazeScore: number;
+  dynamicRange: number;
+} {
+  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 8192)));
+  const lums: number[] = [];
+  const darks: number[] = [];
+  let mr = 0, mg = 0, mb = 0, mCnt = 0;
+  let ar = 0, ag = 0, ab = 0, aCnt = 0;
+  let satSum = 0;
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      if (rgba[i + 3] < 200) continue;
+      const r = rgba[i] / 255, g = rgba[i + 1] / 255, b = rgba[i + 2] / 255;
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      lums.push(lum);
+      darks.push(Math.min(r, g, b));
+      ar += r; ag += g; ab += b; aCnt++;
+      satSum += Math.max(r, g, b) - Math.min(r, g, b);
+      if (lum > 0.12 && lum < 0.88) {
+        mr += r; mg += g; mb += b; mCnt++;
+      }
+    }
+  }
+  if (!lums.length) {
+    return {
+      recipe: { temperature: 0, tint: 0, exposure: 0, shadows: 0, highlights: 0, contrast: 0, dehaze: 0, vibrance: 0 },
+      colorCast: "neutral",
+      hazeScore: 0,
+      dynamicRange: 100,
+    };
+  }
+  lums.sort((a, b) => a - b);
+  darks.sort((a, b) => a - b);
+  const p02 = lums[Math.floor(lums.length * 0.02)];
+  const p50 = lums[Math.floor(lums.length * 0.5)];
+  const p98 = lums[Math.floor(lums.length * 0.98)];
+  const rMean = mCnt > 40 ? mr / mCnt : ar / Math.max(1, aCnt);
+  const gMean = mCnt > 40 ? mg / mCnt : ag / Math.max(1, aCnt);
+  const bMean = mCnt > 40 ? mb / mCnt : ab / Math.max(1, aCnt);
+  const mAvg = Math.max(1e-4, (rMean + gMean + bMean) / 3);
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+
+  const tempEst = clamp(((bMean - rMean) / mAvg) * 0.55, -0.45, 0.45);
+  const tintEst = clamp(((gMean - 0.5 * (rMean + bMean)) / mAvg) * 0.55, -0.45, 0.45);
+  let expEst = Math.abs(p50 - 0.46) > 0.06 ? clamp(Math.log2(0.46 / Math.max(0.08, p50)) * 0.45, -0.65, 0.75) : 0;
+  if (p98 > 0.94 && expEst > 0) expEst *= Math.max(0.25, 1 - (p98 - 0.92) * 8);
+  const shadowsEst = p02 < 0.1 ? clamp((0.1 - p02) * 3.2, -0.35, 0.55) : 0;
+  const highlightsEst = p98 > 0.9 ? clamp((0.92 - p98) * 3.5, -0.55, 0.25) : 0;
+  const hazeMed = darks[Math.floor(darks.length * 0.5)];
+  const dehazeEst = hazeMed > 0.18 ? clamp((hazeMed - 0.16) * 1.15, 0, 0.45) : 0;
+  const dr = Math.max(0, p98 - p02);
+  const contrastEst = dr < 0.74 ? clamp((0.76 - dr) * 0.45, -0.1, 0.25) : 0;
+  const meanSat = satSum / Math.max(1, aCnt);
+  const vibranceEst = meanSat < 0.26 ? clamp((0.28 - meanSat) * 0.85, 0, 0.25) : 0;
+
+  let colorCast: "neutral" | "warm" | "cool" | "magenta" | "green" = "neutral";
+  if (Math.abs(tempEst) >= Math.abs(tintEst) && Math.abs(tempEst) >= 0.08) {
+    colorCast = tempEst > 0 ? "cool" : "warm";
+  } else if (Math.abs(tintEst) >= 0.08) {
+    colorCast = tintEst > 0 ? "green" : "magenta";
+  }
+
+  return {
+    recipe: {
+      temperature: round2(tempEst),
+      tint: round2(tintEst),
+      exposure: round2(expEst),
+      shadows: round2(shadowsEst),
+      highlights: round2(highlightsEst),
+      contrast: round2(contrastEst),
+      dehaze: round2(dehazeEst),
+      vibrance: round2(vibranceEst),
+    },
+    colorCast,
+    hazeScore: Math.round(clamp((hazeMed - 0.12) * 200, 0, 100) * 10) / 10,
+    dynamicRange: Math.round(clamp(dr * 100, 0, 100) * 10) / 10,
+  };
 }
 
 const CACHE_NAME = "fovara-onnx-v1";
@@ -851,6 +949,8 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
     reasons.push(`Lens defocus softness detected (est. r=${blurProfile.defocus_radius.toFixed(1)})`);
   }
 
+  const toneStats = estimateEdgeAutoTone(rgba, pw, ph);
+
   return {
     width: w,
     height: h,
@@ -863,6 +963,10 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
     content_type: contentType,
     faces: [],
     scratch_score: 0,
+    color_cast: toneStats.colorCast,
+    haze_score: toneStats.hazeScore,
+    dynamic_range: toneStats.dynamicRange,
+    auto_tone_recipe: toneStats.recipe,
     blur_profile: blurProfile,
     recommended_pipeline: {
       model_id: recModel,
@@ -1123,10 +1227,19 @@ function infernoColor(v: number): [number, number, number] {
 }
 
 function makeHeatmapDataUrl(enhanced: HTMLCanvasElement, baseline: HTMLCanvasElement): { url: string; mad: number } {
-  const w = enhanced.width;
-  const h = enhanced.height;
-  const eData = enhanced.getContext("2d")!.getImageData(0, 0, w, h).data;
-  const bData = baseline.getContext("2d")!.getImageData(0, 0, w, h).data;
+  // Downsample heatmap generation to max 1024px long edge for 6-10x faster browser turnaround
+  const maxHm = 1024;
+  const sc = Math.min(1, maxHm / Math.max(enhanced.width, enhanced.height));
+  const w = Math.max(1, Math.round(enhanced.width * sc));
+  const h = Math.max(1, Math.round(enhanced.height * sc));
+  const eCv = document.createElement("canvas");
+  eCv.width = w; eCv.height = h;
+  eCv.getContext("2d")!.drawImage(enhanced, 0, 0, w, h);
+  const bCv = document.createElement("canvas");
+  bCv.width = w; bCv.height = h;
+  bCv.getContext("2d")!.drawImage(baseline, 0, 0, w, h);
+  const eData = eCv.getContext("2d")!.getImageData(0, 0, w, h).data;
+  const bData = bCv.getContext("2d")!.getImageData(0, 0, w, h).data;
   const cv = document.createElement("canvas");
   cv.width = w;
   cv.height = h;
@@ -1134,9 +1247,8 @@ function makeHeatmapDataUrl(enhanced: HTMLCanvasElement, baseline: HTMLCanvasEle
   const out = ctx.createImageData(w, h);
   let sumDiff = 0;
   let opaqueCnt = 0;
-  // Subsampled 99th-percentile adaptive gain so subtle 1x subject-only sharpening glows visibly
   const samples: number[] = [];
-  const sampleStep = Math.max(1, Math.floor((w * h) / 16000));
+  const sampleStep = Math.max(1, Math.floor((w * h) / 12000));
   for (let p = 0; p < w * h; p += sampleStep) {
     const i = p * 4;
     if (eData[i + 3] < 8) continue;
@@ -1149,20 +1261,14 @@ function makeHeatmapDataUrl(enhanced: HTMLCanvasElement, baseline: HTMLCanvasEle
   for (let i = 0; i < eData.length; i += 4) {
     const a = eData[i + 3];
     if (a < 8) {
-      out.data[i] = 0;
-      out.data[i + 1] = 0;
-      out.data[i + 2] = 0;
-      out.data[i + 3] = 0;
+      out.data[i] = 0; out.data[i + 1] = 0; out.data[i + 2] = 0; out.data[i + 3] = 0;
       continue;
     }
     const d = (Math.abs(eData[i] - bData[i]) + Math.abs(eData[i + 1] - bData[i + 1]) + Math.abs(eData[i + 2] - bData[i + 2])) / (3 * 255);
     sumDiff += d;
     opaqueCnt++;
     const [r, g, b] = infernoColor(d * gain);
-    out.data[i] = r;
-    out.data[i + 1] = g;
-    out.data[i + 2] = b;
-    out.data[i + 3] = a;
+    out.data[i] = r; out.data[i + 1] = g; out.data[i + 2] = b; out.data[i + 3] = a;
   }
   ctx.putImageData(out, 0, 0);
   return { url: cv.toDataURL("image/png"), mad: sumDiff / Math.max(1, opaqueCnt) };
@@ -1231,7 +1337,8 @@ async function applyPolishCanvasAsync(
   enhanced: HTMLCanvasElement,
   baseline: HTMLCanvasElement,
   opts: PipelineOptions,
-  subjectMask?: Float32Array | null
+  subjectMask?: Float32Array | null,
+  cacheKey?: string
 ): Promise<OpticalSharpenMeta> {
   const w = enhanced.width;
   const h = enhanced.height;
@@ -1240,13 +1347,6 @@ async function applyPolishCanvasAsync(
   const d = id.data;
   const bData = opts.color_lock > 0.01 ? baseline.getContext("2d")!.getImageData(0, 0, w, h).data : null;
 
-  const gain = Math.abs(opts.exposure) > 0.005 ? Math.pow(2, opts.exposure) : 1;
-  const cFactor = 1 + opts.contrast * 0.75;
-  const shAmt = Math.abs(opts.shadows ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.shadows)) * 0.28 : 0;
-  const hiAmt = Math.abs(opts.highlights ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.highlights)) * 0.28 : 0;
-  const vibAmt = Math.abs(opts.vibrance ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.vibrance)) : 0;
-
-  let shiftR = 0, shiftG = 0, shiftB = 0;
   if (bData) {
     const n = w * h;
     let er = 0, eg = 0, eb = 0, br = 0, bg = 0, bb = 0;
@@ -1254,44 +1354,108 @@ async function applyPolishCanvasAsync(
       er += d[i]; eg += d[i + 1]; eb += d[i + 2];
       br += bData[i]; bg += bData[i + 1]; bb += bData[i + 2];
     }
-    shiftR = ((br - er) / n) * opts.color_lock;
-    shiftG = ((bg - eg) / n) * opts.color_lock;
-    shiftB = ((bb - eb) / n) * opts.color_lock;
-  }
-
-  if (bData || gain !== 1 || cFactor !== 1 || shAmt !== 0 || hiAmt !== 0) {
+    const shiftR = ((br - er) / n) * opts.color_lock;
+    const shiftG = ((bg - eg) / n) * opts.color_lock;
+    const shiftB = ((bb - eb) / n) * opts.color_lock;
     for (let i = 0; i < d.length; i += 4) {
-      let r = Math.max(0, Math.min(1, ((d[i] + shiftR) / 255) * gain));
-      let g = Math.max(0, Math.min(1, ((d[i + 1] + shiftG) / 255) * gain));
-      let b = Math.max(0, Math.min(1, ((d[i + 2] + shiftB) / 255) * gain));
-      if (shAmt !== 0 || hiAmt !== 0) {
-        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        const dt =
-          (shAmt !== 0 ? shAmt * Math.pow(Math.max(0, 1 - lum), 2.2) : 0) +
-          (hiAmt !== 0 ? hiAmt * Math.pow(Math.max(0, lum), 2.2) : 0);
-        r += dt;
-        g += dt;
-        b += dt;
-      }
-      r = (r - 0.5) * cFactor + 0.5;
-      g = (g - 0.5) * cFactor + 0.5;
-      b = (b - 0.5) * cFactor + 0.5;
-      d[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
-      d[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
-      d[i + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
+      d[i] = Math.max(0, Math.min(255, Math.round(d[i] + shiftR)));
+      d[i + 1] = Math.max(0, Math.min(255, Math.round(d[i + 1] + shiftG)));
+      d[i + 2] = Math.max(0, Math.min(255, Math.round(d[i + 2] + shiftB)));
     }
   }
 
-  const { data: outBytes, meta } = await runOpticalBestBackend(d, w, h, opts, subjectMask);
+  // Try fused GPU-resident path first (defringe + WB + dehaze + exposure + sh/hi + contrast + optical + vibrance + grain)
+  const gpuRes = await runWebGpuFullGradeAndSharpen(d, w, h, opts, subjectMask, cacheKey);
+  if (gpuRes) {
+    id.data.set(gpuRes.data);
+    ctx.putImageData(id, 0, 0);
+    return gpuRes.meta;
+  }
+
+  // CPU parity fallback
+  const t = Math.max(-1, Math.min(1, opts.temperature ?? 0)) * 0.25;
+  const ti = Math.max(-1, Math.min(1, opts.tint ?? 0)) * 0.2;
+  const gr = 1 + t + 0.5 * ti, gg = 1 - ti, gb = 1 - t + 0.5 * ti;
+  const wbNorm = Math.max(1e-4, 0.2126 * gr + 0.7152 * gg + 0.0722 * gb);
+  const wbR = gr / wbNorm, wbG = gg / wbNorm, wbB = gb / wbNorm;
+  const defr = Math.max(0, Math.min(1, opts.defringe ?? 0));
+  const deh = Math.max(0, Math.min(1, opts.dehaze ?? 0));
+  const gain = Math.abs(opts.exposure) > 0.005 ? Math.pow(2, opts.exposure) : 1;
+  const cFactor = 1 + opts.contrast * 0.75;
+  const shAmt = Math.abs(opts.shadows ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.shadows)) * 0.28 : 0;
+  const hiAmt = Math.abs(opts.highlights ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.highlights)) * 0.28 : 0;
+  const vibAmt = Math.abs(opts.vibrance ?? 0) > 0.005 ? Math.max(-1, Math.min(1, opts.vibrance)) : 0;
+
+  if (defr > 0.005 || deh > 0.005 || wbR !== 1 || wbG !== 1 || wbB !== 1 || gain !== 1 || cFactor !== 1 || shAmt !== 0 || hiAmt !== 0) {
+    const srcCopy = defr > 0.005 ? d.slice(0) : null;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        if (d[i + 3] === 0) continue;
+        let r = d[i] / 255, g = d[i + 1] / 255, b = d[i + 2] / 255;
+        if (srcCopy && defr > 0.005) {
+          const x0 = Math.max(0, x - 1), x2 = Math.min(w - 1, x + 1);
+          const y0 = Math.max(0, y - 1), y2 = Math.min(h - 1, y + 1);
+          const lAt = (xx: number, yy: number) => {
+            const j = (yy * w + xx) * 4;
+            return (0.2126 * srcCopy[j] + 0.7152 * srcCopy[j + 1] + 0.0722 * srcCopy[j + 2]) / 255;
+          };
+          const grad = Math.hypot(lAt(x2, y) - lAt(x0, y), lAt(x, y2) - lAt(x, y0));
+          const em = Math.max(0, Math.min(1, (grad - 0.08) / 0.24));
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const pw = Math.max(0, Math.min(1, Math.min(r - g, b - g) * 4.5)) * em * defr;
+          const gw = Math.max(0, Math.min(1, Math.min(g - r, g - b) * 4.5)) * em * defr;
+          r = r * (1 - pw) + (lum + 0.15 * (r - lum)) * pw;
+          b = b * (1 - pw) + (lum + 0.15 * (b - lum)) * pw;
+          g = g * (1 - gw) + (lum + 0.15 * (g - lum)) * gw;
+        }
+        r = Math.max(0, Math.min(1, r * wbR));
+        g = Math.max(0, Math.min(1, g * wbG));
+        b = Math.max(0, Math.min(1, b * wbB));
+        if (deh > 0.005) {
+          const nd = Math.min(r, g, b) / 0.9;
+          const tr = Math.max(0.3, Math.min(1, 1 - 0.85 * deh * nd));
+          r = (r - 0.9) / tr + 0.9;
+          g = (g - 0.9) / tr + 0.9;
+          b = (b - 0.9) / tr + 0.9;
+        }
+        r = Math.max(0, Math.min(1, r * gain));
+        g = Math.max(0, Math.min(1, g * gain));
+        b = Math.max(0, Math.min(1, b * gain));
+        if (shAmt !== 0 || hiAmt !== 0) {
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const dt = (shAmt !== 0 ? shAmt * Math.pow(Math.max(0, 1 - lum), 2.2) : 0) + (hiAmt !== 0 ? hiAmt * Math.pow(Math.max(0, lum), 2.2) : 0);
+          r += dt; g += dt; b += dt;
+        }
+        r = (r - 0.5) * cFactor + 0.5;
+        g = (g - 0.5) * cFactor + 0.5;
+        b = (b - 0.5) * cFactor + 0.5;
+        d[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
+        d[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
+        d[i + 2] = Math.round(Math.max(0, Math.min(1, b)) * 255);
+      }
+    }
+  }
+
+  const { data: outBytes, meta } = await runOpticalBestBackend(d, w, h, {
+    ...opts,
+    defringe: 0,
+    temperature: 0,
+    tint: 0,
+    dehaze: 0,
+    exposure: 0,
+    shadows: 0,
+    highlights: 0,
+    contrast: 0,
+    vibrance: 0,
+    film_grain: 0,
+  }, subjectMask);
   id.data.set(outBytes);
 
   if (vibAmt !== 0) {
     for (let i = 0; i < id.data.length; i += 4) {
-      const r = id.data[i] / 255;
-      const g = id.data[i + 1] / 255;
-      const b = id.data[i + 2] / 255;
-      const mx = Math.max(r, g, b);
-      const mn = Math.min(r, g, b);
+      const r = id.data[i] / 255, g = id.data[i + 1] / 255, b = id.data[i + 2] / 255;
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
       const sat = mx - mn;
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const boost = 1 + vibAmt * (1 - sat) * 0.8;
@@ -1300,7 +1464,6 @@ async function applyPolishCanvasAsync(
       id.data[i + 2] = Math.round(Math.max(0, Math.min(1, lum + (b - lum) * boost)) * 255);
     }
   }
-
   if (opts.film_grain > 0.005) {
     const amp = opts.film_grain * 10.2;
     for (let i = 0; i < id.data.length; i += 4) {
@@ -1312,6 +1475,81 @@ async function applyPolishCanvasAsync(
   }
   ctx.putImageData(id, 0, 0);
   return meta;
+}
+
+export async function buildBeforeAfterCardBlob(
+  beforeUrl: string,
+  afterUrl: string,
+  opts: { labelBefore: string; labelAfter: string; footerText: string; splitPct?: number }
+): Promise<Blob> {
+  const [bImg, aImg] = await Promise.all([loadHtmlImage(beforeUrl), loadHtmlImage(afterUrl)]);
+  const maxW = 1920;
+  const sc = Math.min(1, maxW / Math.max(aImg.naturalWidth, 1));
+  const w = Math.max(400, Math.round(aImg.naturalWidth * sc));
+  const h = Math.max(240, Math.round(aImg.naturalHeight * sc));
+  const footerH = 44;
+  const splitX = Math.round(w * Math.max(0.15, Math.min(0.85, opts.splitPct ?? 0.5)));
+
+  const cv = document.createElement("canvas");
+  cv.width = w;
+  cv.height = h + footerH;
+  const ctx = cv.getContext("2d")!;
+  ctx.fillStyle = "#0d0e11";
+  ctx.fillRect(0, 0, w, h + footerH);
+
+  // Draw Before on left, After on right
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, splitX, h);
+  ctx.clip();
+  ctx.drawImage(bImg, 0, 0, w, h);
+  ctx.restore();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(splitX, 0, w - splitX, h);
+  ctx.clip();
+  ctx.drawImage(aImg, 0, 0, w, h);
+  ctx.restore();
+
+  // Gold divider
+  ctx.fillStyle = "#e5a93c";
+  ctx.fillRect(splitX - 1.5, 0, 3, h);
+
+  // Badges
+  ctx.font = "600 14px Inter, system-ui, sans-serif";
+  const drawBadge = (text: string, x: number, y: number, align: "left" | "right", accent = false) => {
+    const padX = 10;
+    const tw = ctx.measureText(text).width;
+    const bx = align === "left" ? x : x - tw - padX * 2;
+    ctx.fillStyle = "rgba(13, 14, 17, 0.86)";
+    ctx.strokeStyle = accent ? "rgba(229, 169, 60, 0.8)" : "rgba(255, 255, 255, 0.16)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(bx, y, tw + padX * 2, 28, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = accent ? "#e5a93c" : "#f4f5f7";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, bx + padX, y + 14);
+  };
+  drawBadge(opts.labelBefore, 14, 14, "left", false);
+  drawBadge(opts.labelAfter, w - 14, 14, "right", true);
+
+  // Footer strip
+  ctx.fillStyle = "#15171c";
+  ctx.fillRect(0, h, w, footerH);
+  ctx.fillStyle = "#e5a93c";
+  ctx.font = "700 14px Inter, system-ui, sans-serif";
+  ctx.textBaseline = "middle";
+  ctx.fillText("FOVARA", 16, h + footerH / 2);
+  ctx.fillStyle = "#a3a8b3";
+  ctx.font = "500 13px Inter, system-ui, sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText(opts.footerText, w - 16, h + footerH / 2);
+  ctx.textAlign = "left";
+
+  return canvasToBlob(cv, "image/png");
 }
 
 function canvasToBlob(cv: HTMLCanvasElement, mime = "image/png", quality = 0.92): Promise<Blob> {
@@ -1346,7 +1584,25 @@ export async function runEdgeOpticalPreview(
   const entry = EDGE_IMAGES.get(imageId);
   if (!entry) return null;
   const { resolved: options } = await resolveEdgeAutoOptions(imageId, rawOptions);
-  if (options.model_id !== "none" && rawOptions.model_id !== "none") return null;
+
+  // Instant non-destructive re-grade on cached post-AI canvas (or optical proxy)
+  const aiCached = AI_BASE_CACHE.get(imageId);
+  if (aiCached && options.model_id !== "none") {
+    const maxPrev = 1080;
+    const sc = Math.min(1, maxPrev / Math.max(aiCached.canvas.width, aiCached.canvas.height));
+    const pw = Math.max(1, Math.round(aiCached.canvas.width * sc));
+    const ph = Math.max(1, Math.round(aiCached.canvas.height * sc));
+    const clone = document.createElement("canvas");
+    clone.width = pw; clone.height = ph;
+    clone.getContext("2d")!.drawImage(aiCached.canvas, 0, 0, pw, ph);
+    const bClone = document.createElement("canvas");
+    bClone.width = pw; bClone.height = ph;
+    bClone.getContext("2d")!.drawImage(aiCached.baseline, 0, 0, pw, ph);
+    await applyPolishCanvasAsync(clone, bClone, options, null, `ai_prev_${imageId}_${aiCached.sig}_${pw}x${ph}`);
+    const blob = await canvasToBlob(clone, entry.record.has_alpha ? "image/png" : "image/jpeg", 0.9);
+    return URL.createObjectURL(blob);
+  }
+
   let proxy = PREVIEW_PROXY_CACHE.get(imageId);
   if (!proxy) {
     const img = await loadHtmlImage(entry.url);
@@ -1365,8 +1621,14 @@ export async function runEdgeOpticalPreview(
   clone.width = work.width;
   clone.height = work.height;
   clone.getContext("2d")!.drawImage(work, 0, 0);
-  await applyPolishCanvasAsync(clone, work, options, null);
-  const blob = await canvasToBlob(clone, "image/png");
+  await applyPolishCanvasAsync(
+    clone,
+    work,
+    options,
+    null,
+    `opt_prev_${imageId}_${work.width}x${work.height}_${options.rotate_deg}_${options.flip_h}_${options.flip_v}`
+  );
+  const blob = await canvasToBlob(clone, entry.record.has_alpha ? "image/png" : "image/jpeg", 0.9);
   return URL.createObjectURL(blob);
 }
 
@@ -1374,7 +1636,8 @@ export async function runEdgeEnhance(
   imageId: string,
   rawOptions: PipelineOptions,
   onProgress?: (frac: number, msg: string) => void,
-  onLivePreview?: (url: string) => void
+  onLivePreview?: (url: string) => void,
+  masks?: { inpaintMaskDataUrl?: string | null; protectMaskDataUrl?: string | null }
 ): Promise<{ jobId: string; result: EnhanceResult }> {
   const entry = EDGE_IMAGES.get(imageId);
   if (!entry) throw new Error("Image not found");
@@ -1402,6 +1665,17 @@ export async function runEdgeEnhance(
     options.flip_h,
     options.flip_v
   );
+
+  // Client-side harmonic/diffusion scratch & dust inpainting (keeps unmasked pixels bit-identical)
+  if (masks?.inpaintMaskDataUrl) {
+    onProgress?.(0.1, "Inpainting masked regions in browser...");
+    const inp = await inpaintCanvasBrowser(work, masks.inpaintMaskDataUrl);
+    if (inp.maskedPixels > 0) {
+      work = inp.canvas;
+      notes.push(`Browser harmonic inpaint applied (${inp.maskedPixels} px)`);
+    }
+  }
+
   const alphaRef = document.createElement("canvas");
   alphaRef.width = work.width;
   alphaRef.height = work.height;
@@ -1429,63 +1703,113 @@ export async function runEdgeEnhance(
   bCtx.imageSmoothingQuality = "high";
   bCtx.drawImage(work, 0, 0, targetW, targetH);
 
-  if (options.dejpeg) {
-    const dj = await runOnnxTiled(work, "dejpeg", onProgress);
-    work = dj.canvas;
+  // Merge Auto-Tone recipe if requested
+  let effOpts = options;
+  if (options.auto_tone) {
+    const est = estimateEdgeAutoTone(bCtx.getImageData(0, 0, Math.min(targetW, 512), Math.min(targetH, 512)).data, Math.min(targetW, 512), Math.min(targetH, 512)).recipe;
+    effOpts = {
+      ...options,
+      temperature: Math.abs(options.temperature) < 1e-3 ? est.temperature : options.temperature,
+      tint: Math.abs(options.tint) < 1e-3 ? est.tint : options.tint,
+      exposure: Math.abs(options.exposure) < 1e-3 ? est.exposure : options.exposure,
+      shadows: Math.abs(options.shadows) < 1e-3 ? est.shadows : options.shadows,
+      highlights: Math.abs(options.highlights) < 1e-3 ? est.highlights : options.highlights,
+      contrast: Math.abs(options.contrast) < 1e-3 ? est.contrast : options.contrast,
+      dehaze: Math.abs(options.dehaze) < 1e-3 ? est.dehaze : options.dehaze,
+      vibrance: Math.abs(options.vibrance) < 1e-3 ? est.vibrance : options.vibrance,
+    };
   }
 
-  if (options.ai_deblur || options.deblur_mode === "ai") {
-    onProgress?.(0.3, "Running NAFNet neural blind deblur...");
-    const nb = await runOnnxTiled(work, "nafnet_deblur", onProgress, onLivePreview);
-    work = nb.canvas;
-    notes.push("NAFNet blind deblur applied in browser");
-  }
+  const baseSig = `${effOpts.model_id}|${targetW}x${targetH}|${effOpts.dejpeg}|${effOpts.ai_deblur}|${effOpts.rotate_deg}|${effOpts.flip_h}|${effOpts.flip_v}|${JSON.stringify(effOpts.crop)}|${masks?.inpaintMaskDataUrl ? "inp" : "no"}`;
+  const cachedBase = AI_BASE_CACHE.get(imageId);
 
-  let enhCv = work;
-  if (options.model_id !== "none") {
-    const sr = await runOnnxTiled(work, options.model_id, onProgress, onLivePreview);
-    enhCv = sr.canvas;
-  }
-
-  if (enhCv.width !== targetW || enhCv.height !== targetH) {
-    const rCv = document.createElement("canvas");
-    rCv.width = targetW;
-    rCv.height = targetH;
-    const rCtx = rCv.getContext("2d")!;
-    rCtx.imageSmoothingEnabled = true;
-    rCtx.imageSmoothingQuality = "high";
-    rCtx.drawImage(enhCv, 0, 0, targetW, targetH);
-    enhCv = rCv;
-  }
-
-  // Restore original alpha channel cleanly after RGB neural passes
-  if (entry.record.has_alpha) {
-    preserveAlphaChannel(alphaRef, enhCv);
-  }
-
+  let enhCv: HTMLCanvasElement;
   let subjectMask: Float32Array | null = null;
-  if (options.subject_mask_only) {
+  if (cachedBase && cachedBase.sig === baseSig && !effOpts.subject_mask_only) {
+    enhCv = document.createElement("canvas");
+    enhCv.width = cachedBase.canvas.width;
+    enhCv.height = cachedBase.canvas.height;
+    enhCv.getContext("2d")!.drawImage(cachedBase.canvas, 0, 0);
+  } else {
+    let aiWork = work;
+    if (effOpts.dejpeg) {
+      const dj = await runOnnxTiled(aiWork, "dejpeg", onProgress);
+      aiWork = dj.canvas;
+    }
+
+    if (effOpts.ai_deblur || effOpts.deblur_mode === "ai") {
+      onProgress?.(0.3, "Running NAFNet neural blind deblur...");
+      const nb = await runOnnxTiled(aiWork, "nafnet_deblur", onProgress, onLivePreview);
+      aiWork = nb.canvas;
+      notes.push("NAFNet blind deblur applied in browser");
+    }
+
+    enhCv = aiWork;
+    if (effOpts.model_id !== "none") {
+      const sr = await runOnnxTiled(aiWork, effOpts.model_id, onProgress, onLivePreview);
+      enhCv = sr.canvas;
+    }
+
+    if (enhCv.width !== targetW || enhCv.height !== targetH) {
+      const rCv = document.createElement("canvas");
+      rCv.width = targetW;
+      rCv.height = targetH;
+      const rCtx = rCv.getContext("2d")!;
+      rCtx.imageSmoothingEnabled = true;
+      rCtx.imageSmoothingQuality = "high";
+      rCtx.drawImage(enhCv, 0, 0, targetW, targetH);
+      enhCv = rCv;
+    }
+
+    // Restore original alpha channel cleanly after RGB neural passes
+    if (entry.record.has_alpha) {
+      preserveAlphaChannel(alphaRef, enhCv);
+    }
+
+    // Cache pre-polish AI canvas so subsequent slider tweaks re-grade instantaneously on GPU
+    const cacheSnap = document.createElement("canvas");
+    cacheSnap.width = enhCv.width; cacheSnap.height = enhCv.height;
+    cacheSnap.getContext("2d")!.drawImage(enhCv, 0, 0);
+    AI_BASE_CACHE.set(imageId, {
+      sig: baseSig,
+      canvas: cacheSnap,
+      baseline: baseCv,
+      alphaRef,
+      subjectMask: null,
+      hasAlpha: entry.record.has_alpha,
+    });
+  }
+
+  // Apply Protect Mask (blends crisp Lanczos original back inside painted regions)
+  if (masks?.protectMaskDataUrl) {
+    const applied = await applyProtectMaskBrowser(enhCv, baseCv, masks.protectMaskDataUrl);
+    if (applied) notes.push("Protect mask applied (original detail preserved)");
+  }
+
+  if (effOpts.subject_mask_only) {
     onProgress?.(0.76, "Isolating foreground subject (U2-Netp)...");
-    subjectMask = await computeEdgeSubjectMask(enhCv, options.subject_feather ?? 8, onProgress);
+    subjectMask = await computeEdgeSubjectMask(enhCv, effOpts.subject_feather ?? 8, onProgress);
     notes.push("Subject-only mask applied (bokeh protected)");
   }
 
   onProgress?.(0.86, isOpticalOnly ? "Running WebGPU / Worker optical sharpen..." : "Computing heatmap and polish...");
-  const optOpts: PipelineOptions = options.deblur_mode === "ai" ? { ...options, deblur_mode: "off" } : options;
-  const opticalMeta = await applyPolishCanvasAsync(enhCv, baseCv, optOpts, subjectMask);
+  const optOpts: PipelineOptions = effOpts.deblur_mode === "ai" ? { ...effOpts, deblur_mode: "off" } : effOpts;
+  const opticalMeta = await applyPolishCanvasAsync(enhCv, baseCv, optOpts, subjectMask, `enh_${imageId}_${baseSig}`);
 
-  // Restore alpha once more if optical sharpen didn't touch it
   const sharpBefore = computeSharpness(baseCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
   const sharpAfter = computeSharpness(enhCv.getContext("2d")!.getImageData(0, 0, targetW, targetH).data, targetW, targetH);
   const gainPct = ((sharpAfter - sharpBefore) / Math.max(1e-4, sharpBefore)) * 100;
   const { url: heatmapUrl, mad } = makeHeatmapDataUrl(enhCv, baseCv);
 
-  const resBlob = await canvasToBlob(enhCv, "image/png");
-  const baseBlob = await canvasToBlob(baseCv, "image/png");
+  // Encode result lossless PNG; encode baseline JPEG 0.90 when opaque for 2-3x faster turnaround
+  const [resBlob, baseBlob] = await Promise.all([
+    canvasToBlob(enhCv, "image/png"),
+    entry.record.has_alpha ? canvasToBlob(baseCv, "image/png") : canvasToBlob(baseCv, "image/jpeg", 0.9),
+  ]);
   const resUrl = URL.createObjectURL(resBlob);
   const baseUrl = URL.createObjectURL(baseBlob);
   const jobId = `edgejob_${Date.now().toString(36)}`;
-  edgeArtifacts.set(jobId, { blob: resBlob, filename: `${entry.record.name.replace(/\.[^.]+$/, "")}_${options.model_id}.png` });
+  edgeArtifacts.set(jobId, { blob: resBlob, filename: `${entry.record.name.replace(/\.[^.]+$/, "")}_${effOpts.model_id}.png` });
 
   const totalMs = Math.round(performance.now() - t0);
   onProgress?.(1, `Done in ${(totalMs / 1000).toFixed(2)}s`);
@@ -1506,7 +1830,7 @@ export async function runEdgeEnhance(
       output_size: [targetW, targetH],
       total_ms: totalMs,
       stage_timings_ms: {
-        ...(options.model_id !== "none" ? { webgpu_total: totalMs } : {}),
+        ...(effOpts.model_id !== "none" ? { webgpu_total: totalMs } : {}),
         optical_sharpen: opticalMeta.elapsedMs,
       },
       metrics: {
@@ -1515,7 +1839,7 @@ export async function runEdgeEnhance(
         sharpness_gain_pct: Math.round(gainPct * 10) / 10,
         mean_abs_diff: Math.round(mad * 10000) / 10000,
         faces_restored: 0,
-        resolved_model_id: options.model_id,
+        resolved_model_id: effOpts.model_id,
       },
       notes,
       result_url: resUrl,
@@ -1608,6 +1932,11 @@ export async function runEdgeArena(
         shadows: 0,
         highlights: 0,
         vibrance: 0,
+        temperature: 0,
+        tint: 0,
+        dehaze: 0,
+        defringe: 0,
+        auto_tone: false,
       });
       entries.push({
         model_id: mid,

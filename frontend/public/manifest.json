@@ -1,0 +1,10 @@
+{
+  "name": "Fovara — Optical & AI Image Darkroom",
+  "short_name": "Fovara",
+  "description": "Private GPU-accelerated image upscaling, blind deblurring, and darkroom grading in your browser or paired local workstation.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0e11",
+  "theme_color": "#0d0e11",
+  "icons": []
+}

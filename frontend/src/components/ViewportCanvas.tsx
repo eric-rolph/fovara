@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { getImageSrc, getThumbSrc } from "../api";
-import { t, type Lang } from "../i18n";
+import { t, translateRuntimeStatus, type Lang } from "../i18n";
 import type { CropRect, EnhanceResult, ImageRecord, JobRecord, ToolMode, ViewMode } from "../types";
 
 interface ViewportCanvasProps {
@@ -34,6 +34,7 @@ interface ViewportCanvasProps {
   onHeatmapOpacityChange: (v: number) => void;
   loupePower: number;
   onLoupePowerChange: (v: number) => void;
+  showClipping?: boolean;
   activeJob: JobRecord | null;
   onCancelJob: () => void;
   onFilesDropped: (files: FileList | File[]) => void;
@@ -75,6 +76,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onHeatmapOpacityChange,
   loupePower,
   onLoupePowerChange,
+  showClipping = false,
   activeJob,
   onCancelJob,
   onFilesDropped,
@@ -113,6 +115,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const lastMouse = useRef({ x: 0, y: 0 });
   const isDrawing = useRef(false);
   const cropDrag = useRef<{ handle: CropHandle; startX: number; startY: number; orig: CropRect } | null>(null);
+  const clipCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Recompute fitted display plane when image or container changes
   const computeFitSize = useCallback(() => {
@@ -166,32 +169,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
-    const applyAspectPreset = (aspect: string) => {
-    setCropAspect(aspect);
-    if (!image || aspect === "free") return;
-    const imgRatio = image.width / Math.max(1, image.height);
-    const targetRatio =
-      aspect === "orig"
-        ? imgRatio
-        : aspect === "1:1"
-        ? 1
-        : aspect === "4:3"
-        ? 4 / 3
-        : aspect === "3:2"
-        ? 3 / 2
-        : 16 / 9;
-    let w = 0.84;
-    let h = (w * imgRatio) / targetRatio;
-    if (h > 0.88) {
-      h = 0.88;
-      w = (h * targetRatio) / imgRatio;
-    }
-    w = Math.max(0.1, Math.min(1, w));
-    h = Math.max(0.1, Math.min(1, h));
-    onCropChange({ x: (1 - w) / 2, y: (1 - h) / 2, w, h });
-  };
-
-  return () => {
+    return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
     };
@@ -214,6 +192,47 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const baselineSrc = result ? result.baseline_url : origSrc;
   const hasCompare = Boolean(result || livePreviewUrl);
   const effectiveView: ViewMode = spacePeek ? "original" : isRunning && livePreviewUrl ? "enhanced" : hasCompare ? viewMode : "original";
+
+  // Draw highlight/shadow clipping overlay (J) on lightweight canvas
+  useEffect(() => {
+    if (!showClipping || !image || !clipCanvasRef.current) return;
+    let alive = true;
+    const targetSrc = effectiveView === "original" ? origSrc : enhancedSrc;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (!alive || !clipCanvasRef.current) return;
+      const cw = Math.min(512, img.naturalWidth);
+      const ch = Math.max(1, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * cw));
+      const cv = clipCanvasRef.current;
+      cv.width = cw;
+      cv.height = ch;
+      const ctx = cv.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, cw, ch);
+      const id = ctx.getImageData(0, 0, cw, ch);
+      const d = id.data;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] < 200) {
+          d[i + 3] = 0;
+          continue;
+        }
+        const r = d[i], g = d[i + 1], b = d[i + 2];
+        if (r >= 253 || g >= 253 || b >= 253) {
+          d[i] = 239; d[i + 1] = 68; d[i + 2] = 68; d[i + 3] = 195;
+        } else if (r <= 2 && g <= 2 && b <= 2) {
+          d[i] = 59; d[i + 1] = 130; d[i + 2] = 246; d[i + 3] = 195;
+        } else {
+          d[i + 3] = 0;
+        }
+      }
+      ctx.putImageData(id, 0, 0);
+    };
+    img.src = targetSrc;
+    return () => {
+      alive = false;
+    };
+  }, [showClipping, image, enhancedSrc, origSrc, effectiveView]);
 
   const handleWheel = (e: React.WheelEvent) => {
     if (!image) return;
@@ -703,6 +722,22 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 />
               )}
 
+              {/* Highlight/shadow clipping warning overlay (J) */}
+              {showClipping && (
+                <canvas
+                  ref={clipCanvasRef}
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    width: planeSize.w,
+                    height: planeSize.h,
+                    pointerEvents: "none",
+                    zIndex: 8,
+                    imageRendering: "pixelated",
+                  }}
+                />
+              )}
+
               {/* Inpaint mask overlay canvas */}
               <canvas
                 ref={inpaintCanvasRef}
@@ -823,7 +858,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         {activeJob && (activeJob.status === "queued" || activeJob.status === "running") && (
           <div className="progress-hud">
             <div className="progress-hud-row">
-              <span>{activeJob.message}</span>
+              <span>{translateRuntimeStatus(lang, activeJob.message)}</span>
               <span className="tabular">{Math.round(activeJob.progress * 100)}%</span>
               <button className="link-btn" style={{ color: "var(--danger)" }} onClick={onCancelJob}>
                 {t(lang, "cancel")}

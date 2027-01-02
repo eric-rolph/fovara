@@ -153,6 +153,139 @@ def apply_detail_protect_mask(
     return np.ascontiguousarray(np.clip(enhanced * (1.0 - a3) + ref * a3, 0.0, 1.0), dtype=np.float32)
 
 
+def apply_white_balance(rgb: np.ndarray, temperature: float = 0.0, tint: float = 0.0) -> np.ndarray:
+    """Luminance-preserving White Balance adjustment via Temperature (cool/warm) and Tint (green/magenta)."""
+    t = float(np.clip(temperature, -1.0, 1.0)) * 0.25
+    ti = float(np.clip(tint, -1.0, 1.0)) * 0.20
+    if abs(t) < 1e-4 and abs(ti) < 1e-4:
+        return rgb
+    gr = 1.0 + t + 0.5 * ti
+    gg = 1.0 - ti
+    gb = 1.0 - t + 0.5 * ti
+    norm = max(1e-4, 0.2126 * gr + 0.7152 * gg + 0.0722 * gb)
+    gains = np.array([gr / norm, gg / norm, gb / norm], dtype=np.float32).reshape(1, 1, 3)
+    return np.ascontiguousarray(np.clip(rgb * gains, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_defringe(rgb: np.ndarray, strength: float = 0.0) -> np.ndarray:
+    """Edge-guided chromatic aberration suppression targeting purple/magenta and green fringes."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.005:
+        return rgb
+    out = rgb.astype(np.float32).copy()
+    r, g, b = out[..., 0], out[..., 1], out[..., 2]
+    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.hypot(gx, gy)
+    # Dilate edge corridor by ~2px so lateral fringe pixels adjacent to dark/bright edges are caught
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    edge_d = cv2.dilate(grad, kernel)
+    edge_mask = np.clip((edge_d - 0.14) / 0.36, 0.0, 1.0)
+    # Suppress purple/magenta (R & B both > G) and green (G > R & B) excess on edge pixels
+    purple_ex = np.maximum(0.0, np.minimum(r - g, b - g))
+    green_ex = np.maximum(0.0, np.minimum(g - r, g - b))
+    p_w = np.clip(purple_ex * 4.5, 0.0, 1.0) * edge_mask * s
+    g_w = np.clip(green_ex * 4.5, 0.0, 1.0) * edge_mask * s
+    # Desaturate only the fringe excess smoothly toward local neutral luminance
+    out[..., 0] = r * (1.0 - p_w) + (lum + 0.15 * (r - lum)) * p_w
+    out[..., 2] = b * (1.0 - p_w) + (lum + 0.15 * (b - lum)) * p_w
+    out[..., 1] = g * (1.0 - g_w) + (lum + 0.15 * (g - lum)) * g_w
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_dehaze(rgb: np.ndarray, strength: float = 0.0) -> np.ndarray:
+    """Fast Dark-Channel Prior atmospheric veil removal with proxy smoothing for high-res speed."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0.005:
+        return rgb
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 512.0 / max(h, w))
+    pw = max(16, int(round(w * scale)))
+    ph = max(16, int(round(h * scale)))
+    proxy = cv2.resize(rgb, (pw, ph), interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
+
+    dark_p = np.min(proxy, axis=2)
+    rad = max(3, int(round(min(pw, ph) * 0.025)))
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (rad * 2 + 1, rad * 2 + 1))
+    dark_eroded = cv2.erode(dark_p, k)
+
+    # Estimate atmospheric light A from top 0.1% brightest pixels in the dark channel
+    flat_dark = dark_eroded.reshape(-1)
+    top_n = max(1, int(flat_dark.size * 0.001))
+    top_idx = np.argpartition(flat_dark, -top_n)[-top_n:]
+    flat_rgb = proxy.reshape(-1, 3)
+    atm = np.clip(flat_rgb[top_idx].mean(axis=0), 0.65, 0.99).astype(np.float32)
+
+    norm_dark_p = np.min(proxy / atm.reshape(1, 1, 3), axis=2)
+    norm_dark_eroded = cv2.erode(norm_dark_p, k)
+    trans_p = np.clip(1.0 - (0.85 * s) * norm_dark_eroded, 0.28, 1.0).astype(np.float32)
+    trans_p = cv2.GaussianBlur(trans_p, (0, 0), sigmaX=max(1.5, rad * 0.5))
+
+    trans = cv2.resize(trans_p, (w, h), interpolation=cv2.INTER_LINEAR) if scale < 1.0 else trans_p
+    t3 = trans[:, :, None]
+    a3 = atm.reshape(1, 1, 3)
+    out = (rgb - a3) / t3 + a3
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def estimate_auto_tone(rgb: np.ndarray) -> dict[str, float]:
+    """Robust one-click darkroom estimator: white balance, exposure, shadows, highlights, contrast, dehaze, vibrance."""
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 512.0 / max(h, w))
+    proxy = (
+        cv2.resize(rgb, (max(16, int(w * scale)), max(16, int(h * scale))), interpolation=cv2.INTER_AREA)
+        if scale < 1.0
+        else rgb
+    ).astype(np.float32)
+
+    lum = 0.2126 * proxy[..., 0] + 0.7152 * proxy[..., 1] + 0.0722 * proxy[..., 2]
+    p02, p50, p98 = [float(x) for x in np.percentile(lum, [2.0, 50.0, 98.0])]
+
+    # Neutral midtone subset for color cast estimation (avoid clipped blacks/whites)
+    mid_mask = (lum > 0.12) & (lum < 0.88)
+    if int(mid_mask.sum()) > 100:
+        mr = float(proxy[..., 0][mid_mask].mean())
+        mg = float(proxy[..., 1][mid_mask].mean())
+        mb = float(proxy[..., 2][mid_mask].mean())
+    else:
+        mr, mg, mb = float(proxy[..., 0].mean()), float(proxy[..., 1].mean()), float(proxy[..., 2].mean())
+    m_avg = max(1e-4, (mr + mg + mb) / 3.0)
+    # Dampened Gray-World correction (45% strength so intentional golden hour stays warm)
+    temp_est = float(np.clip(((mb - mr) / m_avg) * 0.55, -0.45, 0.45))
+    tint_est = float(np.clip(((mg - 0.5 * (mr + mb)) / m_avg) * 0.55, -0.45, 0.45))
+
+    # Exposure & tonal recovery bounded safely
+    exp_est = float(np.clip(np.log2(0.46 / max(0.08, p50)) * 0.45, -0.65, 0.75)) if abs(p50 - 0.46) > 0.06 else 0.0
+    if p98 > 0.94 and exp_est > 0.0:
+        exp_est *= max(0.25, 1.0 - (p98 - 0.92) * 8.0)
+    shadows_est = float(np.clip((0.10 - p02) * 3.2, -0.35, 0.55)) if p02 < 0.10 else 0.0
+    highlights_est = float(np.clip((0.92 - p98) * 3.5, -0.55, 0.25)) if p98 > 0.90 else 0.0
+
+    # Haze index from dark channel median
+    dark = np.min(proxy, axis=2)
+    haze_raw = float(np.percentile(dark, 50))
+    dehaze_est = float(np.clip((haze_raw - 0.16) * 1.15, 0.0, 0.45)) if haze_raw > 0.18 else 0.0
+
+    dyn_range = max(0.0, p98 - p02)
+    contrast_est = float(np.clip((0.76 - dyn_range) * 0.45, -0.10, 0.25)) if dyn_range < 0.74 else 0.0
+
+    sat = (proxy.max(axis=2) - proxy.min(axis=2))
+    mean_sat = float(sat.mean())
+    vibrance_est = float(np.clip((0.28 - mean_sat) * 0.85, 0.0, 0.25)) if mean_sat < 0.26 else 0.0
+
+    return {
+        "temperature": round(temp_est, 2),
+        "tint": round(tint_est, 2),
+        "exposure": round(exp_est, 2),
+        "shadows": round(shadows_est, 2),
+        "highlights": round(highlights_est, 2),
+        "contrast": round(contrast_est, 2),
+        "dehaze": round(dehaze_est, 2),
+        "vibrance": round(vibrance_est, 2),
+    }
+
+
 def apply_polish(
     rgb: np.ndarray,
     *,
@@ -168,6 +301,10 @@ def apply_polish(
     halo_guard: float = 0.0,
     luminance_only: bool = True,
     film_grain: float = 0.0,
+    temperature: float = 0.0,
+    tint: float = 0.0,
+    dehaze: float = 0.0,
+    defringe: float = 0.0,
     exposure: float = 0.0,  # -1..1 stops
     contrast: float = 0.0,  # -1..1
     shadows: float = 0.0,  # -1..1 smooth shadow recovery
@@ -177,7 +314,19 @@ def apply_polish(
 ) -> np.ndarray:
     out = rgb.astype(np.float32)
 
-    # Exposure
+    # 1. Optical chromatic aberration defringe (before sharpening so fringes don't get boosted)
+    if defringe > 0.005:
+        out = apply_defringe(out, strength=defringe)
+
+    # 2. Luminance-preserving White Balance (Temperature / Tint)
+    if abs(temperature) > 0.005 or abs(tint) > 0.005:
+        out = apply_white_balance(out, temperature=temperature, tint=tint)
+
+    # 3. Fast Dark-Channel Prior Dehaze
+    if dehaze > 0.005:
+        out = apply_dehaze(out, strength=dehaze)
+
+    # 4. Exposure
     if abs(exposure) > 0.005:
         gain = float(2.0 ** np.clip(exposure, -2.0, 2.0))
         out = out * gain

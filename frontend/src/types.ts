@@ -79,6 +79,10 @@ export interface ImageDiagnostics {
   content_type: "photo" | "web_photo" | "art_anime" | "text_ui" | "scanned_vintage";
   faces: FaceDetection[];
   scratch_score: number;
+  color_cast?: "neutral" | "warm" | "cool" | "magenta" | "green";
+  haze_score?: number;
+  dynamic_range?: number;
+  auto_tone_recipe?: Record<string, number>;
   blur_profile?: {
     blur_type: "sharp" | "defocus" | "motion";
     defocus_radius: number;
@@ -137,6 +141,11 @@ export interface PipelineOptions {
   subject_mask_only: boolean;
   subject_feather: number;
   film_grain: number;
+  temperature: number;
+  tint: number;
+  dehaze: number;
+  defringe: number;
+  auto_tone: boolean;
   exposure: number;
   contrast: number;
   shadows: number;
@@ -254,6 +263,11 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   subject_mask_only: false,
   subject_feather: 8,
   film_grain: 0.0,
+  temperature: 0.0,
+  tint: 0.0,
+  dehaze: 0.0,
+  defringe: 0.0,
+  auto_tone: false,
   exposure: 0.0,
   contrast: 0.0,
   shadows: 0.0,

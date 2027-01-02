@@ -9,6 +9,7 @@ import numpy as np
 from ..models_registry import is_model_installed
 from .blind_deblur import estimate_blur_profile
 from .face_restore import detect_faces
+from .postprocess import estimate_auto_tone
 
 
 @dataclass
@@ -27,6 +28,10 @@ class ImageDiagnostics:
     blur_profile: dict[str, Any]
     recommended_pipeline: dict[str, Any]
     reasons: list[str]
+    color_cast: str = "neutral"  # "neutral" | "warm" | "cool" | "magenta" | "green"
+    haze_score: float = 0.0  # 0..100
+    dynamic_range: float = 100.0  # 0..100
+    auto_tone_recipe: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -292,6 +297,20 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         "luminance_only": True,
     }
 
+    auto_tone_recipe = estimate_auto_tone(proxy)
+    lum_p = 0.2126 * proxy[..., 0] + 0.7152 * proxy[..., 1] + 0.0722 * proxy[..., 2]
+    lp02, lp98 = [float(x) for x in np.percentile(lum_p, [2.0, 98.0])]
+    dynamic_range = float(np.clip((lp98 - lp02) * 100.0, 0.0, 100.0))
+    haze_score = float(np.clip((float(np.percentile(np.min(proxy, axis=2), 50)) - 0.12) * 200.0, 0.0, 100.0))
+    t_val = auto_tone_recipe.get("temperature", 0.0)
+    ti_val = auto_tone_recipe.get("tint", 0.0)
+    if abs(t_val) >= abs(ti_val) and abs(t_val) >= 0.08:
+        color_cast = "cool" if t_val > 0 else "warm"
+    elif abs(ti_val) >= 0.08:
+        color_cast = "green" if ti_val > 0 else "magenta"
+    else:
+        color_cast = "neutral"
+
     return ImageDiagnostics(
         width=w,
         height=h,
@@ -307,4 +326,8 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         blur_profile=blur_profile,
         recommended_pipeline=rec,
         reasons=reasons,
+        color_cast=color_cast,
+        haze_score=round(haze_score, 1),
+        dynamic_range=round(dynamic_range, 1),
+        auto_tone_recipe=auto_tone_recipe,
     )

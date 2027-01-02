@@ -23,6 +23,7 @@ from .postprocess import (
     apply_pre_edits,
     compute_sharpness,
     compute_target_dimensions,
+    estimate_auto_tone,
     make_difference_heatmap,
     resize_to_target,
 )
@@ -73,6 +74,11 @@ class PipelineOptions:
     subject_mask_only: bool = False
     subject_feather: float = 8.0
     film_grain: float = 0.0
+    temperature: float = 0.0
+    tint: float = 0.0
+    dehaze: float = 0.0
+    defringe: float = 0.0
+    auto_tone: bool = False
     exposure: float = 0.0
     contrast: float = 0.0
     shadows: float = 0.0
@@ -196,6 +202,24 @@ def run_pipeline(
     options, auto_meta = resolve_auto_options(work, options, has_alpha=work_alpha is not None)
     if auto_meta.get("auto_used"):
         notes.append(f"Autopilot chose '{auto_meta['resolved_model_id']}' ({auto_meta['resolved_scale']:g}x): {auto_meta['reason']}")
+
+    # 1c. Merge Autopilot 3.0 Auto-Tone recipe when requested
+    if options.auto_tone:
+        recipe = estimate_auto_tone(work)
+        options = replace(
+            options,
+            temperature=recipe["temperature"] if abs(options.temperature) < 1e-3 else options.temperature,
+            tint=recipe["tint"] if abs(options.tint) < 1e-3 else options.tint,
+            exposure=recipe["exposure"] if abs(options.exposure) < 1e-3 else options.exposure,
+            shadows=recipe["shadows"] if abs(options.shadows) < 1e-3 else options.shadows,
+            highlights=recipe["highlights"] if abs(options.highlights) < 1e-3 else options.highlights,
+            contrast=recipe["contrast"] if abs(options.contrast) < 1e-3 else options.contrast,
+            dehaze=recipe["dehaze"] if abs(options.dehaze) < 1e-3 else options.dehaze,
+            vibrance=recipe["vibrance"] if abs(options.vibrance) < 1e-3 else options.vibrance,
+        )
+        notes.append(
+            f"Auto-Tone applied (exp {options.exposure:+.2f}, sh {options.shadows:+.2f}, hi {options.highlights:+.2f}, dehaze {options.dehaze:.2f})"
+        )
 
     in_h, in_w = work.shape[:2]
     target_w, target_h = compute_target_dimensions(
@@ -424,6 +448,10 @@ def run_pipeline(
         halo_guard=options.halo_guard,
         luminance_only=options.luminance_only,
         film_grain=options.film_grain,
+        temperature=options.temperature,
+        tint=options.tint,
+        dehaze=options.dehaze,
+        defringe=options.defringe,
         exposure=options.exposure,
         contrast=options.contrast,
         shadows=options.shadows,

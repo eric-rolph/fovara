@@ -329,10 +329,208 @@ fn combineAndReconstruct(@builtin(global_invocation_id) gid: vec3<u32>) {
   let bb = u32(round(b1 * 255.0));
   cRgbaOut[i] = aByte | (bb << 16u) | (gb << 8u) | rb;
 }
+
+// Fused GPU tonal pre-grade: Defringe + White Balance (Temp/Tint) + Exposure + Shadows/Highlights + Contrast
+struct GradeUniform {
+  w: u32,
+  h: u32,
+  flags: u32,
+  seed: u32,
+  wbR: f32,
+  wbG: f32,
+  wbB: f32,
+  defringe: f32,
+  exposureGain: f32,
+  shadows: f32,
+  highlights: f32,
+  contrast: f32,
+  dehaze: f32,
+  atmR: f32,
+  atmG: f32,
+  atmB: f32,
+  vibrance: f32,
+  grainAmp: f32,
+  pad0: f32,
+  pad1: f32,
+}
+
+@group(0) @binding(0) var<uniform> tgU: GradeUniform;
+@group(0) @binding(1) var<storage, read> tgIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> tgOut: array<u32>;
+
+fn hash12(x: u32, y: u32, s: u32) -> f32 {
+  var h = x * 374761393u + y * 668265263u + s * 1442695041u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  return f32(h & 0xffffffu) / 16777216.0 - 0.5;
+}
+
+fn pxLum(px: u32) -> f32 {
+  return (0.2126 * f32(px & 0xffu) + 0.7152 * f32((px >> 8u) & 0xffu) + 0.0722 * f32((px >> 16u) & 0xffu)) / 255.0;
+}
+
+@compute @workgroup_size(16, 16)
+fn tonalPreGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(tgU.w);
+  let h = i32(tgU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px = tgIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) {
+    tgOut[i] = px;
+    return;
+  }
+  var r = f32(px & 0xffu) / 255.0;
+  var g = f32((px >> 8u) & 0xffu) / 255.0;
+  var b = f32((px >> 16u) & 0xffu) / 255.0;
+
+  // 1. Edge-guided chromatic aberration defringe
+  if (tgU.defringe > 0.005) {
+    let x0 = max(0, x - 1); let x2 = min(w - 1, x + 1);
+    let y0 = max(0, y - 1); let y2 = min(h - 1, y + 1);
+    let lL = pxLum(tgIn[y * w + x0]); let lR = pxLum(tgIn[y * w + x2]);
+    let lU = pxLum(tgIn[y0 * w + x]); let lD = pxLum(tgIn[y2 * w + x]);
+    let grad = length(vec2<f32>(lR - lL, lD - lU));
+    let edgeMask = clamp((grad - 0.08) / 0.24, 0.0, 1.0);
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let pEx = max(0.0, min(r - g, b - g));
+    let gEx = max(0.0, min(g - r, g - b));
+    let pw = clamp(pEx * 4.5, 0.0, 1.0) * edgeMask * tgU.defringe;
+    let gw = clamp(gEx * 4.5, 0.0, 1.0) * edgeMask * tgU.defringe;
+    r = r * (1.0 - pw) + (lum + 0.15 * (r - lum)) * pw;
+    b = b * (1.0 - pw) + (lum + 0.15 * (b - lum)) * pw;
+    g = g * (1.0 - gw) + (lum + 0.15 * (g - lum)) * gw;
+  }
+
+  // 2. Luminance-preserving White Balance
+  r = clamp(r * tgU.wbR, 0.0, 1.0);
+  g = clamp(g * tgU.wbG, 0.0, 1.0);
+  b = clamp(b * tgU.wbB, 0.0, 1.0);
+
+  // 3. Fast atmospheric veil removal (Dark-Channel Prior)
+  if (tgU.dehaze > 0.005) {
+    let nd = min(r / max(0.2, tgU.atmR), min(g / max(0.2, tgU.atmG), b / max(0.2, tgU.atmB)));
+    let trans = clamp(1.0 - (0.85 * tgU.dehaze) * nd, 0.30, 1.0);
+    r = clamp((r - tgU.atmR) / trans + tgU.atmR, 0.0, 1.0);
+    g = clamp((g - tgU.atmG) / trans + tgU.atmG, 0.0, 1.0);
+    b = clamp((b - tgU.atmB) / trans + tgU.atmB, 0.0, 1.0);
+  }
+
+  // 4. Exposure
+  r = clamp(r * tgU.exposureGain, 0.0, 1.0);
+  g = clamp(g * tgU.exposureGain, 0.0, 1.0);
+  b = clamp(b * tgU.exposureGain, 0.0, 1.0);
+
+  // 5. Shadows & Highlights recovery
+  if (abs(tgU.shadows) > 0.005 || abs(tgU.highlights) > 0.005) {
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    var dt = 0.0;
+    if (abs(tgU.shadows) > 0.005) {
+      dt += tgU.shadows * 0.28 * pow(max(0.0, 1.0 - lum), 2.2);
+    }
+    if (abs(tgU.highlights) > 0.005) {
+      dt += tgU.highlights * 0.28 * pow(max(0.0, lum), 2.2);
+    }
+    r = r + dt; g = g + dt; b = b + dt;
+  }
+
+  // 6. Contrast
+  r = clamp((r - 0.5) * tgU.contrast + 0.5, 0.0, 1.0);
+  g = clamp((g - 0.5) * tgU.contrast + 0.5, 0.0, 1.0);
+  b = clamp((b - 0.5) * tgU.contrast + 0.5, 0.0, 1.0);
+
+  let rb = u32(round(r * 255.0));
+  let gb = u32(round(g * 255.0));
+  let bb = u32(round(b * 255.0));
+  tgOut[i] = aByte | (bb << 16u) | (gb << 8u) | rb;
+}
+
+@compute @workgroup_size(16, 16)
+fn tonalPostGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(tgU.w);
+  let h = i32(tgU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px = tgIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) {
+    tgOut[i] = px;
+    return;
+  }
+  var r = f32(px & 0xffu) / 255.0;
+  var g = f32((px >> 8u) & 0xffu) / 255.0;
+  var b = f32((px >> 16u) & 0xffu) / 255.0;
+
+  if (abs(tgU.vibrance) > 0.005) {
+    let mx = max(r, max(g, b));
+    let mn = min(r, min(g, b));
+    let sat = mx - mn;
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    let boost = 1.0 + tgU.vibrance * (1.0 - sat) * 0.8;
+    r = clamp(lum + (r - lum) * boost, 0.0, 1.0);
+    g = clamp(lum + (g - lum) * boost, 0.0, 1.0);
+    b = clamp(lum + (b - lum) * boost, 0.0, 1.0);
+  }
+
+  if (tgU.grainAmp > 0.0005) {
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    let gw = clamp(1.0 - abs(lum - 0.5) * 1.4, 0.25, 1.0);
+    let n = hash12(u32(x), u32(y), tgU.seed) * tgU.grainAmp * gw;
+    r = clamp(r + n, 0.0, 1.0);
+    g = clamp(g + n, 0.0, 1.0);
+    b = clamp(b + n, 0.0, 1.0);
+  }
+
+  let rb = u32(round(r * 255.0));
+  let gb = u32(round(g * 255.0));
+  let bb = u32(round(b * 255.0));
+  tgOut[i] = aByte | (bb << 16u) | (gb << 8u) | rb;
+}
 `;
 
 let cachedDevice: GpuDeviceLike | null | false = null;
 let cachedPipelines: Record<string, GpuPipelineLike> | null = null;
+let residentInput: { key: string; w: number; h: number; buf: GpuBufferLike } | null = null;
+
+function computeWhiteBalanceGains(temp: number, tint: number): [number, number, number] {
+  const t = Math.max(-1, Math.min(1, temp)) * 0.25;
+  const ti = Math.max(-1, Math.min(1, tint)) * 0.2;
+  const gr = 1 + t + 0.5 * ti;
+  const gg = 1 - ti;
+  const gb = 1 - t + 0.5 * ti;
+  const norm = Math.max(1e-4, 0.2126 * gr + 0.7152 * gg + 0.0722 * gb);
+  return [gr / norm, gg / norm, gb / norm];
+}
+
+function estimateAtmosphericLight(rgba: Uint8ClampedArray, w: number, h: number): [number, number, number] {
+  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 4096)));
+  const candidates: { d: number; r: number; g: number; b: number }[] = [];
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      if (rgba[i + 3] < 200) continue;
+      const r = rgba[i] / 255, g = rgba[i + 1] / 255, b = rgba[i + 2] / 255;
+      candidates.push({ d: Math.min(r, g, b), r, g, b });
+    }
+  }
+  if (!candidates.length) return [0.9, 0.9, 0.9];
+  candidates.sort((a, b) => b.d - a.d);
+  const topN = Math.max(1, Math.floor(candidates.length * 0.02));
+  let sr = 0, sg = 0, sb = 0;
+  for (let i = 0; i < topN; i++) {
+    sr += candidates[i].r; sg += candidates[i].g; sb += candidates[i].b;
+  }
+  return [
+    Math.max(0.65, Math.min(0.99, sr / topN)),
+    Math.max(0.65, Math.min(0.99, sg / topN)),
+    Math.max(0.65, Math.min(0.99, sb / topN)),
+  ];
+}
 
 function makeGaussianKernel1D(sigma: number): { kernel: Float32Array; rad: number } {
   const s = Math.max(0.35, sigma);
@@ -399,6 +597,8 @@ async function ensureDevice(): Promise<{ device: GpuDeviceLike; pipes: Record<st
       "rlPredict",
       "computeDetailDelta",
       "combineAndReconstruct",
+      "tonalPreGrade",
+      "tonalPostGrade",
     ]) {
       pipes[entry] = device.createComputePipeline({
         layout: "auto",
@@ -414,14 +614,14 @@ async function ensureDevice(): Promise<{ device: GpuDeviceLike; pipes: Record<st
   }
 }
 
-export async function runWebGpuOpticalSharpen(
+export async function runWebGpuFullGradeAndSharpen(
   rgba: Uint8ClampedArray,
   w: number,
   h: number,
   opts: PipelineOptions,
-  subjectMask?: Float32Array | null
+  subjectMask?: Float32Array | null,
+  cacheKey?: string
 ): Promise<{ data: Uint8ClampedArray; meta: OpticalSharpenMeta } | null> {
-  // Motion PSF uses specialized directional kernel in Worker; handle off/auto/defocus on WebGPU WGSL
   const mode = opts.deblur_mode ?? "off";
   if (mode === "motion" || mode === "ai") return null;
 
@@ -430,13 +630,31 @@ export async function runWebGpuOpticalSharpen(
 
   const n = w * h;
   const fBytes = n * 4;
-  // Bail cleanly to Worker if image exceeds safe WebGPU storage binding limit
   if (fBytes > 256 * 1024 * 1024) return null;
 
   const t0 = performance.now();
   const { device, pipes } = ctx;
   const noiseSigma = estimateQuickNoise(rgba, w, h);
 
+  const hasPreGrade =
+    (opts.defringe ?? 0) > 0.005 ||
+    Math.abs(opts.temperature ?? 0) > 0.005 ||
+    Math.abs(opts.tint ?? 0) > 0.005 ||
+    (opts.dehaze ?? 0) > 0.005 ||
+    Math.abs(opts.exposure ?? 0) > 0.005 ||
+    Math.abs(opts.shadows ?? 0) > 0.005 ||
+    Math.abs(opts.highlights ?? 0) > 0.005 ||
+    Math.abs(opts.contrast ?? 0) > 0.005;
+  const hasOptical =
+    mode === "auto" ||
+    mode === "defocus" ||
+    (opts.sharpen_amount ?? 0) > 0.005 ||
+    (opts.micro_detail ?? 0) > 0.005 ||
+    (opts.clarity ?? 0) > 0.005;
+  const hasPostGrade =
+    Math.abs(opts.vibrance ?? 0) > 0.005 || (opts.film_grain ?? 0) > 0.005;
+
+  const toDestroy: GpuBufferLike[] = [];
   const mkParams = (rad: number, p0 = 0, p1 = 0, p2 = 0, p3 = 0) => {
     const ab = new ArrayBuffer(32);
     const uv = new Uint32Array(ab);
@@ -450,10 +668,9 @@ export async function runWebGpuOpticalSharpen(
     fv[7] = p3;
     const buf = device.createBuffer({ size: 32, usage: USAGE_UNIFORM | USAGE_COPY_DST });
     device.queue.writeBuffer(buf, 0, new Uint8Array(ab));
+    toDestroy.push(buf);
     return buf;
   };
-
-  const toDestroy: GpuBufferLike[] = [];
   const mkStorage = (usage = USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST, size = fBytes) => {
     const b = device.createBuffer({ size, usage });
     toDestroy.push(b);
@@ -468,28 +685,23 @@ export async function runWebGpuOpticalSharpen(
 
   try {
     device.pushErrorScope("validation");
-    const u32Src = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
-    const rgbaInBuf = mkDataBuf(u32Src, USAGE_STORAGE | USAGE_COPY_DST);
-    const rgbaOutBuf = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC);
-    const readback = device.createBuffer({ size: fBytes, usage: USAGE_MAP_READ | USAGE_COPY_DST });
-    toDestroy.push(readback);
-
-    const lRef = mkStorage();
-    const lEst = mkStorage();
-    const lPrev = mkStorage();
-    const lPred = mkStorage();
-    const lTmp = mkStorage();
-    const lConv = mkStorage();
-    const lRel = mkStorage();
-    const lUpd = mkStorage();
-    const gradBuf = mkStorage();
-    const deltaBuf = mkStorage();
-    const gFine = mkStorage();
-    const gMed = mkStorage();
-    const gBroad = mkStorage();
-
-    const subjArr = subjectMask && subjectMask.length === n ? subjectMask : new Float32Array(1);
-    const subjBuf = mkDataBuf(subjArr);
+    let rawInBuf: GpuBufferLike;
+    if (cacheKey && residentInput && residentInput.key === cacheKey && residentInput.w === w && residentInput.h === h) {
+      rawInBuf = residentInput.buf;
+    } else {
+      const u32Src = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
+      const uploaded = device.createBuffer({ size: u32Src.byteLength, usage: USAGE_STORAGE | USAGE_COPY_DST | USAGE_COPY_SRC });
+      device.queue.writeBuffer(uploaded, 0, u32Src);
+      if (cacheKey) {
+        if (residentInput) {
+          try { residentInput.buf.destroy(); } catch { /* ignore */ }
+        }
+        residentInput = { key: cacheKey, w, h, buf: uploaded };
+      } else {
+        toDestroy.push(uploaded);
+      }
+      rawInBuf = uploaded;
+    }
 
     const wgX = Math.ceil(w / 16);
     const wgY = Math.ceil(h / 16);
@@ -508,143 +720,169 @@ export async function runWebGpuOpticalSharpen(
       pass.end();
     };
 
-    const runGauss = (src: GpuBufferLike, dst: GpuBufferLike, sigma: number) => {
-      const { kernel, rad } = makeGaussianKernel1D(sigma);
-      const kBuf = mkDataBuf(kernel);
-      const gp = mkParams(rad);
-      toDestroy.push(gp);
-      dispatch("gaussH", [gp, src, kBuf, lTmp]);
-      dispatch("gaussV", [gp, lTmp, kBuf, dst]);
+    const mkGradeUniform = () => {
+      const ab = new ArrayBuffer(80);
+      const uv = new Uint32Array(ab);
+      const fv = new Float32Array(ab);
+      const [wbR, wbG, wbB] = computeWhiteBalanceGains(opts.temperature ?? 0, opts.tint ?? 0);
+      const [atmR, atmG, atmB] = (opts.dehaze ?? 0) > 0.005 ? estimateAtmosphericLight(rgba, w, h) : [0.9, 0.9, 0.9];
+      uv[0] = w;
+      uv[1] = h;
+      uv[2] = 0;
+      uv[3] = 42;
+      fv[4] = wbR;
+      fv[5] = wbG;
+      fv[6] = wbB;
+      fv[7] = Math.max(0, Math.min(1, opts.defringe ?? 0));
+      fv[8] = Math.abs(opts.exposure ?? 0) > 0.005 ? Math.pow(2, opts.exposure ?? 0) : 1;
+      fv[9] = Math.max(-1, Math.min(1, opts.shadows ?? 0));
+      fv[10] = Math.max(-1, Math.min(1, opts.highlights ?? 0));
+      fv[11] = 1 + Math.max(-0.8, Math.min(0.8, opts.contrast ?? 0)) * 0.75;
+      fv[12] = Math.max(0, Math.min(1, opts.dehaze ?? 0));
+      fv[13] = atmR;
+      fv[14] = atmG;
+      fv[15] = atmB;
+      fv[16] = Math.max(-1, Math.min(1, opts.vibrance ?? 0));
+      fv[17] = Math.max(0, Math.min(1, opts.film_grain ?? 0)) * 0.04;
+      const b = device.createBuffer({ size: 80, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(b, 0, new Uint8Array(ab));
+      toDestroy.push(b);
+      return b;
     };
 
-    // 1. RGBA -> CIE L*
-    const pBase = mkParams(0);
-    toDestroy.push(pBase);
-    dispatch("rgbaToLstar", [pBase, rgbaInBuf, lRef]);
+    const gUni = hasPreGrade || hasPostGrade ? mkGradeUniform() : null;
+    let curBuf: GpuBufferLike = rawInBuf;
 
-    // 2. Sobel gradient magnitude
-    dispatch("sobelMag", [pBase, lRef, gradBuf]);
+    if (hasPreGrade && gUni) {
+      const preOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      dispatch("tonalPreGrade", [gUni, curBuf, preOut]);
+      curBuf = preOut;
+    }
 
-    // 3. Copy lRef -> lEst, lPrev
-    enc.copyBufferToBuffer(lRef, 0, lEst, 0, fBytes);
-    enc.copyBufferToBuffer(lRef, 0, lPrev, 0, fBytes);
-
-    // 4. Optional GPU-resident accelerated damped RL deconvolution
     let deblurApplied: "off" | "auto" | "defocus" = "off";
     let estRadius = 0;
-    if (mode === "auto" || mode === "defocus") {
-      deblurApplied = mode;
-      estRadius = mode === "defocus" ? Math.max(0.4, Math.min(4.0, opts.deblur_radius ?? 1.4)) : 1.15;
-      const nIter =
-        mode === "defocus"
-          ? Math.max(3, Math.min(10, opts.deblur_iterations ?? 7))
-          : noiseSigma > 0.025
-          ? 3
-          : noiseSigma > 0.012
-          ? 4
-          : 6;
-      const damp = Math.max(0, Math.min(0.03, noiseSigma * 1.4));
-      const { kernel, rad } = makeGaussianKernel1D(estRadius);
-      const kBuf = mkDataBuf(kernel);
-      const gp = mkParams(rad);
-      const rp = mkParams(0, damp);
-      toDestroy.push(gp, rp);
 
-      for (let it = 0; it < nIter; it++) {
-        if (it > 0) {
-          const beta = Math.min(0.72, it / (it + 1.8));
-          const pp = mkParams(0, beta);
-          toDestroy.push(pp);
-          dispatch("rlPredict", [pp, lEst, lPrev, lPred]);
-        } else {
-          enc.copyBufferToBuffer(lEst, 0, lPred, 0, fBytes);
+    if (hasOptical) {
+      const rgbaOutBuf = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const lRef = mkStorage();
+      const lEst = mkStorage();
+      const lPrev = mkStorage();
+      const lPred = mkStorage();
+      const lTmp = mkStorage();
+      const lConv = mkStorage();
+      const lRel = mkStorage();
+      const lUpd = mkStorage();
+      const gradBuf = mkStorage();
+      const deltaBuf = mkStorage();
+      const gFine = mkStorage();
+      const gMed = mkStorage();
+      const gBroad = mkStorage();
+      const subjArr = subjectMask && subjectMask.length === n ? subjectMask : new Float32Array(1);
+      const subjBuf = mkDataBuf(subjArr);
+
+      const runGauss = (src: GpuBufferLike, dst: GpuBufferLike, sigma: number) => {
+        const { kernel, rad } = makeGaussianKernel1D(sigma);
+        const kBuf = mkDataBuf(kernel);
+        const gp = mkParams(rad);
+        dispatch("gaussH", [gp, src, kBuf, lTmp]);
+        dispatch("gaussV", [gp, lTmp, kBuf, dst]);
+      };
+
+      const pBase = mkParams(0);
+      dispatch("rgbaToLstar", [pBase, curBuf, lRef]);
+      dispatch("sobelMag", [pBase, lRef, gradBuf]);
+      enc.copyBufferToBuffer(lRef, 0, lEst, 0, fBytes);
+      enc.copyBufferToBuffer(lRef, 0, lPrev, 0, fBytes);
+
+      if (mode === "auto" || mode === "defocus") {
+        deblurApplied = mode;
+        estRadius = mode === "defocus" ? Math.max(0.4, Math.min(4.0, opts.deblur_radius ?? 1.4)) : 1.15;
+        const nIter =
+          mode === "defocus"
+            ? Math.max(3, Math.min(10, opts.deblur_iterations ?? 7))
+            : noiseSigma > 0.025
+            ? 3
+            : noiseSigma > 0.012
+            ? 4
+            : 6;
+        const damp = Math.max(0, Math.min(0.03, noiseSigma * 1.4));
+        const { kernel, rad } = makeGaussianKernel1D(estRadius);
+        const kBuf = mkDataBuf(kernel);
+        const gp = mkParams(rad);
+        const rp = mkParams(0, damp);
+        for (let it = 0; it < nIter; it++) {
+          if (it > 0) {
+            const beta = Math.min(0.72, it / (it + 1.8));
+            const pp = mkParams(0, beta);
+            dispatch("rlPredict", [pp, lEst, lPrev, lPred]);
+          } else {
+            enc.copyBufferToBuffer(lEst, 0, lPred, 0, fBytes);
+          }
+          dispatch("gaussH", [gp, lPred, kBuf, lTmp]);
+          dispatch("gaussV", [gp, lTmp, kBuf, lConv]);
+          dispatch("rlRatio", [rp, lRef, lConv, lRel]);
+          dispatch("gaussH", [gp, lRel, kBuf, lTmp]);
+          dispatch("gaussV", [gp, lTmp, kBuf, lUpd]);
+          enc.copyBufferToBuffer(lEst, 0, lPrev, 0, fBytes);
+          dispatch("rlUpdate", [pBase, lPred, lUpd, lEst]);
         }
-        dispatch("gaussH", [gp, lPred, kBuf, lTmp]);
-        dispatch("gaussV", [gp, lTmp, kBuf, lConv]);
-        dispatch("rlRatio", [rp, lRef, lConv, lRel]);
-        dispatch("gaussH", [gp, lRel, kBuf, lTmp]);
-        dispatch("gaussV", [gp, lTmp, kBuf, lUpd]);
-        enc.copyBufferToBuffer(lEst, 0, lPrev, 0, fBytes);
-        dispatch("rlUpdate", [pBase, lPred, lUpd, lEst]);
       }
+
+      runGauss(lEst, gFine, 0.72);
+      runGauss(lEst, gMed, Math.max(0.4, Math.min(3.0, opts.sharpen_radius ?? 1.1)));
+      runGauss(lEst, gBroad, 5.2);
+
+      const edgeThresh = Math.max((opts.edge_masking ?? 0.015) * 2.2, noiseSigma * 8.5);
+      const edgeSpan = Math.max(0.045, edgeThresh * 1.1);
+      const haloStr = deblurApplied === "off" ? (opts.halo_guard ?? 0.9) : (opts.halo_guard ?? 0.9) * 0.35;
+      const cParams = mkParams(
+        0,
+        Math.max(0, opts.micro_detail ?? 0) * 1.15,
+        Math.max(0, opts.sharpen_amount ?? 0),
+        Math.max(0, opts.clarity ?? 0) * 0.42,
+        haloStr
+      );
+      const extraBuf = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(
+        extraBuf,
+        0,
+        new Float32Array([
+          edgeThresh,
+          edgeSpan,
+          subjectMask && subjectMask.length === n ? 1.0 : 0.0,
+          deblurApplied === "off" ? 0.0 : 1.0,
+        ])
+      );
+      toDestroy.push(extraBuf);
+      dispatch("computeDetailDelta", [cParams, lEst, gFine, gMed, gBroad, gradBuf, deltaBuf, extraBuf]);
+      dispatch("combineAndReconstruct", [cParams, curBuf, lRef, lEst, gradBuf, deltaBuf, subjBuf, rgbaOutBuf, extraBuf]);
+      curBuf = rgbaOutBuf;
     }
 
-    // 5. 3-band multi-scale Gaussian blurs
-    runGauss(lEst, gFine, 0.72);
-    runGauss(lEst, gMed, Math.max(0.4, Math.min(3.0, opts.sharpen_radius ?? 1.1)));
-    runGauss(lEst, gBroad, 5.2);
+    if (hasPostGrade && gUni) {
+      const postOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC);
+      dispatch("tonalPostGrade", [gUni, curBuf, postOut]);
+      curBuf = postOut;
+    }
 
-    // 6. Combine + halo guard + subject mask + CIE L* reconstruction
-    const edgeThresh = Math.max((opts.edge_masking ?? 0.015) * 2.2, noiseSigma * 8.5);
-    const edgeSpan = Math.max(0.045, edgeThresh * 1.1);
-    const haloStr =
-      deblurApplied === "off" ? (opts.halo_guard ?? 0.9) : (opts.halo_guard ?? 0.9) * 0.35;
-    const cParams = mkParams(
-      0,
-      Math.max(0, opts.micro_detail ?? 0) * 1.15,
-      Math.max(0, opts.sharpen_amount ?? 0),
-      Math.max(0, opts.clarity ?? 0) * 0.42,
-      haloStr
-    );
-    const extraBuf = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
-    device.queue.writeBuffer(
-      extraBuf,
-      0,
-      new Float32Array([
-        edgeThresh,
-        edgeSpan,
-        subjectMask && subjectMask.length === n ? 1.0 : 0.0,
-        deblurApplied === "off" ? 0.0 : 1.0,
-      ])
-    );
-    toDestroy.push(cParams, extraBuf);
-
-    // Pass A: noise-adaptive Sobel-masked 3-band detail delta (6 storage buffers)
-    dispatch("computeDetailDelta", [
-      cParams,
-      lEst,
-      gFine,
-      gMed,
-      gBroad,
-      gradBuf,
-      deltaBuf,
-      extraBuf,
-    ]);
-
-    // Pass B: combine RL residual + delta + halo guard + subject mask + CIE L* RGB (7 storage buffers)
-    dispatch("combineAndReconstruct", [
-      cParams,
-      rgbaInBuf,
-      lRef,
-      lEst,
-      gradBuf,
-      deltaBuf,
-      subjBuf,
-      rgbaOutBuf,
-      extraBuf,
-    ]);
-
-    enc.copyBufferToBuffer(rgbaOutBuf, 0, readback, 0, fBytes);
+    const readback = device.createBuffer({ size: fBytes, usage: USAGE_MAP_READ | USAGE_COPY_DST });
+    toDestroy.push(readback);
+    enc.copyBufferToBuffer(curBuf, 0, readback, 0, fBytes);
     device.queue.submit([enc.finish()]);
     const valErr = await device.popErrorScope();
-    if (valErr) {
-      return null;
-    }
+    if (valErr) return null;
+
     await readback.mapAsync(MAP_MODE_READ);
     const outCopy = new Uint8ClampedArray(readback.getMappedRange().slice(0));
     readback.unmap();
 
-    // Sanity guard: if input had opaque pixels and output was wiped transparent, fall back cleanly
-    let inOpaque = 0;
-    let outOpaque = 0;
+    let inOpaque = 0, outOpaque = 0;
     const checkStep = Math.max(1, Math.floor(n / 256));
     for (let p = 0; p < n; p += checkStep) {
       if (rgba[p * 4 + 3] > 16) inOpaque++;
       if (outCopy[p * 4 + 3] > 16) outOpaque++;
     }
-    if (inOpaque > 0 && outOpaque === 0) {
-      return null;
-    }
+    if (inOpaque > 0 && outOpaque === 0) return null;
 
     return {
       data: outCopy,
@@ -660,11 +898,17 @@ export async function runWebGpuOpticalSharpen(
     return null;
   } finally {
     for (const b of toDestroy) {
-      try {
-        b.destroy();
-      } catch {
-        // ignore
-      }
+      try { b.destroy(); } catch { /* ignore */ }
     }
   }
+}
+
+export async function runWebGpuOpticalSharpen(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  opts: PipelineOptions,
+  subjectMask?: Float32Array | null
+): Promise<{ data: Uint8ClampedArray; meta: OpticalSharpenMeta } | null> {
+  return runWebGpuFullGradeAndSharpen(rgba, w, h, opts, subjectMask);
 }

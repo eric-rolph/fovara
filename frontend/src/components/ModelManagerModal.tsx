@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X, Download, Trash2, Upload, ShieldCheck, HardDrive } from "lucide-react";
 import { api, isEdgeMode } from "../api";
-import { t, translateModelDesc, translateModelName, type Lang } from "../i18n";
+import { t, translateLicense, translateModelDesc, translateModelName, type Lang } from "../i18n";
 import type { JobRecord, ModelInfo } from "../types";
 
 interface ModelManagerModalProps {
@@ -191,7 +191,7 @@ export const ModelManagerModal: React.FC<ModelManagerModalProps> = ({
                       <td>{m.arch}</td>
                       <td className="tabular">{m.scale}×</td>
                       <td className="tabular">{m.size_mb > 0 ? `${m.size_mb.toFixed(1)} MB` : t(lang, "mmOptional")}</td>
-                      <td style={{ color: "var(--ink-secondary)" }}>{lang === "zh" ? m.license.replace("(code)", "(代码)") : m.license}</td>
+                      <td style={{ color: "var(--ink-secondary)" }}>{translateLicense(lang, m.license)}</td>
                       <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                         {edge ? (
                           edgeDlMsg[m.id] ? (
