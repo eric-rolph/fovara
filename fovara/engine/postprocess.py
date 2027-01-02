@@ -1024,6 +1024,10 @@ def apply_polish(
     relight_x: float = 0.45,
     relight_y: float = -0.45,
     relight_warmth: float = 0.25,
+    portrait_teeth_whiten: float = 0.0,
+    portrait_eye_pop: float = 0.0,
+    portrait_undereye_lift: float = 0.0,
+    portrait_shine_matte: float = 0.0,
     seed: int = 42,
 ) -> np.ndarray:
     out = rgb.astype(np.float32)
@@ -1169,6 +1173,21 @@ def apply_polish(
     if abs(vignette) > 0.005:
         out = apply_vignette(np.clip(out, 0.0, 1.0), strength=vignette)
 
+    # Evoto-style Portrait Polish (teeth whiten, eye pop, under-eye lift, shine matte)
+    if (
+        portrait_teeth_whiten > 0.005
+        or portrait_eye_pop > 0.005
+        or portrait_undereye_lift > 0.005
+        or portrait_shine_matte > 0.005
+    ):
+        out = apply_portrait_polish(
+            np.clip(out, 0.0, 1.0),
+            teeth_whiten=portrait_teeth_whiten,
+            eye_pop=portrait_eye_pop,
+            undereye_lift=portrait_undereye_lift,
+            shine_matte=portrait_shine_matte,
+        )
+
     # Subtle organic luminance film grain
     if film_grain > 0.005:
         rng = np.random.default_rng(seed)
@@ -1179,6 +1198,52 @@ def apply_polish(
         weight = 1.0 - np.abs(lum - 0.5) * 1.4
         out = out + noise * np.clip(weight, 0.25, 1.0)
 
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_portrait_polish(
+    rgb: np.ndarray,
+    *,
+    teeth_whiten: float = 0.0,
+    eye_pop: float = 0.0,
+    undereye_lift: float = 0.0,
+    shine_matte: float = 0.0,
+) -> np.ndarray:
+    """Evoto-style subtle portrait polish (teeth whitening, eye pop, under-eye lift, shine matte)."""
+    tw = float(np.clip(teeth_whiten, 0.0, 1.0))
+    ep = float(np.clip(eye_pop, 0.0, 1.0))
+    ue = float(np.clip(undereye_lift, 0.0, 1.0))
+    sm = float(np.clip(shine_matte, 0.0, 1.0))
+    if tw <= 0.005 and ep <= 0.005 and ue <= 0.005 and sm <= 0.005:
+        return rgb
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    h, w = out.shape[:2]
+    ny = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    nx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    roi = np.clip(1.0 - (((nx - 0.5) / 0.36) ** 2 + ((ny - 0.42) / 0.38) ** 2), 0.0, 1.0)
+    lum = 0.2126 * out[:, :, 0] + 0.7152 * out[:, :, 1] + 0.0722 * out[:, :, 2]
+
+    if tw > 0.005:
+        t_mask = ((lum > 0.5) & (out[:, :, 0] > out[:, :, 2] + 0.03) & (out[:, :, 1] > out[:, :, 2] + 0.02)).astype(np.float32) * (tw * roi * 0.42)
+        target = np.clip(lum * (1.0 + 0.14 * t_mask), 0.0, 1.0)[:, :, None]
+        m3 = t_mask[:, :, None]
+        out = out * (1.0 - m3) + target * m3
+    if ep > 0.005:
+        band = ((ny > 0.2) & (ny < 0.56)).astype(np.float32)
+        ew = (ep * roi * band * 0.32)[:, :, None]
+        catch = np.where(lum[:, :, None] > 0.65, ew * 0.18, 0.0)
+        out = np.clip((out - 0.45) * (1.0 + ew) + 0.45 + catch, 0.0, 1.0)
+    if ue > 0.005:
+        band = ((ny > 0.28) & (ny < 0.62) & (lum > 0.16) & (lum < 0.58) & (out[:, :, 0] > out[:, :, 2])).astype(np.float32)
+        lift = ue * roi * band * 0.14 * (1.0 - lum)
+        out[:, :, 0] = np.clip(out[:, :, 0] + lift * 0.85, 0.0, 1.0)
+        out[:, :, 1] = np.clip(out[:, :, 1] + lift, 0.0, 1.0)
+        out[:, :, 2] = np.clip(out[:, :, 2] + lift * 1.15, 0.0, 1.0)
+    if sm > 0.005:
+        hi = np.where((lum > 0.78) & (out[:, :, 0] >= out[:, :, 2]), sm * roi * np.clip((lum - 0.78) / 0.22, 0.0, 1.0) * 0.22, 0.0)
+        out[:, :, 0] = np.clip(out[:, :, 0] - hi, 0.0, 1.0)
+        out[:, :, 1] = np.clip(out[:, :, 1] - hi * 0.95, 0.0, 1.0)
+        out[:, :, 2] = np.clip(out[:, :, 2] - hi * 0.85, 0.0, 1.0)
     return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
 
 

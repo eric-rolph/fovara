@@ -1196,3 +1196,68 @@ def test_watermark_and_target_kb_encoder():
     assert len(data) <= 45 * 1024 + 512
 
 
+def test_auto_cull_sharpness_and_duplicate_burst_picking():
+    from fovara.engine.studio_tools import score_cull_batch
+
+    # Build a crisp checkerboard vs a blurred copy vs a blown-out frame
+    yy, xx = np.indices((128, 128))
+    sharp = np.where(((xx // 8) + (yy // 8)) % 2 == 0, 0.85, 0.15).astype(np.float32)
+    sharp_rgb = np.stack([sharp, sharp, sharp], axis=-1)
+    blur_rgb = np.stack([cv2.GaussianBlur(sharp, (0, 0), 3.0)] * 3, axis=-1)
+    res = score_cull_batch([sharp_rgb, blur_rgb])
+    assert len(res) == 2
+    assert res[0]["sharpness_score"] > res[1]["sharpness_score"]
+    verdicts = [r["verdict"] for r in res]
+    assert "pick" in verdicts and ("dup" in verdicts or "soft" in verdicts)
+
+
+def test_hdr_mertens_bracket_fusion_preserves_shadows_and_highlights():
+    from fovara.engine.studio_tools import merge_hdr_mertens
+
+    dark = np.full((64, 64, 3), 0.12, dtype=np.float32)
+    dark[:, 32:] = 0.55
+    bright = np.full((64, 64, 3), 0.52, dtype=np.float32)
+    bright[:, 32:] = 0.98
+    fused = merge_hdr_mertens([dark, bright])
+    assert fused.shape == (64, 64, 3)
+    assert 0.25 < float(fused[:, :28].mean()) < 0.72
+    assert 0.35 < float(fused[:, 36:].mean()) < 0.85
+
+
+def test_estimate_vertical_keystone_returns_bounded_correction():
+    from fovara.engine.studio_tools import estimate_vertical_keystone
+
+    img = np.full((256, 256, 3), 0.5, dtype=np.float32)
+    # Draw symmetric converging vertical lines (building tilted back)
+    cv2.line(img, (40, 240), (70, 20), (0.95, 0.95, 0.95), 3)
+    cv2.line(img, (216, 240), (186, 20), (0.95, 0.95, 0.95), 3)
+    k = estimate_vertical_keystone(img)
+    assert -0.6 <= k <= 0.6
+
+
+def test_sky_replacement_replaces_upper_sky_and_preserves_ground():
+    from fovara.engine.studio_tools import replace_sky_with_relight
+
+    img = np.full((120, 160, 3), 0.85, dtype=np.float32)  # bright overcast sky
+    img[72:, :] = (0.18, 0.32, 0.14)  # dark green ground
+    out = replace_sky_with_relight(img, preset="golden_hour", strength=0.95, relight=0.1)
+    # Top sky becomes warmer/bluer gradient (distinct from flat 0.85 gray)
+    assert float(np.abs(out[:20, :] - img[:20, :]).mean()) > 0.12
+    # Lower ground stays mostly green
+    assert float(out[90:, :, 1].mean()) > float(out[90:, :, 2].mean())
+
+
+def test_portrait_polish_teeth_eyes_undereye_and_shine():
+    from fovara.engine.postprocess import apply_portrait_polish
+
+    img = np.full((128, 128, 3), (0.72, 0.68, 0.52), dtype=np.float32)
+    img[45:65, 45:83] = (0.92, 0.88, 0.82)  # harsh specular highlight
+    out = apply_portrait_polish(img, teeth_whiten=0.7, eye_pop=0.5, undereye_lift=0.4, shine_matte=0.8)
+    assert out.shape == img.shape
+    # Corners outside portrait ROI stay identical
+    assert float(np.abs(out[:8, :8] - img[:8, :8]).max()) < 1e-4
+    # Center changed noticeably
+    assert float(np.abs(out[48:62, 50:78] - img[48:62, 50:78]).mean()) > 0.02
+
+
+

@@ -57,8 +57,9 @@ import {
   parseCubeLut,
   wheelToRgbDelta,
 } from "./edge/lut3d";
-import { getCachedDepthMap, computeEdgeSubjectMaskById } from "./edge/webgpuEngine";
+import { getCachedDepthMap, computeEdgeSubjectMaskById, runEdgeLamaInpaint } from "./edge/webgpuEngine";
 import { buildContactSheetCanvas, type WatermarkOptions } from "./edge/commercialTools";
+import { cullQueueEntries, estimateVerticalKeystoneCanvas, type CullScore } from "./edge/proPhotoTools";
 import type { StudioToolTab } from "./components/StudioToolsModal";
 import { buildToneCurveLut, computeCanvasLabProfile } from "./edge/webgpuOptical";
 
@@ -261,6 +262,8 @@ export default function App() {
   const [wmOpacity, setWmOpacity] = useState<number>(0.45);
   const [wmPosition, setWmPosition] = useState<WatermarkOptions["position"]>("bottom-right");
   const [targetKb, setTargetKb] = useState<number>(0);
+  const [cullMap, setCullMap] = useState<Record<string, CullScore>>({});
+  const [cullBusy, setCullBusy] = useState<boolean>(false);
   const [focusMode, setFocusMode] = useState<boolean>(false);
   const [scopesCollapsed, setScopesCollapsed] = useState<boolean>(false);
   const [showDiagDetails, setShowDiagDetails] = useState<boolean>(false);
@@ -2073,6 +2076,7 @@ export default function App() {
                 { id: "denoise", label: lang === "zh" ? "降噪" : "Denoise", active: (options.denoise_luma ?? 0) > 0.005 || (options.denoise_chroma ?? 0) > 0.005 },
                 { id: "sharpen", label: lang === "zh" ? "锐化" : "Sharpen", active: options.sharpen_amount > 0.005 || options.micro_detail > 0.005 || options.clarity > 0.005 || options.deblur_mode !== "off" },
                 { id: "freq", label: lang === "zh" ? "高低频" : "Freq Sep", active: (options.freq_skin_smooth ?? 0) > 0.005 || (options.freq_texture_guard ?? 0) > 0.005 },
+                { id: "portrait", label: lang === "zh" ? "人像精修" : "Portrait", active: (options.portrait_teeth_whiten ?? 0) > 0.005 || (options.portrait_eye_pop ?? 0) > 0.005 || (options.portrait_undereye_lift ?? 0) > 0.005 || (options.portrait_shine_matte ?? 0) > 0.005 },
                 { id: "relight", label: lang === "zh" ? "布光" : "Relight", active: (options.relight_strength ?? 0) > 0.005 },
                 { id: "color_match", label: lang === "zh" ? "色彩匹配" : "Color Match", active: Boolean(options.color_match_profile) && (options.color_match_strength ?? 0) > 0.005 },
                 { id: "hsl", label: "HSL", active: Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) },
@@ -2870,6 +2874,66 @@ export default function App() {
                       bipolar
                       formatValue={(v) => `${Math.round(v * 100)}%`}
                       onChange={(v) => updateOpt("perspective_v", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      style={{ width: "100%", justifyContent: "center", marginTop: 4, fontSize: 11.5, height: 28 }}
+                      disabled={!activeItem}
+                      onClick={() => {
+                        if (!activeItem) return;
+                        void estimateVerticalKeystoneCanvas(getImageSrc(activeItem.record)).then((val) => {
+                          updateOpt("perspective_v", val);
+                          showToast(`${t(lang, "autoVerticalsDone")}: ${Math.round(val * 100)}%`);
+                        });
+                      }}
+                    >
+                      <Sparkles size={12} color="var(--accent)" /> {t(lang, "autoVerticals")}
+                    </button>
+                  </div>
+                  <div className="colormatch-box" style={{ marginTop: 8 }}>
+                    <div className="field-label" style={{ marginBottom: 4 }}>
+                      <span>{t(lang, "portraitPolishTitle")}</span>
+                    </div>
+                    <ResettableSlider
+                      label={t(lang, "portraitTeeth")}
+                      value={options.portrait_teeth_whiten ?? 0}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(v) => updateOpt("portrait_teeth_whiten", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
+                    <ResettableSlider
+                      label={t(lang, "portraitEyes")}
+                      value={options.portrait_eye_pop ?? 0}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(v) => updateOpt("portrait_eye_pop", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
+                    <ResettableSlider
+                      label={t(lang, "portraitUnderEye")}
+                      value={options.portrait_undereye_lift ?? 0}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(v) => updateOpt("portrait_undereye_lift", v)}
+                      resetTitle={t(lang, "dblClickReset")}
+                    />
+                    <ResettableSlider
+                      label={t(lang, "portraitShine")}
+                      value={options.portrait_shine_matte ?? 0}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      formatValue={(v) => `${Math.round(v * 100)}%`}
+                      onChange={(v) => updateOpt("portrait_shine_matte", v)}
                       resetTitle={t(lang, "dblClickReset")}
                     />
                   </div>
@@ -4090,6 +4154,45 @@ export default function App() {
               </button>
               {items.length >= 2 && (
                 <>
+                  <button
+                    className="link-btn"
+                    style={{ color: "var(--success)" }}
+                    disabled={cullBusy}
+                    onClick={() => {
+                      setCullBusy(true);
+                      void cullQueueEntries(items.map((it) => ({ id: it.record.id, url: getImageSrc(it.record) })))
+                        .then((scores) => {
+                          setCullMap(scores);
+                          const picks = Object.values(scores).filter((s) => s.verdict === "pick").length;
+                          showToast(`${t(lang, "autoCullDone")}: ${picks}/${items.length}`);
+                        })
+                        .finally(() => setCullBusy(false));
+                    }}
+                  >
+                    {cullBusy ? "..." : t(lang, "autoCullBtn")}
+                  </button>
+                  {Object.keys(cullMap).length > 0 && (
+                    <button
+                      className="link-btn"
+                      style={{ color: "var(--accent)" }}
+                      onClick={() => {
+                        const keeperIds = items.filter((it) => cullMap[it.record.id]?.verdict === "pick").map((it) => it.record.id);
+                        if (!keeperIds.length) return;
+                        void api.runEdgeBatchZip(keeperIds, options, exportFmt, exportQuality).then(({ blob, filename }) => {
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement("a");
+                          a.href = url;
+                          a.download = filename;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                          URL.revokeObjectURL(url);
+                        });
+                      }}
+                    >
+                      {t(lang, "exportKeepers")}
+                    </button>
+                  )}
                   <button className="link-btn" style={{ color: "var(--accent)" }} onClick={handleMatchAllToHero}>
                     {t(lang, "matchAllHero")}
                   </button>
@@ -4100,7 +4203,9 @@ export default function App() {
               )}
             </div>
           </div>
-          {items.map((it) => (
+          {items.map((it) => {
+            const cull = cullMap[it.record.id];
+            return (
             <div key={it.record.id} className="film-item-wrap">
               <button
                 className={`film-item ${it.record.id === activeId ? "active" : ""}`}
@@ -4109,6 +4214,11 @@ export default function App() {
               >
                 <img src={getThumbSrc(it.record)} alt={it.record.name} />
                 {it.status !== "idle" && <span className={`film-dot ${it.status}`} />}
+                {cull && (
+                  <span className={`cull-badge ${cull.verdict}`}>
+                    {cull.verdict === "pick" ? `★${Math.round(cull.sharpnessScore)}` : cull.verdict === "dup" ? "Dup" : "Soft"}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -4122,7 +4232,8 @@ export default function App() {
                 ×
               </button>
             </div>
-          ))}
+            );
+          })}
           {samples.length > 0 && (
             <button
               type="button"
@@ -4179,6 +4290,9 @@ export default function App() {
               list.push({ id: "st-prod", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabProduct"), run: () => { setStudioToolsTab("product"); setShowStudioTools(true); } });
               list.push({ id: "st-pass", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabPassport"), run: () => { setStudioToolsTab("passport"); setShowStudioTools(true); } });
               list.push({ id: "st-scan", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabScanner"), run: () => { setStudioToolsTab("scanner"); setShowStudioTools(true); } });
+              list.push({ id: "st-hdr", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabHdr"), run: () => { setStudioToolsTab("hdr"); setShowStudioTools(true); } });
+              list.push({ id: "st-sky", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabSky"), run: () => { setStudioToolsTab("sky"); setShowStudioTools(true); } });
+              list.push({ id: "st-uncrop", group: t(lang, "studioToolsTitle"), label: t(lang, "stTabUncrop"), run: () => { setStudioToolsTab("uncrop"); setShowStudioTools(true); } });
               list.push({ id: "cmyk", group: t(lang, "histogram"), label: t(lang, "cmykSoftProof"), run: () => setSoftProofCmyk((v) => !v) });
               list.push({
                 id: "guides",
@@ -4301,7 +4415,7 @@ export default function App() {
       {/* Keyboard Shortcuts Cheat-Sheet Modal (?) */}
       {showShortcuts && <ShortcutsModal lang={lang} onClose={() => setShowShortcuts(false)} />}
 
-      {/* Wave A Studio Tools Modal */}
+      {/* Wave A + Wave B Studio Tools Modal */}
       {showStudioTools && (
         <StudioToolsModal
           lang={lang}
@@ -4309,10 +4423,15 @@ export default function App() {
           initialTab={studioToolsTab}
           activeImage={activeItem?.record ?? null}
           activeSrc={activeItem ? (livePreviewUrl || res?.result_url || getImageSrc(activeItem.record)) : null}
+          queueImages={items.map((it) => ({ id: it.record.id, name: it.record.name, url: getImageSrc(it.record) }))}
           onClose={() => setShowStudioTools(false)}
           onComputeSubjectMask={async (imageId) => {
             if (isEdgeMode()) return computeEdgeSubjectMaskById(imageId, options.cutout_model);
             return null;
+          }}
+          onRunOutpaint={async (paddedCanvas, maskDataUrl, onProgress) => {
+            const out = await runEdgeLamaInpaint(paddedCanvas, maskDataUrl, onProgress);
+            return out.canvas;
           }}
           onAddCanvasToQueue={async (canvas, filename) => {
             await new Promise<void>((resolve) => {

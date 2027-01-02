@@ -200,6 +200,10 @@ export interface PipelineOptions {
   relight_warmth: number;
   relight_mode: "studio" | "iclight";
   cutout_model: "fast" | "pro";
+  portrait_teeth_whiten: number;
+  portrait_eye_pop: number;
+  portrait_undereye_lift: number;
+  portrait_shine_matte: number;
   bypass_stages: string[];
 }
 
@@ -406,5 +410,9 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   relight_warmth: 0.25,
   relight_mode: "studio",
   cutout_model: "fast",
+  portrait_teeth_whiten: 0.0,
+  portrait_eye_pop: 0.0,
+  portrait_undereye_lift: 0.0,
+  portrait_shine_matte: 0.0,
   bypass_stages: [],
 };

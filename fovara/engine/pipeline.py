@@ -124,6 +124,10 @@ class PipelineOptions:
     relight_y: float = -0.45
     relight_warmth: float = 0.25
     relight_mode: str = "studio"  # "studio" | "iclight"
+    portrait_teeth_whiten: float = 0.0
+    portrait_eye_pop: float = 0.0
+    portrait_undereye_lift: float = 0.0
+    portrait_shine_matte: float = 0.0
     bypass_stages: list[str] = field(default_factory=list)
     # Runtime
     tile_size: int | None = None
@@ -572,6 +576,10 @@ def run_pipeline(
         relight_x=options.relight_x,
         relight_y=options.relight_y,
         relight_warmth=options.relight_warmth,
+        portrait_teeth_whiten=0.0 if "portrait" in bypass else options.portrait_teeth_whiten,
+        portrait_eye_pop=0.0 if "portrait" in bypass else options.portrait_eye_pop,
+        portrait_undereye_lift=0.0 if "portrait" in bypass else options.portrait_undereye_lift,
+        portrait_shine_matte=0.0 if "portrait" in bypass else options.portrait_shine_matte,
     )
     if use_iclight:
         _emit(progress_cb, 0.95, "Applying neural IC-Light relighting...")

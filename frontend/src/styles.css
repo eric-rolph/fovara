@@ -2866,8 +2866,8 @@ input[type="range"].slider::-webkit-slider-thumb:hover {
 
 /* Studio Tools Modal (Wave A + Wave B) */
 .studio-tools-modal {
-  width: min(980px, 94vw);
-  max-height: 88vh;
+  width: min(1040px, 95vw);
+  max-height: 92vh;
   display: flex;
   flex-direction: column;
 }
@@ -2876,9 +2876,9 @@ input[type="range"].slider::-webkit-slider-thumb:hover {
   display: grid;
   grid-template-columns: 1fr 290px;
   gap: 14px;
-  padding: 14px;
-  min-height: 440px;
-  max-height: calc(88vh - 64px);
+  padding: 12px 14px;
+  min-height: 0;
+  max-height: calc(92vh - 60px);
   overflow: hidden;
 }
 
@@ -3007,6 +3007,32 @@ input[type="range"].slider::-webkit-slider-thumb:hover {
   background: rgba(70, 181, 124, 0.1);
   border: 1px solid rgba(70, 181, 124, 0.25);
   margin: 4px 0;
+}
+
+.cull-badge {
+  position: absolute;
+  left: 2px;
+  bottom: 2px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #0d0e11;
+  pointer-events: none;
+}
+
+.cull-badge.pick {
+  background: var(--success);
+}
+
+.cull-badge.dup {
+  background: var(--accent);
+}
+
+.cull-badge.soft {
+  background: var(--danger);
+  color: #fff;
 }
 
 

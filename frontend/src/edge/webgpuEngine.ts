@@ -3,6 +3,7 @@ import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./optical
 import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
 import { evalLut3dPixel, wheelToRgbDelta } from "./lut3d";
 import { applyWatermarkCanvas, encodeCanvasToTargetKb, type WatermarkOptions } from "./commercialTools";
+import { applyPortraitPolishCanvas } from "./proPhotoTools";
 import { injectPngRecipe } from "./pngRecipe";
 import { buildLayeredPsdBlob } from "./psdWriter";
 import { buildToneCurveLut, resizeCanvasLanczos, runWebGpuDepthBokeh, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
@@ -2354,6 +2355,14 @@ async function applyPolishCanvasAsync(
     }
   }
   ctx.putImageData(id, 0, 0);
+  if (!(opts.bypass_stages ?? []).includes("portrait")) {
+    applyPortraitPolishCanvas(ctx.canvas, {
+      teethWhiten: opts.portrait_teeth_whiten ?? 0,
+      eyePop: opts.portrait_eye_pop ?? 0,
+      undereyeLift: opts.portrait_undereye_lift ?? 0,
+      shineMatte: opts.portrait_shine_matte ?? 0,
+    });
+  }
   return meta;
 }
 
@@ -2917,6 +2926,10 @@ export async function runEdgeArena(
         relight_warmth: 0.25,
         relight_mode: "studio",
         cutout_model: "fast",
+        portrait_teeth_whiten: 0,
+        portrait_eye_pop: 0,
+        portrait_undereye_lift: 0,
+        portrait_shine_matte: 0,
         bypass_stages: [],
         lens_distortion: 0,
         perspective_v: 0,
