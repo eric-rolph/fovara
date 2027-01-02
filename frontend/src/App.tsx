@@ -24,6 +24,8 @@ import {
   EyeOff,
   Crosshair,
   Plus,
+  PanelRightClose,
+  PanelRightOpen,
 } from "lucide-react";
 import {
   api,
@@ -110,6 +112,52 @@ function exportMaskDataUrl(canvas: HTMLCanvasElement | null): string | null {
   off.height = height;
   off.getContext("2d")!.putImageData(out, 0, 0);
   return off.toDataURL("image/png");
+}
+
+function InspectorAccordion({
+  title,
+  open,
+  onToggle,
+  modified,
+  onReset,
+  resetTitle,
+  children,
+}: {
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  modified?: boolean;
+  onReset?: () => void;
+  resetTitle?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={`acc-card ${open ? "open" : ""}`}>
+      <div className="acc-head" onClick={onToggle} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onToggle(); } }}>
+        <span className="acc-title">
+          <span>{title}</span>
+          {modified && <span className="acc-mod-dot" aria-hidden="true" />}
+        </span>
+        <div className="acc-actions">
+          {modified && onReset && (
+            <button
+              type="button"
+              className="link-btn"
+              title={resetTitle}
+              onClick={(e) => {
+                e.stopPropagation();
+                onReset();
+              }}
+            >
+              <RotateCcw size={11} />
+            </button>
+          )}
+          {open ? <ChevronUp size={13} color="var(--ink-secondary)" /> : <ChevronDown size={13} color="var(--ink-secondary)" />}
+        </div>
+      </div>
+      {open && <div className="acc-body">{children}</div>}
+    </div>
+  );
 }
 
 function Toggle({
@@ -204,6 +252,25 @@ export default function App() {
   const [guideMode, setGuideMode] = useState<GuideMode>("off");
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
   const [showTelemetry, setShowTelemetry] = useState<boolean>(false);
+  const [focusMode, setFocusMode] = useState<boolean>(false);
+  const [scopesCollapsed, setScopesCollapsed] = useState<boolean>(false);
+  const [showDiagDetails, setShowDiagDetails] = useState<boolean>(false);
+  const [openColorAcc, setOpenColorAcc] = useState<{
+    light: boolean;
+    wheels: boolean;
+    curvesLut: boolean;
+    localMasks: boolean;
+    splitTone: boolean;
+    advanced: boolean;
+  }>({
+    light: true,
+    wheels: true,
+    curvesLut: false,
+    localMasks: false,
+    splitTone: false,
+    advanced: false,
+  });
+  const [lastRenderedSig, setLastRenderedSig] = useState<string>("");
   const [showCmdPalette, setShowCmdPalette] = useState<boolean>(false);
   const [showCustomSize, setShowCustomSize] = useState<boolean>(false);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
@@ -549,6 +616,11 @@ export default function App() {
           void handleCopyPng();
         }
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === "Tab" && activeItem) {
+          e.preventDefault();
+          setFocusMode((v) => !v);
+          return;
+        }
         if (e.key === "?") {
           e.preventDefault();
           setShowShortcuts((v) => !v);
@@ -663,6 +735,7 @@ export default function App() {
         if (runOpts.model_id !== "none") {
           refreshModels();
         }
+        setLastRenderedSig(JSON.stringify(options));
         return result;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1407,6 +1480,30 @@ export default function App() {
               )}
             </div>
           )}
+          <div className="topbar-undo-group">
+            <button
+              type="button"
+              className="tool-btn tool-btn-quiet"
+              style={{ width: 28, padding: 0, justifyContent: "center" }}
+              onClick={handleUndo}
+              disabled={!undoStack.length}
+              title={t(lang, "tipUndo")}
+              aria-label={t(lang, "undo")}
+            >
+              <Undo2 size={14} />
+            </button>
+            <button
+              type="button"
+              className="tool-btn tool-btn-quiet"
+              style={{ width: 28, padding: 0, justifyContent: "center" }}
+              onClick={handleRedo}
+              disabled={!redoStack.length}
+              title={t(lang, "tipRedo")}
+              aria-label={t(lang, "redo")}
+            >
+              <Redo2 size={14} />
+            </button>
+          </div>
         </div>
 
         <div className="topbar-center">
@@ -1431,39 +1528,6 @@ export default function App() {
         </div>
 
         <div className="topbar-right">
-          <div className="segmented" aria-label={t(lang, "zoom")}>
-            <button
-              className={`segmented-btn tabular ${Math.abs(zoom - 1) < 0.08 ? "active" : ""}`}
-              onClick={() => setZoom(1)}
-              disabled={!activeItem}
-            >
-              {t(lang, "fit")}
-            </button>
-            <button
-              className={`segmented-btn tabular ${Math.abs(displayScalePct - 100) <= 3 && Math.abs(zoom - 1) >= 0.08 ? "active" : ""}`}
-              onClick={() => {
-                const nextZoom = Math.max(0.25, Math.min(12, zoom * (100 / Math.max(1, displayScalePct))));
-                setZoom(nextZoom);
-              }}
-              disabled={!activeItem}
-              title="1:1 actual pixels"
-            >
-              {t(lang, "actualSize")}
-            </button>
-            {[
-              { label: "2×", val: 2 },
-              { label: "4×", val: 4 },
-            ].map((z) => (
-              <button
-                key={z.label}
-                className={`segmented-btn tabular ${Math.abs(zoom - z.val) < 0.08 ? "active" : ""}`}
-                onClick={() => setZoom(z.val)}
-                disabled={!activeItem}
-              >
-                {z.label}
-              </button>
-            ))}
-          </div>
           <button className="tool-btn" onClick={() => setShowArena(true)} disabled={!activeItem}>
             <LayoutGrid size={14} /> {t(lang, "arena")}
           </button>
@@ -1580,11 +1644,23 @@ export default function App() {
               <span>{vramText}</span>
             )}
           </div>
+          {activeItem && (
+            <button
+              type="button"
+              className={`tool-btn tool-btn-quiet ${focusMode ? "active" : ""}`}
+              style={{ width: 30, padding: 0, justifyContent: "center" }}
+              onClick={() => setFocusMode((v) => !v)}
+              title={t(lang, "tipFocusMode")}
+              aria-label={t(lang, "focusMode")}
+            >
+              {focusMode ? <PanelRightOpen size={15} /> : <PanelRightClose size={15} />}
+            </button>
+          )}
         </div>
       </header>
 
       {/* Main Workbench */}
-      <main className="workbench">
+      <main className={`workbench ${!activeItem || focusMode ? "no-inspector" : ""}`}>
         <div className="workbench-left">
           <ViewportCanvas
             lang={lang}
@@ -1595,9 +1671,16 @@ export default function App() {
             samples={samples}
             viewMode={viewMode}
             toolMode={toolMode}
-            onToolModeChange={setToolMode}
+            onToolModeChange={(m) => {
+              setToolMode(m);
+              if (m === "local_mask") {
+                setStudioTab("color");
+                setOpenColorAcc((p) => ({ ...p, localMasks: true }));
+              }
+            }}
             zoom={zoom}
             onZoomChange={setZoom}
+            displayScalePct={displayScalePct}
             onDisplayScaleChange={setDisplayScalePct}
             heatmapOpacity={heatmapOpacity}
             onHeatmapOpacityChange={setHeatmapOpacity}
@@ -1618,6 +1701,32 @@ export default function App() {
             onFilesDropped={handleFiles}
             onPickSample={(s) => addImageRecord(s)}
             onOpenFileDialog={() => fileInputRef.current?.click()}
+            onQuickIntent={(intent) => {
+              const targetSample =
+                intent === "erase"
+                  ? samples.find((s) => s.id.includes("vintage")) ?? samples[0]
+                  : intent === "bg"
+                  ? samples.find((s) => s.id.includes("landscape")) ?? samples[0]
+                  : intent === "color"
+                  ? samples.find((s) => s.id.includes("landscape")) ?? samples[0]
+                  : samples[0];
+              if (targetSample) {
+                addImageRecord(targetSample);
+              } else {
+                fileInputRef.current?.click();
+              }
+              if (intent === "upscale") {
+                setStudioTab("enhance");
+              } else if (intent === "erase") {
+                setStudioTab("enhance");
+                setToolMode("paint_inpaint");
+              } else if (intent === "bg") {
+                setStudioTab("optics");
+              } else if (intent === "color") {
+                setStudioTab("color");
+                setOpenColorAcc((p) => ({ ...p, wheels: true, curvesLut: true }));
+              }
+            }}
             crop={options.crop}
             onCropChange={(c) => updateOpt("crop", c)}
             rotateDeg={options.rotate_deg}
@@ -1805,8 +1914,89 @@ export default function App() {
           )}
         </div>
 
-        {/* Right Inspector Rail */}
+        {/* Right Inspector Rail (hidden on empty welcome & Focus Mode) */}
+        {activeItem && !focusMode && (
         <aside className="inspector">
+          {/* Pinned Scopes + Studio Tab Bar */}
+          <div className="inspector-pinned">
+            {pendingRecipe && (
+              <div className="recipe-banner" style={{ marginBottom: 6 }}>
+                <span>{t(lang, "pngRecipeFound")}</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      commitOptions((prev) => ({ ...prev, ...pendingRecipe }));
+                      setPendingRecipe(null);
+                      showToast(t(lang, "recipeRestoredToast"));
+                    }}
+                  >
+                    {t(lang, "restoreRecipe")}
+                  </button>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ color: "var(--ink-muted)" }}
+                    onClick={() => setPendingRecipe(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
+            <HistogramPanel
+              lang={lang}
+              sourceUrl={livePreviewUrl || res?.result_url || getImageSrc(activeItem.record)}
+              result={res ?? null}
+              showClipping={showClipping}
+              onToggleClipping={() => setShowClipping((v) => !v)}
+              softProofCmyk={softProofCmyk}
+              onToggleSoftProofCmyk={() => setSoftProofCmyk((v) => !v)}
+              collapsed={scopesCollapsed}
+              onToggleCollapse={() => setScopesCollapsed((v) => !v)}
+              haloGuard={options.halo_guard}
+            />
+            <div className="studio-tab-bar pinned" role="tablist" aria-label="Studio Inspector Tabs">
+              {(
+                [
+                  { id: "enhance", label: t(lang, "tabEnhance"), dot: options.dejpeg || options.face_restore || options.inpaint_auto || options.colorize },
+                  { id: "optics", label: t(lang, "tabOptics"), dot: options.deblur_mode !== "off" || (options.denoise_luma ?? 0) > 0.005 || (options.denoise_chroma ?? 0) > 0.005 || (options.freq_skin_smooth ?? 0) > 0.005 || Math.abs(options.lens_distortion ?? 0) > 0.005 || Math.abs(options.perspective_v ?? 0) > 0.005 || options.bg_mode !== "keep" },
+                  {
+                    id: "color",
+                    label: t(lang, "tabColor"),
+                    dot:
+                      Math.abs(options.temperature ?? 0) > 0.005 ||
+                      Math.abs(options.exposure) > 0.005 ||
+                      Math.abs(options.contrast) > 0.005 ||
+                      Math.abs(options.vibrance) > 0.005 ||
+                      (options.relight_strength ?? 0) > 0.005 ||
+                      (options.halation ?? 0) > 0.005 ||
+                      (options.bloom ?? 0) > 0.005 ||
+                      Boolean(options.lut3d) ||
+                      Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) ||
+                      Boolean(options.color_match_profile) ||
+                      [options.wheel_lift, options.wheel_gamma, options.wheel_gain].some((wh) => wh && (Math.abs(wh[1] ?? 0) > 0.004 || Math.abs(wh[2] ?? 0) > 0.004)) ||
+                      Boolean(options.local_masks?.some((m) => m.enabled)),
+                  },
+                  { id: "export", label: t(lang, "tabExport"), dot: exportFrame !== "none" || exportFmt !== "png" },
+                ] as const
+              ).map((tb) => (
+                <button
+                  key={tb.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={studioTab === tb.id}
+                  className={`studio-tab-btn ${studioTab === tb.id ? "active" : ""}`}
+                  onClick={() => setStudioTab(tb.id)}
+                >
+                  <span>{tb.label}</span>
+                  {tb.dot && <span className="tab-mod-dot" aria-hidden="true" />}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="inspector-scroll">
             {/* Hidden Color Match reference & 3D .cube LUT file pickers */}
             <input
@@ -1856,48 +2046,6 @@ export default function App() {
                 im.src = url;
               }}
             />
-
-            {/* PNG Recipe Auto-Detect Restore Banner */}
-            {pendingRecipe && (
-              <div className="recipe-banner">
-                <span>{t(lang, "pngRecipeFound")}</span>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button
-                    type="button"
-                    className="link-btn"
-                    onClick={() => {
-                      commitOptions((prev) => ({ ...prev, ...pendingRecipe }));
-                      setPendingRecipe(null);
-                      showToast(t(lang, "recipeRestoredToast"));
-                    }}
-                  >
-                    {t(lang, "restoreRecipe")}
-                  </button>
-                  <button
-                    type="button"
-                    className="link-btn"
-                    style={{ color: "var(--ink-muted)" }}
-                    onClick={() => setPendingRecipe(null)}
-                  >
-                    ×
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Live RGB Histogram & Quality Scorecard */}
-            {activeItem && (
-              <HistogramPanel
-                lang={lang}
-                sourceUrl={livePreviewUrl || res?.result_url || getImageSrc(activeItem.record)}
-                result={res ?? null}
-                showClipping={showClipping}
-                onToggleClipping={() => setShowClipping((v) => !v)}
-                softProofCmyk={softProofCmyk}
-                onToggleSoftProofCmyk={() => setSoftProofCmyk((v) => !v)}
-                haloGuard={options.halo_guard}
-              />
-            )}
 
             {/* Non-Destructive Active Pipeline Stage Eye-Toggles */}
             {activeItem && (() => {
@@ -1952,45 +2100,14 @@ export default function App() {
               );
             })()}
 
-            {/* Zero-Scroll 4-Tab Studio Inspector */}
-            <div className="studio-tab-bar" role="tablist" aria-label="Studio Inspector Tabs">
-              {(
-                [
-                  { id: "enhance", label: t(lang, "tabEnhance"), dot: options.dejpeg || options.face_restore || options.inpaint_auto || options.colorize },
-                  { id: "optics", label: t(lang, "tabOptics"), dot: options.deblur_mode !== "off" || (options.denoise_luma ?? 0) > 0.005 || (options.denoise_chroma ?? 0) > 0.005 || (options.freq_skin_smooth ?? 0) > 0.005 || Math.abs(options.lens_distortion ?? 0) > 0.005 || Math.abs(options.perspective_v ?? 0) > 0.005 || options.bg_mode !== "keep" },
-                  { id: "color", label: t(lang, "tabColor"), dot: Math.abs(options.temperature ?? 0) > 0.005 || Math.abs(options.exposure) > 0.005 || Math.abs(options.contrast) > 0.005 || Math.abs(options.vibrance) > 0.005 || (options.relight_strength ?? 0) > 0.005 || (options.halation ?? 0) > 0.005 || (options.bloom ?? 0) > 0.005 || Boolean(options.lut3d) || Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) || Boolean(options.color_match_profile) },
-                  { id: "export", label: t(lang, "tabExport"), dot: exportFrame !== "none" || exportFmt !== "png" },
-                ] as const
-              ).map((tb) => (
-                <button
-                  key={tb.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={studioTab === tb.id}
-                  className={`studio-tab-btn ${studioTab === tb.id ? "active" : ""}`}
-                  onClick={() => setStudioTab(tb.id)}
-                >
-                  <span>{tb.label}</span>
-                  {tb.dot && <span className="tab-mod-dot" aria-hidden="true" />}
-                </button>
-              ))}
-            </div>
-
             {studioTab === "enhance" && (
             <>
-            {/* Auto-Pilot Diagnostics */}
+            {/* Compact Expandable Auto-Pilot Diagnostics */}
             {diag && (
-              <section className="section">
-                <div className="section-header">
-                  <h2 className="section-title">{t(lang, "diagnostics")}</h2>
-                  <button className="link-btn" onClick={applyRecommended}>
-                    {t(lang, "applyRecommended")}
-                  </button>
-                </div>
-                <div className="diag-grid tabular">
-                  <div className="diag-cell">
-                    <span>{t(lang, "type")}</span>
-                    <strong>
+              <section className="section diag-compact-section">
+                <div className="diag-compact-bar">
+                  <div className="diag-compact-info">
+                    <span className="diag-type-pill">
                       {diag.content_type === "photo"
                         ? t(lang, "diagTypePhoto")
                         : diag.content_type === "web_photo"
@@ -2000,30 +2117,53 @@ export default function App() {
                         : diag.content_type === "text_ui"
                         ? t(lang, "diagTypeText")
                         : t(lang, "diagTypeVintage")}
-                    </strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{ fontSize: 11, color: "var(--ink-secondary)" }}
+                      onClick={() => setShowDiagDetails((v) => !v)}
+                    >
+                      {t(lang, "diagDetails")} {showDiagDetails ? "▴" : "▾"}
+                    </button>
                   </div>
-                  <div className="diag-cell">
-                    <span>{t(lang, "blockiness")}</span>
-                    <strong>{Math.round(diag.jpeg_blockiness)}/100</strong>
-                  </div>
-                  <div className="diag-cell">
-                    <span>{t(lang, "noise")}</span>
-                    <strong>{diag.noise_sigma.toFixed(1)} σ</strong>
-                  </div>
-                  <div className="diag-cell">
-                    <span>{t(lang, "sharpness")}</span>
-                    <strong>{Math.round(diag.sharpness_score)}/100</strong>
-                  </div>
-                  <div className="diag-cell">
-                    <span>{t(lang, "faces")}</span>
-                    <strong>{diag.faces.length}</strong>
-                  </div>
-                  <div className="diag-cell">
-                    <span>{t(lang, "scratches")}</span>
-                    <strong>{Math.round(diag.scratch_score)}/100</strong>
-                  </div>
+                  <button className="link-btn" style={{ fontSize: 11.5 }} onClick={applyRecommended}>
+                    {t(lang, "applyRecommended")}
+                  </button>
                 </div>
-                {diag.reasons[0] && <p className="diag-reason">{translateDiagReason(lang, diag.reasons[0])}</p>}
+                {diag.reasons[0] && (
+                  <p className="diag-reason" style={{ marginTop: 4, marginBottom: showDiagDetails ? 8 : 0 }}>
+                    {translateDiagReason(lang, diag.reasons[0])}
+                  </p>
+                )}
+                {showDiagDetails && (
+                  <div className="diag-grid tabular">
+                    <div className="diag-cell">
+                      <span>{t(lang, "blockiness")}</span>
+                      <strong>{Math.round(diag.jpeg_blockiness)}/100</strong>
+                    </div>
+                    <div className="diag-cell">
+                      <span>{t(lang, "noise")}</span>
+                      <strong>{diag.noise_sigma.toFixed(1)} σ</strong>
+                    </div>
+                    <div className="diag-cell">
+                      <span>{t(lang, "sharpness")}</span>
+                      <strong>{Math.round(diag.sharpness_score)}/100</strong>
+                    </div>
+                    <div className="diag-cell">
+                      <span>{t(lang, "faces")}</span>
+                      <strong>{diag.faces.length}</strong>
+                    </div>
+                    <div className="diag-cell">
+                      <span>{t(lang, "scratches")}</span>
+                      <strong>{Math.round(diag.scratch_score)}/100</strong>
+                    </div>
+                    <div className="diag-cell">
+                      <span>{t(lang, "dynamicRange")}</span>
+                      <strong>{diag.dynamic_range ?? "—"}</strong>
+                    </div>
+                  </div>
+                )}
               </section>
             )}
 
@@ -2899,6 +3039,32 @@ export default function App() {
               </div>
               {showPolish && (
                 <>
+                  <InspectorAccordion
+                    title={t(lang, "accLight")}
+                    open={openColorAcc.light}
+                    onToggle={() => setOpenColorAcc((p) => ({ ...p, light: !p.light }))}
+                    modified={
+                      Math.abs(options.temperature ?? 0) > 0.005 ||
+                      Math.abs(options.tint ?? 0) > 0.005 ||
+                      Math.abs(options.exposure) > 0.005 ||
+                      Math.abs(options.contrast) > 0.005 ||
+                      Math.abs(options.shadows) > 0.005 ||
+                      Math.abs(options.highlights) > 0.005 ||
+                      Math.abs(options.vibrance) > 0.005 ||
+                      (options.halation ?? 0) > 0.005 ||
+                      (options.bloom ?? 0) > 0.005 ||
+                      (options.film_grain ?? 0) > 0.005
+                    }
+                    resetTitle={t(lang, "resetSection")}
+                    onReset={() =>
+                      commitOptions((prev) => ({
+                        ...prev,
+                        temperature: 0, tint: 0, dehaze: 0, defringe: 0,
+                        exposure: 0, contrast: 0, shadows: 0, highlights: 0,
+                        vibrance: 0, vignette: 0, halation: 0, bloom: 0, film_grain: 0,
+                      }))
+                    }
+                  >
                   <div className="field-label" style={{ marginBottom: 4 }}>
                     <span>{t(lang, "filmLooks")}</span>
                   </div>
@@ -3090,6 +3256,15 @@ export default function App() {
                     onChange={(v) => updateOpt("bloom", v)}
                     resetTitle={t(lang, "dblClickReset")}
                   />
+                  </InspectorAccordion>
+                  <InspectorAccordion
+                    title={t(lang, "accWheels")}
+                    open={openColorAcc.wheels}
+                    onToggle={() => setOpenColorAcc((p) => ({ ...p, wheels: !p.wheels }))}
+                    modified={[options.wheel_lift, options.wheel_gamma, options.wheel_gain].some((wh) => wh && (Math.abs(wh[1] ?? 0) > 0.004 || Math.abs(wh[2] ?? 0) > 0.004))}
+                    resetTitle={t(lang, "resetWheels")}
+                    onReset={() => commitOptions((prev) => ({ ...prev, wheel_lift: [0, 0, 0], wheel_gamma: [0, 0, 0], wheel_gain: [0, 0, 0] }))}
+                  >
                   <ColorWheelsPanel
                     lang={lang}
                     lift={options.wheel_lift ?? [0, 0, 0]}
@@ -3110,7 +3285,20 @@ export default function App() {
                       }))
                     }
                   />
-                  <div className="colormatch-box" style={{ marginBottom: 8 }}>
+                  </InspectorAccordion>
+                  <InspectorAccordion
+                    title={t(lang, "accLocalMasks")}
+                    open={openColorAcc.localMasks}
+                    onToggle={() => setOpenColorAcc((p) => ({ ...p, localMasks: !p.localMasks }))}
+                    modified={Boolean(options.local_masks?.some((m) => m.enabled))}
+                    resetTitle={t(lang, "resetSection")}
+                    onReset={() => {
+                      updateOpt("local_masks", []);
+                      setActiveMaskId(null);
+                      if (toolMode === "local_mask") setToolMode("inspect");
+                    }}
+                  >
+                  <div className="colormatch-box" style={{ marginBottom: 0 }}>
                     <div className="field-label" style={{ marginBottom: 4 }}>
                       <span>{t(lang, "localMasksTitle")}</span>
                       <div style={{ display: "flex", gap: 6 }}>
@@ -3270,6 +3458,15 @@ export default function App() {
                       );
                     })()}
                   </div>
+                  </InspectorAccordion>
+                  <InspectorAccordion
+                    title={t(lang, "splitToning")}
+                    open={openColorAcc.splitTone}
+                    onToggle={() => setOpenColorAcc((p) => ({ ...p, splitTone: !p.splitTone }))}
+                    modified={(options.split_shadow_sat ?? 0) > 0.005 || (options.split_highlight_sat ?? 0) > 0.005}
+                    resetTitle={t(lang, "resetSection")}
+                    onReset={() => commitOptions((prev) => ({ ...prev, split_shadow_sat: 0, split_highlight_sat: 0 }))}
+                  >
                   <div className="split-tone-box">
                     <div className="field-label" style={{ marginBottom: 2 }}>
                       <span>{t(lang, "splitToning")}</span>
@@ -3333,6 +3530,19 @@ export default function App() {
                       />
                     </div>
                   </div>
+                  </InspectorAccordion>
+                  <InspectorAccordion
+                    title={t(lang, "accCurvesLut")}
+                    open={openColorAcc.curvesLut}
+                    onToggle={() => setOpenColorAcc((p) => ({ ...p, curvesLut: !p.curvesLut }))}
+                    modified={
+                      Boolean((options.tone_curve && options.tone_curve.length >= 2) ||
+                        (options.tone_curve_r && options.tone_curve_r.length >= 2) ||
+                        (options.tone_curve_g && options.tone_curve_g.length >= 2) ||
+                        (options.tone_curve_b && options.tone_curve_b.length >= 2)) ||
+                      Boolean(options.lut3d)
+                    }
+                  >
                   <ToneCurvePanel
                     lang={lang}
                     points={options.tone_curve}
@@ -3413,6 +3623,13 @@ export default function App() {
                       </>
                     )}
                   </div>
+                  </InspectorAccordion>
+                  <InspectorAccordion
+                    title={t(lang, "accAdvancedColor")}
+                    open={openColorAcc.advanced}
+                    onToggle={() => setOpenColorAcc((p) => ({ ...p, advanced: !p.advanced }))}
+                    modified={Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) || (options.relight_strength ?? 0) > 0.005 || Boolean(options.color_match_profile)}
+                  >
                   <HslMixerPanel
                     lang={lang}
                     values={options.hsl_adjust ?? null}
@@ -3495,6 +3712,7 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                  </InspectorAccordion>
                 </>
               )}
             </section>
@@ -3677,45 +3895,72 @@ export default function App() {
               >
                 {t(lang, "cancelProcessing")}
               </button>
-            ) : (
-              <button
-                className="primary-btn"
-                disabled={!activeItem}
-                onClick={() => void handleEnhance()}
-              >
-                <Play size={15} /> {t(lang, "enhanceImage")}
-              </button>
-            )}
-
-            {res && (
-              <div style={{ display: "flex", gap: 6 }}>
-                <button className="tool-btn" style={{ flex: 1, justifyContent: "center" }} onClick={handleExport}>
-                  <Download size={14} /> {t(lang, "exportLabel")} {exportFmt.toUpperCase()}
-                </button>
-                <button
-                  className="tool-btn"
-                  onClick={handleCopyPng}
-                  title={`${t(lang, "copyPng")} PNG (Ctrl+Shift+C)`}
-                >
-                  {copiedPng ? <Check size={14} color="var(--success)" /> : <Copy size={14} />}
-                  {copiedPng ? t(lang, "copiedPng") : t(lang, "copyPng")}
-                </button>
-                <button
-                  className="tool-btn"
-                  onClick={() => setStudioTab("export")}
-                  title={t(lang, "tipExportOptions")}
-                >
-                  {t(lang, "options")}
-                </button>
-              </div>
-            )}
+            ) : (() => {
+              const curSig = JSON.stringify(options);
+              const upToDate = Boolean(res) && Boolean(lastRenderedSig) && curSig === lastRenderedSig;
+              if (upToDate) {
+                return (
+                  <>
+                    <button className="primary-btn" onClick={handleExport}>
+                      <Download size={15} /> {t(lang, "exportLabel")} {exportFmt.toUpperCase()}
+                    </button>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button className="tool-btn" style={{ flex: 1, justifyContent: "center" }} onClick={() => void handleEnhance()}>
+                        <Play size={13} /> {t(lang, "reEnhance")}
+                      </button>
+                      <button className="tool-btn" onClick={handleCopyPng} title={`${t(lang, "copyPng")} PNG (Ctrl+Shift+C)`}>
+                        {copiedPng ? <Check size={14} color="var(--success)" /> : <Copy size={14} />}
+                        {copiedPng ? t(lang, "copiedPng") : t(lang, "copyPng")}
+                      </button>
+                      <button className="tool-btn" onClick={() => setStudioTab("export")} title={t(lang, "tipExportOptions")}>
+                        {t(lang, "options")}
+                      </button>
+                    </div>
+                  </>
+                );
+              }
+              return (
+                <>
+                  <button
+                    className="primary-btn"
+                    disabled={!activeItem}
+                    onClick={() => void handleEnhance()}
+                  >
+                    <Play size={15} /> {options.model_id === "none" ? t(lang, "applyOpticalGrade") : t(lang, "enhanceImage")}
+                  </button>
+                  {res && (
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button className="tool-btn" style={{ flex: 1, justifyContent: "center" }} onClick={handleExport}>
+                        <Download size={14} /> {t(lang, "exportLabel")} {exportFmt.toUpperCase()}
+                      </button>
+                      <button
+                        className="tool-btn"
+                        onClick={handleCopyPng}
+                        title={`${t(lang, "copyPng")} PNG (Ctrl+Shift+C)`}
+                      >
+                        {copiedPng ? <Check size={14} color="var(--success)" /> : <Copy size={14} />}
+                        {copiedPng ? t(lang, "copiedPng") : t(lang, "copyPng")}
+                      </button>
+                      <button
+                        className="tool-btn"
+                        onClick={() => setStudioTab("export")}
+                        title={t(lang, "tipExportOptions")}
+                      >
+                        {t(lang, "options")}
+                      </button>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </aside>
+        )}
       </main>
 
-      {/* Bottom Batch Filmstrip */}
+      {/* Bottom Batch Filmstrip (auto-compact when 1 image) */}
       {items.length > 0 && (
-        <footer className="filmstrip">
+        <footer className={`filmstrip ${items.length === 1 ? "compact" : ""}`}>
           <div className="filmstrip-controls">
             <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
               {t(lang, "queue")} ({items.length})
@@ -3816,6 +4061,7 @@ export default function App() {
                 list.push({ id: "sync-all", group: t(lang, "queue"), label: t(lang, "syncAll"), run: handleSyncAll });
               }
               list.push({ id: "clip", group: t(lang, "histogram"), label: t(lang, "clippingOverlay"), shortcut: "J", run: () => setShowClipping((v) => !v) });
+              list.push({ id: "focus", group: t(lang, "focusMode"), label: t(lang, "focusMode"), shortcut: "Tab", run: () => setFocusMode((v) => !v) });
               list.push({ id: "cmyk", group: t(lang, "histogram"), label: t(lang, "cmykSoftProof"), run: () => setSoftProofCmyk((v) => !v) });
               list.push({
                 id: "guides",

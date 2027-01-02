@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { t, type Lang } from "../i18n";
 import type { EnhanceResult } from "../types";
 
@@ -12,6 +13,8 @@ interface HistogramPanelProps {
   onToggleClipping: () => void;
   softProofCmyk?: boolean;
   onToggleSoftProofCmyk?: () => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
   haloGuard: number;
 }
 
@@ -29,6 +32,8 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
   onToggleClipping,
   softProofCmyk = false,
   onToggleSoftProofCmyk,
+  collapsed = false,
+  onToggleCollapse,
   haloGuard,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -286,7 +291,7 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
     return () => {
       alive = false;
     };
-  }, [sourceUrl, scope]);
+  }, [sourceUrl, scope, collapsed]);
 
   if (!sourceUrl) return null;
 
@@ -343,10 +348,22 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
             <span className="clip-dot red" />
             <span>{stats ? `${stats.highlightClipPct}%` : "0%"}</span>
           </button>
+          {onToggleCollapse && (
+            <button
+              type="button"
+              className="hist-clip-btn"
+              onClick={onToggleCollapse}
+              title={collapsed ? t(lang, "expandScopes") : t(lang, "collapseScopes")}
+              aria-expanded={!collapsed}
+              style={{ padding: "1px 4px" }}
+            >
+              {collapsed ? <ChevronDown size={11} /> : <ChevronUp size={11} />}
+            </button>
+          )}
         </div>
       </div>
-      <canvas ref={canvasRef} width={300} height={74} className="hist-canvas" />
-      {result && stats && (
+      {!collapsed && <canvas ref={canvasRef} width={300} height={74} className="hist-canvas" />}
+      {!collapsed && result && stats && (
         <div className="scorecard-strip tabular">
           <span className="score-pill gain">
             {result.metrics.sharpness_gain_pct >= 0 ? "+" : ""}

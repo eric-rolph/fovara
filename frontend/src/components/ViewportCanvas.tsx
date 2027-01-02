@@ -16,6 +16,9 @@ import {
   Undo2,
   Grid,
   CircleDot,
+  Sparkles,
+  Aperture,
+  Sliders,
   X,
 } from "lucide-react";
 import { getImageSrc, getThumbSrc, resolveApiUrl } from "../api";
@@ -35,6 +38,7 @@ interface ViewportCanvasProps {
   onToolModeChange: (m: ToolMode) => void;
   zoom: number;
   onZoomChange: (z: number) => void;
+  displayScalePct?: number;
   onDisplayScaleChange?: (pct: number) => void;
   heatmapOpacity: number;
   onHeatmapOpacityChange: (v: number) => void;
@@ -52,6 +56,7 @@ interface ViewportCanvasProps {
   onFilesDropped: (files: FileList | File[]) => void;
   onPickSample: (sample: ImageRecord) => void;
   onOpenFileDialog: () => void;
+  onQuickIntent?: (intent: "upscale" | "erase" | "bg" | "color") => void;
   crop: CropRect | null;
   onCropChange: (c: CropRect | null) => void;
   rotateDeg: number;
@@ -89,6 +94,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onToolModeChange,
   zoom,
   onZoomChange,
+  displayScalePct = 100,
   onDisplayScaleChange,
   heatmapOpacity,
   onHeatmapOpacityChange,
@@ -106,6 +112,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onFilesDropped,
   onPickSample,
   onOpenFileDialog,
+  onQuickIntent,
   crop,
   onCropChange,
   rotateDeg,
@@ -745,20 +752,30 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     onCropChange({ x: (1 - w) / 2, y: (1 - h) / 2, w, h });
   };
 
+  const hasToolOptions =
+    Boolean(image) &&
+    (toolMode === "paint_inpaint" ||
+      toolMode === "paint_protect" ||
+      toolMode === "crop" ||
+      (toolMode === "inspect" && (effectiveView === "heatmap" || effectiveView === "loupe")));
+
   return (
     <div className="viewport-column">
-      {image && (
-        <div className="canvas-toolbar">
-          <div className="canvas-toolbar-group">
+      <div className="viewport-body">
+        {image && (
+          <nav className="tool-rail" aria-label="Canvas Tools">
             <button
-              className={`tool-btn ${toolMode === "inspect" ? "active" : ""}`}
+              type="button"
+              className={`rail-btn ${toolMode === "inspect" ? "active" : ""}`}
               onClick={() => onToolModeChange("inspect")}
               title={t(lang, "tipInspect")}
+              aria-label={t(lang, "inspect")}
             >
-              <MousePointer2 size={14} /> {t(lang, "inspect")}
+              <MousePointer2 size={16} />
             </button>
             <button
-              className={`tool-btn ${toolMode === "crop" ? "active" : ""}`}
+              type="button"
+              className={`rail-btn ${toolMode === "crop" ? "active" : ""}`}
               onClick={() => {
                 if (toolMode === "crop") {
                   onToolModeChange("inspect");
@@ -768,57 +785,92 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 }
               }}
               title={t(lang, "tipCrop")}
+              aria-label={t(lang, "crop")}
             >
-              <Crop size={14} /> {t(lang, "crop")}
+              <Crop size={16} />
             </button>
             <button
-              className={`tool-btn ${toolMode === "paint_inpaint" ? "active" : ""}`}
+              type="button"
+              className={`rail-btn ${toolMode === "paint_inpaint" ? "active" : ""}`}
               onClick={() => onToolModeChange(toolMode === "paint_inpaint" ? "inspect" : "paint_inpaint")}
               title={t(lang, "tipScratchMask")}
+              aria-label={t(lang, "scratchMask")}
             >
-              <Brush size={14} /> {t(lang, "scratchMask")}
+              <Brush size={16} />
             </button>
             <button
-              className={`tool-btn ${toolMode === "paint_protect" ? "active" : ""}`}
+              type="button"
+              className={`rail-btn ${toolMode === "paint_protect" ? "active" : ""}`}
               onClick={() => onToolModeChange(toolMode === "paint_protect" ? "inspect" : "paint_protect")}
               title={t(lang, "tipProtectMask")}
+              aria-label={t(lang, "protectMask")}
             >
-              <Shield size={14} /> {t(lang, "protectMask")}
+              <Shield size={16} />
             </button>
             {onPickWhiteBalance && (
               <button
-                className={`tool-btn ${toolMode === "eyedropper" ? "active" : ""}`}
+                type="button"
+                className={`rail-btn ${toolMode === "eyedropper" ? "active" : ""}`}
                 onClick={() => onToolModeChange(toolMode === "eyedropper" ? "inspect" : "eyedropper")}
                 title={t(lang, "tipEyedropper")}
                 aria-label={t(lang, "eyedropper")}
               >
-                <Pipette size={14} /> {t(lang, "eyedropper")}
+                <Pipette size={16} />
               </button>
             )}
             {onLocalMasksChange && (
               <button
-                className={`tool-btn ${toolMode === "local_mask" ? "active" : ""}`}
+                type="button"
+                className={`rail-btn ${toolMode === "local_mask" ? "active" : ""}`}
                 onClick={() => onToolModeChange(toolMode === "local_mask" ? "inspect" : "local_mask")}
                 title={t(lang, "tipLocalMaskTool")}
+                aria-label={t(lang, "localMaskTool")}
               >
-                <CircleDot size={14} /> {t(lang, "localMaskTool")}
+                <CircleDot size={16} />
               </button>
             )}
             {onGuideModeChange && (
-              <button
-                className={`tool-btn ${guideMode !== "off" ? "active" : ""}`}
-                onClick={() => {
-                  const seq: GuideMode[] = ["off", "thirds", "golden", "spiral", "cinema"];
-                  onGuideModeChange(seq[(seq.indexOf(guideMode) + 1) % seq.length]);
-                }}
-                title={`${t(lang, "guidesLabel")} (G)`}
-              >
-                <Grid size={14} /> {guideMode === "off" ? t(lang, "guidesOff") : t(lang, guideMode === "thirds" ? "guideThirds" : guideMode === "golden" ? "guideGolden" : guideMode === "spiral" ? "guideSpiral" : "guideCinema")}
-              </button>
+              <>
+                <div className="tool-rail-sep" />
+                <button
+                  type="button"
+                  className={`rail-btn ${guideMode !== "off" ? "active" : ""}`}
+                  onClick={() => {
+                    const seq: GuideMode[] = ["off", "thirds", "golden", "spiral", "cinema"];
+                    onGuideModeChange(seq[(seq.indexOf(guideMode) + 1) % seq.length]);
+                  }}
+                  title={`${t(lang, "guidesLabel")} (G) · ${guideMode === "off" ? t(lang, "guidesOff") : t(lang, guideMode === "thirds" ? "guideThirds" : guideMode === "golden" ? "guideGolden" : guideMode === "spiral" ? "guideSpiral" : "guideCinema")}`}
+                  aria-label={t(lang, "guidesLabel")}
+                >
+                  <Grid size={16} />
+                  {guideMode !== "off" && <span className="rail-dot" />}
+                </button>
+              </>
             )}
-          </div>
+          </nav>
+        )}
 
-          <div className="canvas-toolbar-group">
+      <div
+        ref={stageRef}
+        className={`viewport-stage ${dragOver ? "drag-over" : ""}`}
+        onWheel={handleWheel}
+        onMouseDown={handleStageMouseDown}
+        onMouseMove={handleStageMouseMove}
+        onMouseUp={handleStageMouseUp}
+        onMouseLeave={() => {
+          handleStageMouseUp();
+          setCursorStage(null);
+          setPixelInfo(null);
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
+      >
+        {hasToolOptions && (
+          <div className="tool-options-pill" onMouseDown={(e) => e.stopPropagation()}>
             {(toolMode === "paint_inpaint" || toolMode === "paint_protect") && (
               <>
                 <div className="segmented" style={{ height: 26 }}>
@@ -853,7 +905,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 </div>
                 {maskTool === "magic" && (
                   <>
-                    <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{t(lang, "tolerance")}</span>
+                    <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>{t(lang, "tolerance")}</span>
                     <input
                       type="range"
                       className="slider"
@@ -867,7 +919,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 )}
                 {maskTool === "brush" && (
                   <>
-                    <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "brushSize")}</span>
+                    <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>{t(lang, "brushSize")}</span>
                     <input
                       type="range"
                       className="slider"
@@ -881,43 +933,52 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 )}
                 <button
                   className={`tool-btn ${eraser ? "active" : ""}`}
+                  style={{ height: 26, padding: "0 7px" }}
                   onClick={() => setEraser((v) => !v)}
                   title={t(lang, "tipEraser")}
                 >
-                  <Eraser size={14} />
+                  <Eraser size={13} />
                 </button>
                 {toolMode === "paint_inpaint" && !edgeMode && (
                   <button
                     className="tool-btn"
+                    style={{ height: 26, padding: "0 8px", fontSize: 11.5 }}
                     onClick={runAutoScratch}
                     disabled={busyScratch}
                     title={t(lang, "tipAutoScratch")}
                   >
-                    <Wand2 size={14} /> {busyScratch ? t(lang, "scanning") : t(lang, "autoDetect")}
+                    <Wand2 size={13} /> {busyScratch ? t(lang, "scanning") : t(lang, "autoDetect")}
                   </button>
                 )}
                 <button
                   className="tool-btn"
+                  style={{ height: 26, padding: "0 7px" }}
                   onClick={undoActiveMask}
                   disabled={maskUndoDepth === 0}
                   title={t(lang, "tipUndoMask")}
                 >
-                  <Undo2 size={14} />
+                  <Undo2 size={13} />
                 </button>
-                <button className="tool-btn" onClick={clearActiveMask} title={t(lang, "tipClearMask")}>
-                  <Trash2 size={14} />
+                <button
+                  className="tool-btn"
+                  style={{ height: 26, padding: "0 7px" }}
+                  onClick={clearActiveMask}
+                  title={t(lang, "tipClearMask")}
+                >
+                  <Trash2 size={13} />
                 </button>
                 {toolMode === "paint_inpaint" && hasInpaintMask && onEraseMaskNow && (
                   <button
                     type="button"
                     className="tool-btn erase-now-btn"
+                    style={{ height: 26, padding: "0 9px", fontSize: 11.5 }}
                     onClick={() => {
                       setSamPoints([]);
                       onEraseMaskNow();
                     }}
                     title={t(lang, "tipEraseNow")}
                   >
-                    <Wand2 size={13} /> {t(lang, "eraseNow")}
+                    <Sparkles size={13} /> {t(lang, "eraseNow")}
                   </button>
                 )}
               </>
@@ -928,7 +989,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 <select
                   aria-label={t(lang, "aspect")}
                   className="select-input"
-                  style={{ width: 78, height: 28, fontSize: 12, padding: "0 6px" }}
+                  style={{ width: 78, height: 26, fontSize: 11.5, padding: "0 6px" }}
                   value={cropAspect}
                   onChange={(e) => applyAspectPreset(e.target.value)}
                 >
@@ -940,7 +1001,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   <option value="16:9">16:9</option>
                 </select>
                 {onAutoLevel && (
-                  <button className="tool-btn" style={{ padding: "0 8px", height: 28 }} onClick={onAutoLevel} title={t(lang, "tipAutoLevel")}>
+                  <button className="tool-btn" style={{ padding: "0 8px", height: 26, fontSize: 11.5 }} onClick={onAutoLevel} title={t(lang, "tipAutoLevel")}>
                     <Wand2 size={13} /> {t(lang, "autoLevel")}
                   </button>
                 )}
@@ -948,26 +1009,26 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   type="range"
                   className="slider"
                   aria-label={t(lang, "straighten")}
-                  style={{ width: 62 }}
+                  style={{ width: 64 }}
                   min={-20}
                   max={20}
                   step={0.5}
                   value={straightenDeg}
                   onChange={(e) => onStraightenChange(Number(e.target.value))}
                 />
-                <span className="tabular" style={{ fontSize: 12, minWidth: 34 }}>
+                <span className="tabular" style={{ fontSize: 11.5, minWidth: 34 }}>
                   {straightenDeg.toFixed(1)}°
                 </span>
-                <button className="tool-btn" style={{ padding: "0 7px", height: 28 }} onClick={onRotate} title={t(lang, "tipRotate90")}>
+                <button className="tool-btn" style={{ padding: "0 7px", height: 26 }} onClick={onRotate} title={t(lang, "tipRotate90")}>
                   <RotateCw size={13} />
                 </button>
-                <button className={`tool-btn ${flipH ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipH} title={t(lang, "tipFlipH")}>
+                <button className={`tool-btn ${flipH ? "active" : ""}`} style={{ padding: "0 7px", height: 26 }} onClick={onFlipH} title={t(lang, "tipFlipH")}>
                   <FlipHorizontal size={13} />
                 </button>
-                <button className={`tool-btn ${flipV ? "active" : ""}`} style={{ padding: "0 7px", height: 28 }} onClick={onFlipV} title={t(lang, "tipFlipV")}>
+                <button className={`tool-btn ${flipV ? "active" : ""}`} style={{ padding: "0 7px", height: 26 }} onClick={onFlipV} title={t(lang, "tipFlipV")}>
                   <FlipVertical size={13} />
                 </button>
-                <button className="tool-btn" style={{ padding: "0 8px", height: 28 }} onClick={() => onCropChange(null)} title={t(lang, "tipResetCrop")}>
+                <button className="tool-btn" style={{ padding: "0 8px", height: 26, fontSize: 11.5 }} onClick={() => onCropChange(null)} title={t(lang, "tipResetCrop")}>
                   <X size={13} /> {t(lang, "reset")}
                 </button>
               </>
@@ -975,7 +1036,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
             {toolMode === "inspect" && effectiveView === "heatmap" && (
               <>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "heatmap")}</span>
+                <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{t(lang, "heatmap")}</span>
                 <input
                   type="range"
                   className="slider"
@@ -991,7 +1052,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
             {toolMode === "inspect" && effectiveView === "loupe" && (
               <>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{t(lang, "loupe")}</span>
+                <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{t(lang, "loupe")}</span>
                 <input
                   type="range"
                   className="slider"
@@ -1002,38 +1063,21 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   value={loupePower}
                   onChange={(e) => onLoupePowerChange(Number(e.target.value))}
                 />
-                <span className="tabular" style={{ fontSize: 12 }}>
+                <span className="tabular" style={{ fontSize: 11.5 }}>
                   {loupePower}×
                 </span>
               </>
             )}
           </div>
-        </div>
-      )}
-
-      <div
-        ref={stageRef}
-        className={`viewport-stage ${dragOver ? "drag-over" : ""}`}
-        onWheel={handleWheel}
-        onMouseDown={handleStageMouseDown}
-        onMouseMove={handleStageMouseMove}
-        onMouseUp={handleStageMouseUp}
-        onMouseLeave={() => {
-          handleStageMouseUp();
-          setCursorStage(null);
-          setPixelInfo(null);
-        }}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
-      >
+        )}
         {!image && (
           <div className="empty-stage">
             <div className="empty-dropzone">
-              <Upload size={28} color="var(--accent)" />
+              <div className="trust-pill">
+                <span className="gpu-dot" />
+                <span>{edgeMode ? t(lang, "trustPillEdge") : t(lang, "trustPillLocal")}</span>
+              </div>
+              <Upload size={26} color="var(--accent)" />
               <h1>{t(lang, "dropTitle")}</h1>
               <p>
                 {edgeMode ? t(lang, "dropSubtitleEdge") : t(lang, "dropSubtitle")}
@@ -1045,6 +1089,22 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 <kbd className="shortcut-kbd">Ctrl+V</kbd>
                 <span>{t(lang, "pasteHint")}</span>
               </div>
+              {onQuickIntent && (
+                <div className="intent-row">
+                  <button type="button" className="intent-pill" onClick={() => onQuickIntent("upscale")}>
+                    <Sparkles size={13} color="var(--accent)" /> {t(lang, "intentUpscale")}
+                  </button>
+                  <button type="button" className="intent-pill" onClick={() => onQuickIntent("erase")}>
+                    <Brush size={13} color="var(--accent)" /> {t(lang, "intentErase")}
+                  </button>
+                  <button type="button" className="intent-pill" onClick={() => onQuickIntent("bg")}>
+                    <Aperture size={13} color="var(--accent)" /> {t(lang, "intentBg")}
+                  </button>
+                  <button type="button" className="intent-pill" onClick={() => onQuickIntent("color")}>
+                    <Sliders size={13} color="var(--accent)" /> {t(lang, "intentColor")}
+                  </button>
+                </div>
+              )}
               {samples.length > 0 && (
                 <>
                   <div style={{ marginTop: 22, fontSize: 12, color: "var(--ink-muted)" }}>
@@ -1162,9 +1222,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   <div
                     className="split-handle"
                     style={{ left: `${splitPos * 100}%` }}
+                    title={t(lang, "tipSplitHandle")}
                     onMouseDown={(e) => {
                       e.stopPropagation();
                       setIsDraggingSplit(true);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setSplitPos(0.5);
                     }}
                   >
                     <div className="split-knob">
@@ -1471,6 +1536,40 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           </div>
         )}
 
+        {/* Floating Bottom-Right Zoom Pill */}
+        {image && (
+          <div className="canvas-zoom-pill segmented tabular" aria-label={t(lang, "zoom")} onMouseDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className={`segmented-btn ${Math.abs(zoom - 1) < 0.08 ? "active" : ""}`}
+              onClick={() => onZoomChange(1)}
+            >
+              {t(lang, "fit")}
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${Math.abs(displayScalePct - 100) <= 3 && Math.abs(zoom - 1) >= 0.08 ? "active" : ""}`}
+              onClick={() => onZoomChange(Math.max(0.25, Math.min(12, zoom * (100 / Math.max(1, displayScalePct)))))}
+              title="1:1 actual pixels"
+            >
+              {t(lang, "actualSize")}
+            </button>
+            {[
+              { label: "2×", val: 2 },
+              { label: "4×", val: 4 },
+            ].map((z) => (
+              <button
+                key={z.label}
+                type="button"
+                className={`segmented-btn ${Math.abs(zoom - z.val) < 0.08 ? "active" : ""}`}
+                onClick={() => onZoomChange(z.val)}
+              >
+                {z.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* Active job progress HUD */}
         {activeJob && (activeJob.status === "queued" || activeJob.status === "running") && (
           <div className="progress-hud">
@@ -1486,6 +1585,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             </div>
           </div>
         )}
+      </div>
       </div>
     </div>
   );
