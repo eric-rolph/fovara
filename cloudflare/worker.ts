@@ -50,6 +50,10 @@ const EDGE_MODEL_ALLOWLIST: Record<string, { url: string; contentType: string }>
     url: "https://huggingface.co/Xenova/slimsam-77-uniform/resolve/main/onnx/prompt_encoder_mask_decoder_quantized.onnx",
     contentType: "application/octet-stream",
   },
+  lama_inpaint: {
+    url: "https://huggingface.co/opencv/inpainting_lama/resolve/main/inpainting_lama_2025jan.onnx",
+    contentType: "application/octet-stream",
+  },
 };
 
 const EDGE_SAMPLES = [

@@ -178,6 +178,13 @@ export interface PipelineOptions {
   split_highlight_sat: number;
   vignette: number;
   tone_curve: [number, number][] | null;
+  tone_curve_r: [number, number][] | null;
+  tone_curve_g: [number, number][] | null;
+  tone_curve_b: [number, number][] | null;
+  halation: number;
+  bloom: number;
+  lut3d: CubeLutData | null;
+  lut_strength: number;
   hsl_adjust: number[] | null;
   color_match_profile: ColorMatchProfile | null;
   color_match_strength: number;
@@ -249,6 +256,12 @@ export interface Preset {
 }
 
 export type ViewMode = "split" | "side_by_side" | "loupe" | "heatmap" | "enhanced" | "original";
+export interface CubeLutData {
+  name: string;
+  size: number;
+  data: number[];
+}
+
 export interface ColorMatchProfile {
   name: string;
   mean: [number, number, number];
@@ -342,6 +355,13 @@ export const DEFAULT_OPTIONS: PipelineOptions = {
   split_highlight_sat: 0.0,
   vignette: 0.0,
   tone_curve: null,
+  tone_curve_r: null,
+  tone_curve_g: null,
+  tone_curve_b: null,
+  halation: 0.0,
+  bloom: 0.0,
+  lut3d: null,
+  lut_strength: 0.0,
   hsl_adjust: null,
   color_match_profile: null,
   color_match_strength: 0.0,

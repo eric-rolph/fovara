@@ -1005,3 +1005,67 @@ def test_seedvr2_and_iclight_registry_and_graceful_fallback():
     if not is_model_installed("seedvr2_3b"):
         with pytest.raises(FileNotFoundError, match="SeedVR2"):
             run_seedvr2_upscale(img, upscale_factor=2, creativity=4)
+
+
+def test_per_channel_rgb_tone_curves():
+    from fovara.engine.postprocess import apply_tone_curve
+
+    img = np.full((32, 32, 3), 0.5, dtype=np.float32)
+    r_lift = [[0.0, 0.0], [0.5, 0.80], [1.0, 1.0]]
+    b_drop = [[0.0, 0.0], [0.5, 0.20], [1.0, 1.0]]
+    out = apply_tone_curve(img, None, r_points=r_lift, b_points=b_drop)
+    assert float(out[:, :, 0].mean()) > 0.75
+    assert abs(float(out[:, :, 1].mean()) - 0.50) < 0.02
+    assert float(out[:, :, 2].mean()) < 0.25
+
+
+def test_film_halation_and_optical_bloom():
+    from fovara.engine.postprocess import apply_halation_bloom
+
+    # Dark frame with a bright specular square in the center
+    img = np.full((128, 128, 3), 0.05, dtype=np.float32)
+    img[48:80, 48:80, :] = 1.0
+    hal = apply_halation_bloom(img, halation=0.85, bloom=0.0)
+    blm = apply_halation_bloom(img, halation=0.0, bloom=0.85)
+
+    # Just outside the bright square, halation adds warm red > green > blue glow
+    r_halo = float(hal[44:47, 56:72, 0].mean())
+    g_halo = float(hal[44:47, 56:72, 1].mean())
+    b_halo = float(hal[44:47, 56:72, 2].mean())
+    assert r_halo > g_halo + 0.04
+    assert g_halo > b_halo + 0.01
+    # Far corner stays untouched
+    assert float(np.abs(hal[:8, :8] - img[:8, :8]).max()) < 0.01
+
+    # Bloom adds nearly neutral bright glow around the highlight
+    r_blm = float(blm[44:47, 56:72, 0].mean())
+    b_blm = float(blm[44:47, 56:72, 2].mean())
+    assert r_blm > 0.08 and abs(r_blm - b_blm) < 0.04
+
+
+def test_cube_3d_lut_parse_and_trilinear_apply():
+    from fovara.engine.postprocess import apply_lut3d, parse_cube_lut
+
+    # Build a 2x2x2 .cube LUT that swaps R <-> B
+    cube_text = "\n".join([
+        "# Comment line",
+        'TITLE "SwapRB"',
+        "LUT_3D_SIZE 2",
+        "DOMAIN_MIN 0 0 0",
+        "DOMAIN_MAX 1 1 1",
+        "0 0 0",  # r=0 g=0 b=0
+        "0 0 1",  # r=1 g=0 b=0 -> blue
+        "0 1 0",  # r=0 g=1 b=0 -> green
+        "0 1 1",  # r=1 g=1 b=0 -> cyan
+        "1 0 0",  # r=0 g=0 b=1 -> red
+        "1 0 1",  # r=1 g=0 b=1 -> magenta
+        "1 1 0",  # r=0 g=1 b=1 -> yellow
+        "1 1 1",  # r=1 g=1 b=1 -> white
+    ])
+    lut = parse_cube_lut(cube_text)
+    assert lut["name"] == "SwapRB" and lut["size"] == 2
+    img = np.full((16, 16, 3), (0.8, 0.3, 0.1), dtype=np.float32)
+    swapped = apply_lut3d(img, lut, strength=1.0)
+    assert np.allclose(swapped[0, 0], [0.1, 0.3, 0.8], atol=1e-3)
+    half = apply_lut3d(img, lut, strength=0.5)
+    assert np.allclose(half[0, 0], [0.45, 0.3, 0.45], atol=1e-3)

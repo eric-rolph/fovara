@@ -1,6 +1,7 @@
 import type * as OrtNS from "onnxruntime-web";
 import { applyOpticalSharpenImageData, type OpticalSharpenMeta } from "./opticalSharpen";
 import { applyProtectMaskBrowser, inpaintCanvasBrowser } from "./inpaintBrowser";
+import { evalLut3dPixel } from "./lut3d";
 import { injectPngRecipe } from "./pngRecipe";
 import { buildLayeredPsdBlob } from "./psdWriter";
 import { buildToneCurveLut, resizeCanvasLanczos, runWebGpuDepthBokeh, runWebGpuFullGradeAndSharpen } from "./webgpuOptical";
@@ -91,7 +92,7 @@ async function runOpticalBestBackend(
 }
 
 const SUBJECT_MASK_CACHE = new Map<string, Float32Array>();
-const DEPTH_MAP_CACHE = new Map<string, Float32Array>();
+const DEPTH_MAP_CACHE = new Map<string, { data: Float32Array; w: number; h: number }>();
 const SAM_EMBED_CACHE = new Map<
   string,
   {
@@ -106,11 +107,40 @@ const SAM_EMBED_CACHE = new Map<
   }
 >();
 
-export function getCachedDepthMap(imageId: string): Float32Array | null {
+function resampleFloatMask(src: Float32Array, sw: number, sh: number, dw: number, dh: number): Float32Array {
+  if (sw === dw && sh === dh) return src;
+  const out = new Float32Array(dw * dh);
+  const rx = sw > 1 ? (sw - 1) / Math.max(1, dw - 1) : 0;
+  const ry = sh > 1 ? (sh - 1) / Math.max(1, dh - 1) : 0;
+  for (let y = 0; y < dh; y++) {
+    const sy = y * ry;
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(sh - 1, y0 + 1);
+    const fy = sy - y0;
+    for (let x = 0; x < dw; x++) {
+      const sx = x * rx;
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(sw - 1, x0 + 1);
+      const fx = sx - x0;
+      const v00 = src[y0 * sw + x0];
+      const v10 = src[y0 * sw + x1];
+      const v01 = src[y1 * sw + x0];
+      const v11 = src[y1 * sw + x1];
+      out[y * dw + x] = (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+    }
+  }
+  return out;
+}
+
+export function getCachedDepthMapEntry(imageId: string): { data: Float32Array; w: number; h: number } | null {
   for (const [k, v] of DEPTH_MAP_CACHE.entries()) {
     if (k.startsWith(`${imageId}|`)) return v;
   }
   return null;
+}
+
+export function getCachedDepthMap(imageId: string): Float32Array | null {
+  return getCachedDepthMapEntry(imageId)?.data ?? null;
 }
 
 function parseHexColor(hex: string): [number, number, number] {
@@ -538,6 +568,24 @@ export const EDGE_MODELS: EdgeModelSpec[] = [
     padMultiple: 1,
     preferWasm: true,
     tileSize: 256,
+    overlap: 0,
+    hidden_in_picker: true,
+  },
+  {
+    id: "lama_inpaint",
+    name: "LaMa Object Eraser (ONNX)",
+    category: "restore",
+    scale: 1,
+    arch: "LaMa FFC (512px ONNX)",
+    description: "Resolution-robust Fourier-convolution neural inpainter erasing objects, logos, tourists, and scratches in the browser.",
+    best_for: "1-click AI SAM -> Erase object removal",
+    license: "Apache-2.0",
+    url: "/api/edge-model/lama_inpaint",
+    approxBytes: 92_589_000,
+    padMultiple: 1,
+    fixedSize: 512,
+    preferWasm: true,
+    tileSize: 512,
     overlap: 0,
     hidden_in_picker: true,
   },
@@ -1742,6 +1790,156 @@ export async function runEdgeSamClickMask(
   return { maskCanvas: outCv, iou: bestIou };
 }
 
+/**
+ * Neural LaMa FFC 512px cropped-ROI object eraser with harmonic diffusion fallback.
+ * Leaves unmasked pixels bit-identical by feather-blending strictly inside the mask.
+ */
+async function runEdgeLamaInpaint(
+  srcCanvas: HTMLCanvasElement,
+  maskDataUrl: string,
+  onProgress?: (frac: number, msg: string) => void
+): Promise<{ canvas: HTMLCanvasElement; maskedPixels: number; usedNeural: boolean }> {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const maskImg = await loadHtmlImage(maskDataUrl);
+  const mCv = document.createElement("canvas");
+  mCv.width = w;
+  mCv.height = h;
+  const mCtx = mCv.getContext("2d")!;
+  mCtx.drawImage(maskImg, 0, 0, w, h);
+  const mRgba = mCtx.getImageData(0, 0, w, h).data;
+
+  let minX = w, minY = h, maxX = -1, maxY = -1, maskedPixels = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i4 = (y * w + x) * 4;
+      if (mRgba[i4] > 100 && mRgba[i4 + 3] > 100) {
+        maskedPixels++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maskedPixels === 0 || maxX < minX || maxY < minY) {
+    return { canvas: srcCanvas, maskedPixels: 0, usedNeural: false };
+  }
+
+  try {
+    const { session, ort } = await getSession("lama_inpaint", onProgress);
+    onProgress?.(0.18, "Running neural LaMa object eraser...");
+
+    // Expand tight bbox into a context-rich square ROI
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    const pad = Math.max(48, Math.round(Math.max(bw, bh) * 0.45));
+    let side = Math.max(Math.min(Math.min(w, h), 256), Math.max(bw, bh) + pad * 2);
+    side = Math.min(side, Math.max(w, h));
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const rx0 = Math.max(0, Math.min(w - Math.min(w, side), Math.round(cx - side * 0.5)));
+    const ry0 = Math.max(0, Math.min(h - Math.min(h, side), Math.round(cy - side * 0.5)));
+    const rw = Math.min(w - rx0, side);
+    const rh = Math.min(h - ry0, side);
+
+    const sz = 512;
+    const roiImgCv = document.createElement("canvas");
+    roiImgCv.width = sz; roiImgCv.height = sz;
+    roiImgCv.getContext("2d")!.drawImage(srcCanvas, rx0, ry0, rw, rh, 0, 0, sz, sz);
+    const roiRgba = roiImgCv.getContext("2d")!.getImageData(0, 0, sz, sz).data;
+
+    const roiMaskCv = document.createElement("canvas");
+    roiMaskCv.width = sz; roiMaskCv.height = sz;
+    const rmCtx = roiMaskCv.getContext("2d")!;
+    rmCtx.filter = "blur(1.5px)";
+    rmCtx.drawImage(mCv, rx0, ry0, rw, rh, 0, 0, sz, sz);
+    const rmRgba = rmCtx.getImageData(0, 0, sz, sz).data;
+
+    const imgChw = new Float32Array(3 * sz * sz);
+    const rawBin = new Uint8Array(sz * sz);
+    for (let i = 0; i < sz * sz; i++) {
+      const i4 = i * 4;
+      imgChw[i] = roiRgba[i4] / 255;
+      imgChw[sz * sz + i] = roiRgba[i4 + 1] / 255;
+      imgChw[2 * sz * sz + i] = roiRgba[i4 + 2] / 255;
+      if (rmRgba[i4] > 64 && rmRgba[i4 + 3] > 64) rawBin[i] = 1;
+    }
+    // 3px dilation in 512 space so object boundaries leave zero halo
+    const mChw = new Float32Array(sz * sz);
+    for (let y = 0; y < sz; y++) {
+      const y0 = Math.max(0, y - 3), y1 = Math.min(sz - 1, y + 3);
+      for (let x = 0; x < sz; x++) {
+        const x0 = Math.max(0, x - 3), x1 = Math.min(sz - 1, x + 3);
+        let hit = 0;
+        for (let yy = y0; yy <= y1 && !hit; yy++) {
+          const row = yy * sz;
+          for (let xx = x0; xx <= x1; xx++) {
+            if (rawBin[row + xx]) { hit = 1; break; }
+          }
+        }
+        mChw[y * sz + x] = hit;
+      }
+    }
+
+    const inNames = session.inputNames;
+    const feeds: Record<string, OrtNS.Tensor> = {
+      [inNames[0]]: new ort.Tensor("float32", imgChw, [1, 3, sz, sz]),
+      [inNames[1]]: new ort.Tensor("float32", mChw, [1, 1, sz, sz]),
+    };
+    const outMap = await session.run(feeds);
+    const outArr = outMap[session.outputNames[0]].data as Float32Array;
+    const plane = sz * sz;
+    const patchCv = document.createElement("canvas");
+    patchCv.width = sz; patchCv.height = sz;
+    const pCtx = patchCv.getContext("2d")!;
+    const pImg = pCtx.createImageData(sz, sz);
+    for (let i = 0; i < plane; i++) {
+      const i4 = i * 4;
+      pImg.data[i4] = Math.round(Math.max(0, Math.min(255, outArr[i])));
+      pImg.data[i4 + 1] = Math.round(Math.max(0, Math.min(255, outArr[plane + i])));
+      pImg.data[i4 + 2] = Math.round(Math.max(0, Math.min(255, outArr[2 * plane + i])));
+      pImg.data[i4 + 3] = 255;
+    }
+    pCtx.putImageData(pImg, 0, 0);
+
+    const outCv = document.createElement("canvas");
+    outCv.width = w; outCv.height = h;
+    const oCtx = outCv.getContext("2d")!;
+    oCtx.drawImage(srcCanvas, 0, 0);
+
+    const roiPatch = document.createElement("canvas");
+    roiPatch.width = rw; roiPatch.height = rh;
+    roiPatch.getContext("2d")!.drawImage(patchCv, 0, 0, rw, rh);
+    const patchRgba = roiPatch.getContext("2d")!.getImageData(0, 0, rw, rh).data;
+
+    // Feather-blend back onto output STRICTLY inside mask so unmasked pixels stay untouched
+    const featherCv = document.createElement("canvas");
+    featherCv.width = rw; featherCv.height = rh;
+    const fCtx = featherCv.getContext("2d")!;
+    fCtx.filter = "blur(2px)";
+    fCtx.drawImage(mCv, rx0, ry0, rw, rh, 0, 0, rw, rh);
+    const fRgba = fCtx.getImageData(0, 0, rw, rh).data;
+
+    const dstImg = oCtx.getImageData(rx0, ry0, rw, rh);
+    const dstD = dstImg.data;
+    for (let i = 0; i < rw * rh; i++) {
+      const i4 = i * 4;
+      const a = (fRgba[i4] / 255) * (fRgba[i4 + 3] / 255);
+      if (a <= 0.01) continue;
+      const inv = 1 - a;
+      dstD[i4] = Math.round(dstD[i4] * inv + patchRgba[i4] * a);
+      dstD[i4 + 1] = Math.round(dstD[i4 + 1] * inv + patchRgba[i4 + 1] * a);
+      dstD[i4 + 2] = Math.round(dstD[i4 + 2] * inv + patchRgba[i4 + 2] * a);
+    }
+    oCtx.putImageData(dstImg, rx0, ry0);
+    return { canvas: outCv, maskedPixels, usedNeural: true };
+  } catch {
+    const fb = await inpaintCanvasBrowser(srcCanvas, maskDataUrl);
+    return { canvas: fb.canvas, maskedPixels: fb.maskedPixels, usedNeural: false };
+  }
+}
+
 async function computeEdgeDepthMap(
   srcCanvas: HTMLCanvasElement,
   onProgress?: (frac: number, msg: string) => void
@@ -1985,13 +2183,28 @@ async function applyPolishCanvasAsync(
     }
   }
   const curveInfo = buildToneCurveLut(opts.tone_curve);
-  if (!curveInfo.isIdentity) {
-    const lut = curveInfo.lut;
+  const cR = buildToneCurveLut(opts.tone_curve_r);
+  const cG = buildToneCurveLut(opts.tone_curve_g);
+  const cB = buildToneCurveLut(opts.tone_curve_b);
+  if (!curveInfo.isIdentity || !cR.isIdentity || !cG.isIdentity || !cB.isIdentity) {
     for (let i = 0; i < id.data.length; i += 4) {
       if (id.data[i + 3] === 0) continue;
-      id.data[i] = Math.round(lut[id.data[i]] * 255);
-      id.data[i + 1] = Math.round(lut[id.data[i + 1]] * 255);
-      id.data[i + 2] = Math.round(lut[id.data[i + 2]] * 255);
+      id.data[i] = Math.round(cR.lut[Math.round(curveInfo.lut[id.data[i]] * 255)] * 255);
+      id.data[i + 1] = Math.round(cG.lut[Math.round(curveInfo.lut[id.data[i + 1]] * 255)] * 255);
+      id.data[i + 2] = Math.round(cB.lut[Math.round(curveInfo.lut[id.data[i + 2]] * 255)] * 255);
+    }
+  }
+  if (opts.lut3d && opts.lut3d.size >= 2 && (opts.lut_strength ?? 0) > 0.005) {
+    const s = Math.max(0, Math.min(1, opts.lut_strength ?? 0));
+    const sz = opts.lut3d.size;
+    const ld = opts.lut3d.data;
+    for (let i = 0; i < id.data.length; i += 4) {
+      if (id.data[i + 3] === 0) continue;
+      const r0 = id.data[i] / 255, g0 = id.data[i + 1] / 255, b0 = id.data[i + 2] / 255;
+      const [lr, lg, lb] = evalLut3dPixel(r0, g0, b0, sz, ld);
+      id.data[i] = Math.round((r0 * (1 - s) + lr * s) * 255);
+      id.data[i + 1] = Math.round((g0 * (1 - s) + lg * s) * 255);
+      id.data[i + 2] = Math.round((b0 * (1 - s) + lb * s) * 255);
     }
   }
   const vig = Math.max(-1, Math.min(1, opts.vignette ?? 0));
@@ -2123,7 +2336,7 @@ export async function runEdgeOpticalPreview(
   const entry = EDGE_IMAGES.get(imageId);
   if (!entry) return null;
   const { resolved: options } = await resolveEdgeAutoOptions(imageId, rawOptions);
-  const depthMap = getCachedDepthMap(imageId);
+  const depthEntry = getCachedDepthMapEntry(imageId);
 
   // Instant non-destructive re-grade on cached post-AI canvas (when available)
   const aiCached = AI_BASE_CACHE.get(imageId);
@@ -2138,14 +2351,18 @@ export async function runEdgeOpticalPreview(
     const bClone = document.createElement("canvas");
     bClone.width = pw; bClone.height = ph;
     bClone.getContext("2d")!.drawImage(aiCached.baseline, 0, 0, pw, ph);
+    const resDepth = depthEntry ? resampleFloatMask(depthEntry.data, depthEntry.w, depthEntry.h, pw, ph) : null;
     await applyPolishCanvasAsync(
       clone,
       bClone,
       options,
       null,
       `ai_prev_${imageId}_${aiCached.sig}_${pw}x${ph}`,
-      depthMap && depthMap.length === pw * ph ? depthMap : null
+      resDepth
     );
+    if (options.bg_mode === "depth_bokeh" && resDepth) {
+      await runWebGpuDepthBokeh(clone, resDepth, options.depth_focus ?? 0.75, options.depth_aperture ?? 0.55);
+    }
     const blob = await canvasToBlob(clone, entry.record.has_alpha ? "image/png" : "image/jpeg", 0.9);
     return URL.createObjectURL(blob);
   }
@@ -2171,14 +2388,18 @@ export async function runEdgeOpticalPreview(
   clone.width = work.width;
   clone.height = work.height;
   clone.getContext("2d")!.drawImage(work, 0, 0);
+  const resDepth = depthEntry ? resampleFloatMask(depthEntry.data, depthEntry.w, depthEntry.h, work.width, work.height) : null;
   await applyPolishCanvasAsync(
     clone,
     work,
     options,
     null,
     `opt_prev_${proxyKey}_${work.width}x${work.height}_${options.rotate_deg}_${options.flip_h}_${options.flip_v}`,
-    depthMap && depthMap.length === work.width * work.height ? depthMap : null
+    resDepth
   );
+  if (options.bg_mode === "depth_bokeh" && resDepth) {
+    await runWebGpuDepthBokeh(clone, resDepth, options.depth_focus ?? 0.75, options.depth_aperture ?? 0.55);
+  }
   const blob = await canvasToBlob(clone, entry.record.has_alpha ? "image/png" : "image/jpeg", 0.9);
   return URL.createObjectURL(blob);
 }
@@ -2217,13 +2438,18 @@ export async function runEdgeEnhance(
     options.flip_v
   );
 
-  // Client-side harmonic/diffusion scratch & dust inpainting (keeps unmasked pixels bit-identical)
+  const origPreInpaint = work;
+  // Neural LaMa cropped-ROI object eraser (falls back cleanly to harmonic diffusion)
   if (masks?.inpaintMaskDataUrl) {
-    onProgress?.(0.1, "Inpainting masked regions in browser...");
-    const inp = await inpaintCanvasBrowser(work, masks.inpaintMaskDataUrl);
+    onProgress?.(0.08, "Preparing LaMa object eraser...");
+    const inp = await runEdgeLamaInpaint(work, masks.inpaintMaskDataUrl, onProgress);
     if (inp.maskedPixels > 0) {
       work = inp.canvas;
-      notes.push(`Browser harmonic inpaint applied (${inp.maskedPixels} px)`);
+      notes.push(
+        inp.usedNeural
+          ? `Neural LaMa object eraser applied (${inp.maskedPixels} px)`
+          : `Browser harmonic inpaint applied (${inp.maskedPixels} px)`
+      );
     }
   }
 
@@ -2246,7 +2472,7 @@ export async function runEdgeEnhance(
     targetH = Math.max(1, Math.round(targetH * cap));
   }
 
-  const baseCv = await resizeCanvasLanczos(work, targetW, targetH);
+  const baseCv = await resizeCanvasLanczos(origPreInpaint, targetW, targetH);
   const bCtx = baseCv.getContext("2d")!;
 
   // Merge Auto-Tone recipe if requested
@@ -2271,7 +2497,7 @@ export async function runEdgeEnhance(
 
   let enhCv: HTMLCanvasElement;
   let subjectMask: Float32Array | null = null;
-  if (cachedBase && cachedBase.sig === baseSig && !effOpts.subject_mask_only) {
+  if (cachedBase && cachedBase.sig === baseSig && !effOpts.subject_mask_only && !masks?.inpaintMaskDataUrl) {
     enhCv = document.createElement("canvas");
     enhCv.width = cachedBase.canvas.width;
     enhCv.height = cachedBase.canvas.height;
@@ -2342,16 +2568,21 @@ export async function runEdgeEnhance(
     }
   }
 
-  let depthMap: Float32Array | null = getCachedDepthMap(imageId);
+  let depthMap: Float32Array | null = null;
   if (effOpts.bg_mode === "depth_bokeh") {
     const dKey = `${imageId}|${enhCv.width}x${enhCv.height}`;
     const cachedD = DEPTH_MAP_CACHE.get(dKey);
     if (cachedD) {
-      depthMap = cachedD;
+      depthMap = cachedD.data;
     } else {
       onProgress?.(0.79, "Estimating depth map (Depth Anything V2)...");
       depthMap = await computeEdgeDepthMap(enhCv, onProgress);
-      DEPTH_MAP_CACHE.set(dKey, depthMap);
+      DEPTH_MAP_CACHE.set(dKey, { data: depthMap, w: enhCv.width, h: enhCv.height });
+    }
+  } else {
+    const dEntry = getCachedDepthMapEntry(imageId);
+    if (dEntry) {
+      depthMap = resampleFloatMask(dEntry.data, dEntry.w, dEntry.h, enhCv.width, enhCv.height);
     }
   }
 
@@ -2565,6 +2796,13 @@ export async function runEdgeArena(
         bg_color: "#ffffff",
         vignette: 0,
         tone_curve: null,
+        tone_curve_r: null,
+        tone_curve_g: null,
+        tone_curve_b: null,
+        halation: 0,
+        bloom: 0,
+        lut3d: null,
+        lut_strength: 0,
       });
       entries.push({
         model_id: mid,

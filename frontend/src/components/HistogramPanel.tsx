@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { t, type Lang } from "../i18n";
 import type { EnhanceResult } from "../types";
 
-export type ScopeMode = "hist" | "parade" | "wave";
+export type ScopeMode = "hist" | "parade" | "wave" | "vec";
 
 interface HistogramPanelProps {
   lang: Lang;
@@ -188,7 +188,7 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
         ctx.moveTo(colW + 0.5, 0); ctx.lineTo(colW + 0.5, H);
         ctx.moveTo(colW * 2 + 0.5, 0); ctx.lineTo(colW * 2 + 0.5, H);
         ctx.stroke();
-      } else {
+      } else if (scope === "wave") {
         // Broadcast Luma Waveform
         for (let sx = 0; sx < sampleW; sx++) {
           const bx = Math.min(W - 1, Math.floor((sx / sampleW) * W));
@@ -205,6 +205,77 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
           }
         }
         ctx.putImageData(outImg, 0, 0);
+      } else {
+        // Broadcast BT.709 Color Vectorscope with Skin-Tone I-line & primary target dots
+        ctx.fillStyle = "#0b0c0f";
+        ctx.fillRect(0, 0, W, H);
+        const cx = W * 0.5;
+        const cy = H * 0.5;
+        const R = Math.min(W, H) * 0.44;
+        const vImg = ctx.getImageData(0, 0, W, H);
+        const vd = vImg.data;
+        const vGain = Math.max(10, Math.round(520 / Math.max(24, sampleH)));
+        for (let p = 0; p < data.length; p += 4) {
+          if (data[p + 3] < 200) continue;
+          const r = data[p] / 255;
+          const g = data[p + 1] / 255;
+          const b = data[p + 2] / 255;
+          const y = 0.299 * r + 0.587 * g + 0.114 * b;
+          const cb = (b - y) / 1.772; // [-0.5, 0.5]
+          const cr = (r - y) / 1.402; // [-0.5, 0.5]
+          const px = Math.round(cx + cb * 2.0 * R);
+          const py = Math.round(cy - cr * 2.0 * R);
+          if (px < 0 || px >= W || py < 0 || py >= H) continue;
+          const idx = (py * W + px) * 4;
+          vd[idx] = Math.min(255, vd[idx] + Math.round(vGain * (0.4 + r * 0.9)));
+          vd[idx + 1] = Math.min(255, vd[idx + 1] + Math.round(vGain * (0.4 + g * 0.9)));
+          vd[idx + 2] = Math.min(255, vd[idx + 2] + Math.round(vGain * (0.4 + b * 0.9)));
+          vd[idx + 3] = 255;
+        }
+        ctx.putImageData(vImg, 0, 0);
+
+        // Crisp circular graticule & 50% ring
+        ctx.strokeStyle = "rgba(255,255,255,0.16)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(255,255,255,0.08)";
+        ctx.beginPath();
+        ctx.arc(cx, cy, R * 0.5, 0, Math.PI * 2);
+        ctx.moveTo(cx - R, cy); ctx.lineTo(cx + R, cy);
+        ctx.moveTo(cx, cy - R); ctx.lineTo(cx, cy + R);
+        ctx.stroke();
+
+        // Skin-Tone I-line (123 deg in Cb/Cr plane)
+        const skinAng = (123 * Math.PI) / 180;
+        ctx.save();
+        ctx.strokeStyle = "rgba(229, 169, 60, 0.55)";
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(skinAng) * R, cy - Math.sin(skinAng) * R);
+        ctx.stroke();
+        ctx.restore();
+
+        // 75% Primary & Secondary target dots
+        const targets: { r: number; g: number; b: number; col: string }[] = [
+          { r: 1, g: 0, b: 0, col: "#ef4444" },
+          { r: 1, g: 0, b: 1, col: "#e879f9" },
+          { r: 0, g: 0, b: 1, col: "#3b82f6" },
+          { r: 0, g: 1, b: 1, col: "#06b6d4" },
+          { r: 0, g: 1, b: 0, col: "#22c55e" },
+          { r: 1, g: 1, b: 0, col: "#facc15" },
+        ];
+        for (const tg of targets) {
+          const y = 0.299 * tg.r + 0.587 * tg.g + 0.114 * tg.b;
+          const tx = cx + ((tg.b - y) / 1.772) * 1.5 * R;
+          const ty = cy - ((tg.r - y) / 1.402) * 1.5 * R;
+          ctx.fillStyle = tg.col;
+          ctx.beginPath();
+          ctx.arc(tx, ty, 2.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     };
     img.src = sourceUrl;
@@ -228,6 +299,7 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({
               { id: "hist", label: t(lang, "scopeHist") },
               { id: "parade", label: t(lang, "scopeParade") },
               { id: "wave", label: t(lang, "scopeWave") },
+              { id: "vec", label: t(lang, "scopeVec") },
             ] as const
           ).map((s) => (
             <button

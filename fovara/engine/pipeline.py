@@ -103,6 +103,13 @@ class PipelineOptions:
     split_highlight_sat: float = 0.0
     vignette: float = 0.0
     tone_curve: list[list[float]] | None = None
+    tone_curve_r: list[list[float]] | None = None
+    tone_curve_g: list[list[float]] | None = None
+    tone_curve_b: list[list[float]] | None = None
+    halation: float = 0.0
+    bloom: float = 0.0
+    lut3d: dict[str, Any] | None = None
+    lut_strength: float = 0.0
     hsl_adjust: list[float] | None = None
     color_match_profile: dict[str, Any] | None = None
     color_match_strength: float = 0.0
@@ -541,6 +548,13 @@ def run_pipeline(
         split_highlight_sat=0.0 if "split_tone" in bypass else options.split_highlight_sat,
         vignette=0.0 if "vignette" in bypass else options.vignette,
         tone_curve=None if "curve" in bypass else options.tone_curve,
+        tone_curve_r=None if "curve" in bypass else options.tone_curve_r,
+        tone_curve_g=None if "curve" in bypass else options.tone_curve_g,
+        tone_curve_b=None if "curve" in bypass else options.tone_curve_b,
+        halation=0.0 if "halation" in bypass else options.halation,
+        bloom=0.0 if "halation" in bypass else options.bloom,
+        lut3d=None if "lut3d" in bypass else options.lut3d,
+        lut_strength=0.0 if "lut3d" in bypass else options.lut_strength,
         hsl_adjust=None if "hsl" in bypass else options.hsl_adjust,
         color_match_profile=None if "color_match" in bypass else options.color_match_profile,
         color_match_strength=0.0 if "color_match" in bypass else options.color_match_strength,

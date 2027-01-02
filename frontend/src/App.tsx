@@ -23,6 +23,7 @@ import {
   Eye,
   EyeOff,
   Crosshair,
+  Plus,
 } from "lucide-react";
 import {
   api,
@@ -45,8 +46,9 @@ import { ResettableSlider } from "./components/ResettableSlider";
 import { ToneCurvePanel } from "./components/ToneCurvePanel";
 import { ViewportCanvas } from "./components/ViewportCanvas";
 import { extractPngRecipe } from "./edge/pngRecipe";
+import { evalLut3dPixel, generateCubeLutText, parseCubeLut } from "./edge/lut3d";
 import { getCachedDepthMap } from "./edge/webgpuEngine";
-import { computeCanvasLabProfile } from "./edge/webgpuOptical";
+import { buildToneCurveLut, computeCanvasLabProfile } from "./edge/webgpuOptical";
 
 const ArenaModal = lazy(() => import("./components/ArenaModal").then((m) => ({ default: m.ArenaModal })));
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
@@ -142,6 +144,8 @@ function Toggle({
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const colorMatchInputRef = useRef<HTMLInputElement>(null);
+  const lutInputRef = useRef<HTMLInputElement>(null);
+  const [showSamplesMenu, setShowSamplesMenu] = useState(false);
   const inpaintCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const protectCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -604,8 +608,9 @@ export default function App() {
     }));
   };
 
-  const handleEnhance = async () => {
+  const handleEnhance = async (overrideOpts?: Partial<PipelineOptions>) => {
     if (!activeItem) return;
+    const runOpts: PipelineOptions = overrideOpts ? { ...options, ...overrideOpts } : options;
     setErrorMsg(null);
     setLivePreviewUrl(null);
     setItems((prev) =>
@@ -620,7 +625,7 @@ export default function App() {
       try {
         const { jobId, result } = await api.runEdgeEnhance(
           activeItem.record.id,
-          options,
+          runOpts,
           (frac, msg) => {
             setActiveJob((prev) => (prev ? { ...prev, progress: frac, message: msg } : prev));
           },
@@ -637,7 +642,7 @@ export default function App() {
           )
         );
         // Refresh cached status tags in Model Manager after a model runs
-        if (options.model_id !== "none") {
+        if (runOpts.model_id !== "none") {
           refreshModels();
         }
       } catch (err) {
@@ -657,7 +662,7 @@ export default function App() {
     try {
       const { job } = await api.startEnhance({
         image_id: activeItem.record.id,
-        options,
+        options: runOpts,
         inpaint_mask_data_url: inpaintUrl,
         protect_mask_data_url: protectUrl,
       });
@@ -712,8 +717,12 @@ export default function App() {
   const previewOptsSig = JSON.stringify({
     crop: options.crop,
     curve: options.tone_curve,
+    curveR: options.tone_curve_r,
+    curveG: options.tone_curve_g,
+    curveB: options.tone_curve_b,
     hsl: options.hsl_adjust,
     cm: options.color_match_profile,
+    lut: options.lut3d ? `${options.lut3d.name}:${options.lut3d.size}` : null,
     bp: options.bypass_stages,
   });
   useEffect(() => {
@@ -791,10 +800,113 @@ export default function App() {
     options.split_highlight_hue,
     options.split_highlight_sat,
     options.vignette,
+    options.halation,
+    options.bloom,
+    options.lut_strength,
+    options.bg_mode,
+    options.depth_focus,
+    options.depth_aperture,
     options.film_grain,
     options.color_lock,
     previewOptsSig,
   ]);
+
+  const handleExportCubeLut = () => {
+    const lutM = buildToneCurveLut(options.tone_curve).lut;
+    const lutR = buildToneCurveLut(options.tone_curve_r).lut;
+    const lutG = buildToneCurveLut(options.tone_curve_g).lut;
+    const lutB = buildToneCurveLut(options.tone_curve_b).lut;
+    const tWb = Math.max(-1, Math.min(1, options.temperature ?? 0)) * 0.25;
+    const tiWb = Math.max(-1, Math.min(1, options.tint ?? 0)) * 0.2;
+    const gr = 1 + tWb + 0.5 * tiWb;
+    const gg = 1 - tiWb;
+    const gb = 1 - tWb + 0.5 * tiWb;
+    const wbNorm = Math.max(1e-4, 0.2126 * gr + 0.7152 * gg + 0.0722 * gb);
+    const wbR = gr / wbNorm, wbG = gg / wbNorm, wbB = gb / wbNorm;
+    const expGain = Math.abs(options.exposure ?? 0) > 0.005 ? Math.pow(2, options.exposure) : 1;
+    const cFactor = 1 + Math.max(-0.8, Math.min(0.8, options.contrast ?? 0)) * 0.75;
+    const shAmt = (options.shadows ?? 0) * 0.28;
+    const hiAmt = (options.highlights ?? 0) * 0.28;
+    const vibAmt = options.vibrance ?? 0;
+    const hueRgb = (deg: number): [number, number, number] => {
+      const h = (((deg % 360) + 360) % 360) / 60;
+      const x = 1 - Math.abs((h % 2) - 1);
+      if (h < 1) return [1, x, 0];
+      if (h < 2) return [x, 1, 0];
+      if (h < 3) return [0, 1, x];
+      if (h < 4) return [0, x, 1];
+      if (h < 5) return [x, 0, 1];
+      return [1, 0, x];
+    };
+    const [sr, sg, sb] = hueRgb(options.split_shadow_hue ?? 215);
+    const [hr, hg, hb] = hueRgb(options.split_highlight_hue ?? 38);
+    const shSat = options.split_shadow_sat ?? 0;
+    const hiSat = options.split_highlight_sat ?? 0;
+    const extLut = options.lut3d && options.lut_strength > 0.005 ? options.lut3d : null;
+    const extStr = options.lut_strength ?? 0;
+
+    const text = generateCubeLutText(
+      activeItem ? `Fovara - ${activeItem.record.name}` : "Fovara Grade",
+      33,
+      (r0, g0, b0) => {
+        let r = Math.max(0, Math.min(1, r0 * wbR * expGain));
+        let g = Math.max(0, Math.min(1, g0 * wbG * expGain));
+        let b = Math.max(0, Math.min(1, b0 * wbB * expGain));
+        if (Math.abs(shAmt) > 0.001 || Math.abs(hiAmt) > 0.001) {
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const dt = shAmt * Math.pow(Math.max(0, 1 - lum), 2.2) + hiAmt * Math.pow(Math.max(0, lum), 2.2);
+          r += dt; g += dt; b += dt;
+        }
+        r = Math.max(0, Math.min(1, (r - 0.5) * cFactor + 0.5));
+        g = Math.max(0, Math.min(1, (g - 0.5) * cFactor + 0.5));
+        b = Math.max(0, Math.min(1, (b - 0.5) * cFactor + 0.5));
+        if (Math.abs(vibAmt) > 0.005) {
+          const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const boost = 1 + vibAmt * (1 - (mx - mn)) * 0.8;
+          r = Math.max(0, Math.min(1, lum + (r - lum) * boost));
+          g = Math.max(0, Math.min(1, lum + (g - lum) * boost));
+          b = Math.max(0, Math.min(1, lum + (b - lum) * boost));
+        }
+        r = lutR[Math.round(lutM[Math.round(r * 255)] * 255)];
+        g = lutG[Math.round(lutM[Math.round(g * 255)] * 255)];
+        b = lutB[Math.round(lutM[Math.round(b * 255)] * 255)];
+        if (shSat > 0.005 || hiSat > 0.005) {
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          let dr = 0, dg = 0, db = 0;
+          if (shSat > 0.005) {
+            const invL = Math.max(0, Math.min(1, 1 - lum));
+            const wSh = Math.pow(invL, 1.8) * (1 - Math.pow(invL, 4)) * (0.26 * shSat);
+            dr += (sr - 0.5) * wSh; dg += (sg - 0.5) * wSh; db += (sb - 0.5) * wSh;
+          }
+          if (hiSat > 0.005) {
+            const wHi = Math.pow(lum, 1.8) * (1 - Math.pow(lum, 4)) * (0.26 * hiSat);
+            dr += (hr - 0.5) * wHi; dg += (hg - 0.5) * wHi; db += (hb - 0.5) * wHi;
+          }
+          r = Math.max(0, Math.min(1, r + dr));
+          g = Math.max(0, Math.min(1, g + dg));
+          b = Math.max(0, Math.min(1, b + db));
+        }
+        if (extLut) {
+          const [lr, lg, lb] = evalLut3dPixel(r, g, b, extLut.size, extLut.data);
+          r = r * (1 - extStr) + lr * extStr;
+          g = g * (1 - extStr) + lg * extStr;
+          b = b * (1 - extStr) + lb * extStr;
+        }
+        return [r, g, b];
+      }
+    );
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(activeItem?.record.name || "fovara_grade").replace(/\.[^.]+$/, "")}.cube`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(t(lang, "lutExportedToast"));
+  };
 
   const handleBatchAll = async () => {
     if (items.length === 0) return;
@@ -1225,6 +1337,39 @@ export default function App() {
           <button className="tool-btn" onClick={() => fileInputRef.current?.click()}>
             <FolderOpen size={14} /> {t(lang, "open")}
           </button>
+          {samples.length > 0 && (
+            <div className="samples-menu-wrap">
+              <button
+                type="button"
+                className={`tool-btn tool-btn-quiet ${showSamplesMenu ? "active" : ""}`}
+                onClick={() => setShowSamplesMenu((v) => !v)}
+                title={t(lang, "samplesTitle")}
+              >
+                <Plus size={14} /> {t(lang, "samplesBtn")}
+              </button>
+              {showSamplesMenu && (
+                <div className="samples-popover" role="menu" aria-label={t(lang, "samplesTitle")}>
+                  <div className="samples-popover-title">{t(lang, "samplesTitle")}</div>
+                  <div className="samples-popover-grid">
+                    {samples.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        className="samples-popover-item"
+                        onClick={() => {
+                          addImageRecord(s);
+                          setShowSamplesMenu(false);
+                        }}
+                      >
+                        <img src={getThumbSrc(s)} alt={s.name} />
+                        <span>{s.name.replace(/\.[^.]+$/, "").replace(/_/g, " ")}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="topbar-center">
@@ -1503,6 +1648,17 @@ export default function App() {
               });
               return r.mask_data_url;
             }}
+            hasInpaintMask={Boolean(maskTick >= 0 && exportMaskDataUrl(inpaintCanvasRef.current))}
+            onEraseMaskNow={() => {
+              void handleEnhance({ model_id: "none", scale_factor: 1 }).then(() => {
+                const cv = inpaintCanvasRef.current;
+                if (cv) {
+                  cv.getContext("2d")?.clearRect(0, 0, cv.width, cv.height);
+                  setMaskTick((tk) => tk + 1);
+                }
+                setToolMode("inspect");
+              });
+            }}
             inpaintCanvasRef={inpaintCanvasRef}
             protectCanvasRef={protectCanvasRef}
             maskTick={maskTick}
@@ -1553,7 +1709,31 @@ export default function App() {
         {/* Right Inspector Rail */}
         <aside className="inspector">
           <div className="inspector-scroll">
-            {/* Hidden Color Match reference file picker */}
+            {/* Hidden Color Match reference & 3D .cube LUT file pickers */}
+            <input
+              ref={lutInputRef}
+              type="file"
+              accept=".cube,.txt"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (!f) return;
+                void f.text().then((txt) => {
+                  try {
+                    const parsed = parseCubeLut(txt, f.name.replace(/\.[^.]+$/, ""));
+                    commitOptions((prev) => ({
+                      ...prev,
+                      lut3d: parsed,
+                      lut_strength: prev.lut_strength > 0.05 ? prev.lut_strength : 0.85,
+                    }));
+                    showToast(`${t(lang, "lutLoadedToast")}: ${parsed.name}`);
+                  } catch {
+                    showToast(t(lang, "lutInvalidToast"));
+                  }
+                });
+              }}
+            />
             <input
               ref={colorMatchInputRef}
               type="file"
@@ -1630,7 +1810,9 @@ export default function App() {
                 { id: "color_match", label: lang === "zh" ? "色彩匹配" : "Color Match", active: Boolean(options.color_match_profile) && (options.color_match_strength ?? 0) > 0.005 },
                 { id: "hsl", label: "HSL", active: Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) },
                 { id: "split_tone", label: lang === "zh" ? "分离色调" : "Split Tone", active: (options.split_shadow_sat ?? 0) > 0.005 || (options.split_highlight_sat ?? 0) > 0.005 },
-                { id: "curve", label: lang === "zh" ? "曲线" : "Curve", active: Boolean(options.tone_curve && options.tone_curve.length >= 2) },
+                { id: "curve", label: lang === "zh" ? "曲线" : "Curve", active: Boolean((options.tone_curve && options.tone_curve.length >= 2) || (options.tone_curve_r && options.tone_curve_r.length >= 2) || (options.tone_curve_g && options.tone_curve_g.length >= 2) || (options.tone_curve_b && options.tone_curve_b.length >= 2)) },
+                { id: "lut3d", label: "3D LUT", active: Boolean(options.lut3d) && (options.lut_strength ?? 0) > 0.005 },
+                { id: "halation", label: lang === "zh" ? "胶片光晕" : "Halation", active: (options.halation ?? 0) > 0.005 || (options.bloom ?? 0) > 0.005 },
                 { id: "vignette", label: lang === "zh" ? "暗角" : "Vignette", active: Math.abs(options.vignette ?? 0) > 0.005 },
               ].filter((st) => st.active);
               if (!stageList.length) return null;
@@ -1673,7 +1855,7 @@ export default function App() {
                 [
                   { id: "enhance", label: t(lang, "tabEnhance"), dot: options.dejpeg || options.face_restore || options.inpaint_auto || options.colorize },
                   { id: "optics", label: t(lang, "tabOptics"), dot: options.deblur_mode !== "off" || (options.denoise_luma ?? 0) > 0.005 || (options.denoise_chroma ?? 0) > 0.005 || (options.freq_skin_smooth ?? 0) > 0.005 || Math.abs(options.lens_distortion ?? 0) > 0.005 || Math.abs(options.perspective_v ?? 0) > 0.005 || options.bg_mode !== "keep" },
-                  { id: "color", label: t(lang, "tabColor"), dot: Math.abs(options.temperature ?? 0) > 0.005 || Math.abs(options.exposure) > 0.005 || Math.abs(options.contrast) > 0.005 || Math.abs(options.vibrance) > 0.005 || (options.relight_strength ?? 0) > 0.005 || Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) || Boolean(options.color_match_profile) },
+                  { id: "color", label: t(lang, "tabColor"), dot: Math.abs(options.temperature ?? 0) > 0.005 || Math.abs(options.exposure) > 0.005 || Math.abs(options.contrast) > 0.005 || Math.abs(options.vibrance) > 0.005 || (options.relight_strength ?? 0) > 0.005 || (options.halation ?? 0) > 0.005 || (options.bloom ?? 0) > 0.005 || Boolean(options.lut3d) || Boolean(options.hsl_adjust?.some((v) => Math.abs(v) > 0.005)) || Boolean(options.color_match_profile) },
                   { id: "export", label: t(lang, "tabExport"), dot: exportFrame !== "none" || exportFmt !== "png" },
                 ] as const
               ).map((tb) => (
@@ -2626,11 +2808,11 @@ export default function App() {
                         },
                         {
                           label: t(lang, "lookPortra"),
-                          patch: { temperature: 0.14, tint: -0.04, exposure: 0.05, contrast: -0.06, shadows: 0.18, highlights: -0.14, vibrance: 0.12, vignette: -0.12, film_grain: 0.14, split_shadow_hue: 34, split_shadow_sat: 0.12, split_highlight_hue: 42, split_highlight_sat: 0.24, tone_curve: [[0, 0.04], [0.25, 0.24], [0.75, 0.78], [1, 0.96]] as [number, number][] },
+                          patch: { temperature: 0.14, tint: -0.04, exposure: 0.05, contrast: -0.06, shadows: 0.18, highlights: -0.14, vibrance: 0.12, vignette: -0.12, film_grain: 0.14, halation: 0.08, bloom: 0.22, split_shadow_hue: 34, split_shadow_sat: 0.12, split_highlight_hue: 42, split_highlight_sat: 0.24, tone_curve: [[0, 0.04], [0.25, 0.24], [0.75, 0.78], [1, 0.96]] as [number, number][] },
                         },
                         {
                           label: t(lang, "lookKodak"),
-                          patch: { temperature: 0.08, tint: 0, contrast: 0.14, shadows: 0.08, highlights: -0.12, vibrance: 0.16, vignette: -0.22, film_grain: 0.18, split_shadow_hue: 196, split_shadow_sat: 0.36, split_highlight_hue: 36, split_highlight_sat: 0.32, tone_curve: [[0, 0.02], [0.25, 0.2], [0.5, 0.5], [0.75, 0.82], [1, 0.98]] as [number, number][] },
+                          patch: { temperature: 0.08, tint: 0, contrast: 0.14, shadows: 0.08, highlights: -0.12, vibrance: 0.16, vignette: -0.22, film_grain: 0.18, halation: 0.35, bloom: 0.16, split_shadow_hue: 196, split_shadow_sat: 0.36, split_highlight_hue: 36, split_highlight_sat: 0.32, tone_curve: [[0, 0.02], [0.25, 0.2], [0.5, 0.5], [0.75, 0.82], [1, 0.98]] as [number, number][] },
                         },
                         {
                           label: t(lang, "lookFuji"),
@@ -2785,6 +2967,26 @@ export default function App() {
                     onChange={(v) => updateOpt("vignette", v)}
                     resetTitle={t(lang, "dblClickReset")}
                   />
+                  <ResettableSlider
+                    label={t(lang, "halation")}
+                    value={options.halation ?? 0}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("halation", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
+                  <ResettableSlider
+                    label={t(lang, "bloom")}
+                    value={options.bloom ?? 0}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateOpt("bloom", v)}
+                    resetTitle={t(lang, "dblClickReset")}
+                  />
                   <div className="split-tone-box">
                     <div className="field-label" style={{ marginBottom: 2 }}>
                       <span>{t(lang, "splitToning")}</span>
@@ -2851,8 +3053,57 @@ export default function App() {
                   <ToneCurvePanel
                     lang={lang}
                     points={options.tone_curve}
+                    pointsR={options.tone_curve_r}
+                    pointsG={options.tone_curve_g}
+                    pointsB={options.tone_curve_b}
                     onChange={(pts) => updateOpt("tone_curve", pts)}
+                    onChangeChannel={(ch, pts) => {
+                      const key = ch === "r" ? "tone_curve_r" : ch === "g" ? "tone_curve_g" : ch === "b" ? "tone_curve_b" : "tone_curve";
+                      updateOpt(key, pts);
+                    }}
                   />
+                  <div className="colormatch-box" style={{ marginTop: 8, marginBottom: 8 }}>
+                    <div className="field-label" style={{ marginBottom: options.lut3d ? 4 : 0 }}>
+                      <span>{t(lang, "lut3dTitle")}</span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          style={{ fontSize: 11 }}
+                          onClick={() => lutInputRef.current?.click()}
+                        >
+                          {t(lang, "loadCubeLut")}
+                        </button>
+                        {options.lut3d && (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                            onClick={() => commitOptions((prev) => ({ ...prev, lut3d: null, lut_strength: 0 }))}
+                          >
+                            {t(lang, "colorMatchClear")}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {options.lut3d && (
+                      <>
+                        <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 4 }}>
+                          {options.lut3d.name} ({options.lut3d.size}³)
+                        </div>
+                        <ResettableSlider
+                          label={t(lang, "lutStrength")}
+                          value={options.lut_strength ?? 0}
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          formatValue={(v) => `${Math.round(v * 100)}%`}
+                          onChange={(v) => updateOpt("lut_strength", v)}
+                          resetTitle={t(lang, "dblClickReset")}
+                        />
+                      </>
+                    )}
+                  </div>
                   <HslMixerPanel
                     lang={lang}
                     values={options.hsl_adjust ?? null}
@@ -3004,6 +3255,19 @@ export default function App() {
                   </div>
                   {exportFrame !== "none" && (
                     <div className="field" style={{ marginBottom: 0 }}>
+                      {activeItem && (
+                        <div
+                          className={`frame-live-preview frame-${exportFrame}`}
+                        >
+                          <img
+                            src={livePreviewUrl || res?.result_url || getImageSrc(activeItem.record)}
+                            alt="Framed preview"
+                          />
+                          {exportCaption.trim() && (
+                            <span className="frame-live-caption">{exportCaption.trim()}</span>
+                          )}
+                        </div>
+                      )}
                       <div className="field-label"><span>{t(lang, "frameCaption")}</span></div>
                       <input
                         type="text"
@@ -3015,6 +3279,15 @@ export default function App() {
                     </div>
                   )}
                 </div>
+
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ width: "100%", justifyContent: "center" }}
+                  onClick={handleExportCubeLut}
+                >
+                  <Download size={14} /> {t(lang, "exportCubeLut")}
+                </button>
 
                 {res && (
                   <button
@@ -3098,7 +3371,7 @@ export default function App() {
               <button
                 className="primary-btn"
                 disabled={!activeItem}
-                onClick={handleEnhance}
+                onClick={() => void handleEnhance()}
               >
                 <Play size={15} /> {t(lang, "enhanceImage")}
               </button>
@@ -3181,6 +3454,17 @@ export default function App() {
               </button>
             </div>
           ))}
+          {samples.length > 0 && (
+            <button
+              type="button"
+              className="film-add-btn"
+              onClick={() => setShowSamplesMenu((v) => !v)}
+              title={t(lang, "samplesTitle")}
+              aria-label={t(lang, "samplesTitle")}
+            >
+              <Plus size={16} />
+            </button>
+          )}
         </footer>
       )}
 

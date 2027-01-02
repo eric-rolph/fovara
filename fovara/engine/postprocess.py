@@ -404,17 +404,132 @@ def eval_tone_curve_lut(points: list[list[float]] | list[tuple[float, float]] | 
     return lut
 
 
-def apply_tone_curve(rgb: np.ndarray, points: list[list[float]] | list[tuple[float, float]] | None) -> np.ndarray:
-    """Apply a monotone-cubic RGB tone curve via 256-entry interpolated LUT."""
-    lut = eval_tone_curve_lut(points)
-    if lut is None:
+def apply_tone_curve(
+    rgb: np.ndarray,
+    points: list[list[float]] | list[tuple[float, float]] | None,
+    r_points: list[list[float]] | list[tuple[float, float]] | None = None,
+    g_points: list[list[float]] | list[tuple[float, float]] | None = None,
+    b_points: list[list[float]] | list[tuple[float, float]] | None = None,
+) -> np.ndarray:
+    """Apply monotone-cubic Master + optional per-channel R/G/B tone curves via 256-entry LUTs."""
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    touched = False
+    lut_m = eval_tone_curve_lut(points)
+    if lut_m is not None:
+        s = out * 255.0
+        i0 = np.floor(s).astype(np.int32)
+        i1 = np.minimum(i0 + 1, 255)
+        f = s - i0
+        out = lut_m[i0] * (1.0 - f) + lut_m[i1] * f
+        touched = True
+    for ch, ch_pts in enumerate((r_points, g_points, b_points)):
+        lut_c = eval_tone_curve_lut(ch_pts)
+        if lut_c is not None:
+            sc = np.clip(out[..., ch], 0.0, 1.0) * 255.0
+            i0 = np.floor(sc).astype(np.int32)
+            i1 = np.minimum(i0 + 1, 255)
+            f = sc - i0
+            out[..., ch] = lut_c[i0] * (1.0 - f) + lut_c[i1] * f
+            touched = True
+    if not touched:
         return rgb
-    scaled = np.clip(rgb.astype(np.float32), 0.0, 1.0) * 255.0
-    i0 = np.floor(scaled).astype(np.int32)
-    i1 = np.minimum(i0 + 1, 255)
-    frac = scaled - i0
-    out = lut[i0] * (1.0 - frac) + lut[i1] * frac
     return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+
+
+def apply_halation_bloom(rgb: np.ndarray, halation: float = 0.0, bloom: float = 0.0) -> np.ndarray:
+    """35mm crimson-orange film base halation and soft optical highlight bloom (screen-blended)."""
+    ha = float(np.clip(halation, 0.0, 1.0))
+    bl = float(np.clip(bloom, 0.0, 1.0))
+    if ha <= 0.005 and bl <= 0.005:
+        return rgb
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    h, w = out.shape[:2]
+    lum = 0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2]
+    ex = np.power(np.clip((lum - 0.68) / 0.30, 0.0, 1.0), 1.5)[:, :, None]
+    src_hi = out * ex
+    glow = np.zeros_like(out)
+    if ha > 0.005:
+        sig_h = max(2.0, min(w, h) * 0.008)
+        h_blur = cv2.GaussianBlur(src_hi, (0, 0), sigmaX=sig_h, borderType=cv2.BORDER_REFLECT_101)
+        tint_h = np.array([1.0, 0.24, 0.06], dtype=np.float32).reshape(1, 1, 3)
+        glow += h_blur * tint_h * (ha * 0.85)
+    if bl > 0.005:
+        sig_b = max(4.0, min(w, h) * 0.016)
+        b_blur = cv2.GaussianBlur(src_hi, (0, 0), sigmaX=sig_b, borderType=cv2.BORDER_REFLECT_101)
+        tint_b = np.array([1.0, 0.98, 0.95], dtype=np.float32).reshape(1, 1, 3)
+        glow += b_blur * tint_b * (bl * 0.62)
+    glow = np.clip(glow, 0.0, 1.0)
+    screened = 1.0 - (1.0 - out) * (1.0 - glow)
+    return np.ascontiguousarray(np.clip(screened, 0.0, 1.0), dtype=np.float32)
+
+
+def parse_cube_lut(text: str, name: str = "Custom LUT") -> dict[str, Any]:
+    """Parse an Adobe/DaVinci `.cube` 3D LUT file into a serializable dict."""
+    size = 0
+    vals: list[float] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        up = line.upper()
+        if up.startswith("TITLE"):
+            name = line.split(None, 1)[1].strip().strip('"') if len(line.split(None, 1)) > 1 else name
+            continue
+        if up.startswith("LUT_3D_SIZE"):
+            size = int(line.split()[1])
+            continue
+        if up.startswith(("DOMAIN_", "LUT_1D_", "LUT_3D_INPUT_RANGE")):
+            continue
+        parts = line.split()
+        if len(parts) >= 3:
+            vals.extend([float(parts[0]), float(parts[1]), float(parts[2])])
+    if size < 2 or len(vals) != size * size * size * 3:
+        raise ValueError(f"Invalid .cube LUT: size={size}, triplets={len(vals)//3}")
+    return {"name": name, "size": size, "data": [float(np.clip(v, 0.0, 1.0)) for v in vals]}
+
+
+def apply_lut3d(rgb: np.ndarray, lut3d: dict[str, Any] | None, strength: float = 0.0) -> np.ndarray:
+    """Vectorized trilinear 3D LUT lookup in standard R-fastest `.cube` order."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if not lut3d or s <= 0.005:
+        return rgb
+    size = int(lut3d.get("size") or 0)
+    raw = lut3d.get("data")
+    if size < 2 or not raw or len(raw) != size * size * size * 3:
+        return rgb
+    table = np.asarray(raw, dtype=np.float32).reshape(size, size, size, 3)  # [b, g, r, c]
+    out = np.clip(rgb.astype(np.float32), 0.0, 1.0)
+    max_i = size - 1
+    rf = out[..., 0] * max_i
+    gf = out[..., 1] * max_i
+    bf = out[..., 2] * max_i
+    r0 = np.floor(rf).astype(np.int32)
+    g0 = np.floor(gf).astype(np.int32)
+    b0 = np.floor(bf).astype(np.int32)
+    r1 = np.minimum(r0 + 1, max_i)
+    g1 = np.minimum(g0 + 1, max_i)
+    b1 = np.minimum(b0 + 1, max_i)
+    tr = (rf - r0)[..., None]
+    tg = (gf - g0)[..., None]
+    tb = (bf - b0)[..., None]
+
+    c000 = table[b0, g0, r0]
+    c100 = table[b0, g0, r1]
+    c010 = table[b0, g1, r0]
+    c110 = table[b0, g1, r1]
+    c001 = table[b1, g0, r0]
+    c101 = table[b1, g0, r1]
+    c011 = table[b1, g1, r0]
+    c111 = table[b1, g1, r1]
+
+    c00 = c000 * (1.0 - tr) + c100 * tr
+    c10 = c010 * (1.0 - tr) + c110 * tr
+    c01 = c001 * (1.0 - tr) + c101 * tr
+    c11 = c011 * (1.0 - tr) + c111 * tr
+    c0 = c00 * (1.0 - tg) + c10 * tg
+    c1 = c01 * (1.0 - tg) + c11 * tg
+    mapped = np.clip(c0 * (1.0 - tb) + c1 * tb, 0.0, 1.0)
+    return np.ascontiguousarray(np.clip(out * (1.0 - s) + mapped * s, 0.0, 1.0), dtype=np.float32)
 
 
 def _hue_to_rgb(hue_deg: float) -> np.ndarray:
@@ -758,6 +873,13 @@ def apply_polish(
     split_highlight_sat: float = 0.0,
     vignette: float = 0.0,  # -1..1 radial studio vignette
     tone_curve: list[list[float]] | list[tuple[float, float]] | None = None,
+    tone_curve_r: list[list[float]] | list[tuple[float, float]] | None = None,
+    tone_curve_g: list[list[float]] | list[tuple[float, float]] | None = None,
+    tone_curve_b: list[list[float]] | list[tuple[float, float]] | None = None,
+    halation: float = 0.0,
+    bloom: float = 0.0,
+    lut3d: dict[str, Any] | None = None,
+    lut_strength: float = 0.0,
     hsl_adjust: list[float] | None = None,
     color_match_profile: dict[str, Any] | None = None,
     color_match_strength: float = 0.0,
@@ -872,9 +994,23 @@ def apply_polish(
         boost = 1.0 + v * (1.0 - sat) * 0.8
         out = lum + (out - lum) * boost
 
-    # Spline Tone Curve LUT
-    if tone_curve and len(tone_curve) >= 2:
-        out = apply_tone_curve(np.clip(out, 0.0, 1.0), tone_curve)
+    # 4-Channel Spline Tone Curves (Master + R/G/B)
+    if tone_curve or tone_curve_r or tone_curve_g or tone_curve_b:
+        out = apply_tone_curve(
+            np.clip(out, 0.0, 1.0),
+            tone_curve,
+            r_points=tone_curve_r,
+            g_points=tone_curve_g,
+            b_points=tone_curve_b,
+        )
+
+    # 3D .cube LUT
+    if lut3d and lut_strength > 0.005:
+        out = apply_lut3d(np.clip(out, 0.0, 1.0), lut3d, strength=lut_strength)
+
+    # 35mm Film Halation & Soft Optical Bloom
+    if halation > 0.005 or bloom > 0.005:
+        out = apply_halation_bloom(np.clip(out, 0.0, 1.0), halation=halation, bloom=bloom)
 
     # 3-Way Luminance-Masked Split Toning
     if split_shadow_sat > 0.005 or split_highlight_sat > 0.005:

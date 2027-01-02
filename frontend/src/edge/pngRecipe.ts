@@ -59,7 +59,10 @@ export async function injectPngRecipe(pngBlob: Blob, options: PipelineOptions): 
   try {
     const src = new Uint8Array(await pngBlob.arrayBuffer());
     if (!isPng(src)) return pngBlob;
-    const json = JSON.stringify(options);
+    const sanitized = options.lut3d
+      ? { ...options, lut3d: { name: options.lut3d.name, size: options.lut3d.size, data: [] } }
+      : options;
+    const json = JSON.stringify(sanitized);
     const textChunk = buildTextChunk(RECIPE_KEYWORD, json);
     // Insert right before IEND chunk
     let offset = 8;

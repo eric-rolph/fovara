@@ -54,6 +54,8 @@ interface ViewportCanvasProps {
   onAutoLevel?: () => void;
   onAutoScratchMask: () => Promise<string | null>;
   onSamClick?: (rx: number, ry: number) => Promise<{ maskCanvas: HTMLCanvasElement; iou: number } | null>;
+  onEraseMaskNow?: () => void;
+  hasInpaintMask?: boolean;
   onPickWhiteBalance?: (temperature: number, tint: number) => void;
   onPickFocusPoint?: (rx: number, ry: number) => void;
   edgeMode?: boolean;
@@ -100,6 +102,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onAutoLevel,
   onAutoScratchMask,
   onSamClick,
+  onEraseMaskNow,
+  hasInpaintMask = false,
   onPickWhiteBalance,
   onPickFocusPoint,
   edgeMode,
@@ -766,6 +770,16 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 <button className="tool-btn" onClick={clearActiveMask} title={t(lang, "tipClearMask")}>
                   <Trash2 size={14} />
                 </button>
+                {toolMode === "paint_inpaint" && hasInpaintMask && onEraseMaskNow && (
+                  <button
+                    type="button"
+                    className="tool-btn erase-now-btn"
+                    onClick={onEraseMaskNow}
+                    title={t(lang, "tipEraseNow")}
+                  >
+                    <Wand2 size={13} /> {t(lang, "eraseNow")}
+                  </button>
+                )}
               </>
             )}
 
@@ -1017,6 +1031,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                       <MoveHorizontal size={14} />
                     </div>
                   </div>
+                  <span className="pane-label">{t(lang, "before")}</span>
+                  <span className="pane-label right" style={{ color: "var(--accent)", borderColor: "rgba(229,169,60,0.4)" }}>
+                    {t(lang, "after")}
+                  </span>
                 </>
               )}
 

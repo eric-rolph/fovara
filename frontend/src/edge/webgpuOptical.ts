@@ -1019,12 +1019,119 @@ fn tonalPreGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
   tgOut[i] = aByte | (bb << 16u) | (gb << 8u) | rb;
 }
 
-fn evalCurveLut(v: f32) -> f32 {
+fn evalCurveLutAt(v: f32, base: u32) -> f32 {
   let s = clamp(v, 0.0, 1.0) * 255.0;
   let i0 = u32(floor(s));
   let i1 = min(i0 + 1u, 255u);
   let f = s - f32(i0);
-  return clamp(tgLut[i0] * (1.0 - f) + tgLut[i1] * f, 0.0, 1.0);
+  return clamp(tgLut[base + i0] * (1.0 - f) + tgLut[base + i1] * f, 0.0, 1.0);
+}
+
+// 7. 35mm Film Halation & Soft Optical Highlight Bloom
+struct HalationUniform {
+  w: u32,
+  h: u32,
+  halation: f32,
+  bloom: f32,
+}
+
+@group(0) @binding(0) var<uniform> hbU: HalationUniform;
+@group(0) @binding(1) var<storage, read> hbIn: array<u32>;
+@group(0) @binding(2) var<storage, read_write> hbOut: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn filmHalationBloom(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = i32(hbU.w);
+  let h = i32(hbU.h);
+  let x = i32(gid.x);
+  let y = i32(gid.y);
+  if (x >= w || y >= h) { return; }
+  let i = y * w + x;
+  let px0 = hbIn[i];
+  let aByte = px0 & 0xff000000u;
+  if (aByte == 0u) { hbOut[i] = px0; return; }
+  let c0 = unpackRgb(px0);
+  let shortS = f32(min(w, h));
+  let radH = max(2.0, shortS * 0.012);
+  let radB = max(4.0, shortS * 0.022);
+  var accH = vec3<f32>(0.0);
+  var accB = vec3<f32>(0.0);
+  let goldenAngle = 2.39996323;
+  for (var k = 0u; k < 24u; k++) {
+    let frac = sqrt((f32(k) + 0.5) / 24.0);
+    let ang = f32(k) * goldenAngle;
+    let dx = cos(ang);
+    let dy = sin(ang);
+    if (hbU.halation > 0.005) {
+      let sx = clamp(i32(round(f32(x) + dx * frac * radH)), 0, w - 1);
+      let sy = clamp(i32(round(f32(y) + dy * frac * radH)), 0, h - 1);
+      let sc = unpackRgb(hbIn[sy * w + sx]);
+      let lum = 0.2126 * sc.x + 0.7152 * sc.y + 0.0722 * sc.z;
+      let ex = pow(clamp((lum - 0.68) / 0.30, 0.0, 1.0), 1.5);
+      accH += sc * ex;
+    }
+    if (hbU.bloom > 0.005) {
+      let sx = clamp(i32(round(f32(x) + dx * frac * radB)), 0, w - 1);
+      let sy = clamp(i32(round(f32(y) + dy * frac * radB)), 0, h - 1);
+      let sc = unpackRgb(hbIn[sy * w + sx]);
+      let lum = 0.2126 * sc.x + 0.7152 * sc.y + 0.0722 * sc.z;
+      let ex = pow(clamp((lum - 0.68) / 0.30, 0.0, 1.0), 1.5);
+      accB += sc * ex;
+    }
+  }
+  let glowH = (accH / 24.0) * vec3<f32>(1.0, 0.24, 0.06) * (hbU.halation * 0.95);
+  let glowB = (accB / 24.0) * vec3<f32>(1.0, 0.98, 0.95) * (hbU.bloom * 0.68);
+  let glow = clamp(glowH + glowB, vec3<f32>(0.0), vec3<f32>(1.0));
+  let screened = vec3<f32>(1.0) - (vec3<f32>(1.0) - c0) * (vec3<f32>(1.0) - glow);
+  hbOut[i] = packRgba(screened, aByte);
+}
+
+// 8. Trilinear 3D .cube LUT Engine (R-fastest ordering)
+struct LutUniform {
+  w: u32,
+  h: u32,
+  lutSize: u32,
+  strength: f32,
+}
+
+@group(0) @binding(0) var<uniform> ltU: LutUniform;
+@group(0) @binding(1) var<storage, read> ltIn: array<u32>;
+@group(0) @binding(2) var<storage, read> ltData: array<f32>;
+@group(0) @binding(3) var<storage, read_write> ltOut: array<u32>;
+
+fn sampleLutCorner(ri: u32, gi: u32, bi: u32, sz: u32) -> vec3<f32> {
+  let idx = (bi * sz * sz + gi * sz + ri) * 3u;
+  return vec3<f32>(ltData[idx], ltData[idx + 1u], ltData[idx + 2u]);
+}
+
+@compute @workgroup_size(16, 16)
+fn applyLut3d(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= ltU.w || gid.y >= ltU.h) { return; }
+  let i = gid.y * ltU.w + gid.x;
+  let px = ltIn[i];
+  let aByte = px & 0xff000000u;
+  if (aByte == 0u) { ltOut[i] = px; return; }
+  let c = unpackRgb(px);
+  let sz = ltU.lutSize;
+  let maxF = f32(sz - 1u);
+  let rf = clamp(c.x, 0.0, 1.0) * maxF;
+  let gf = clamp(c.y, 0.0, 1.0) * maxF;
+  let bf = clamp(c.z, 0.0, 1.0) * maxF;
+  let r0 = u32(floor(rf));
+  let g0 = u32(floor(gf));
+  let b0 = u32(floor(bf));
+  let r1 = min(sz - 1u, r0 + 1u);
+  let g1 = min(sz - 1u, g0 + 1u);
+  let b1 = min(sz - 1u, b0 + 1u);
+  let tr = rf - f32(r0);
+  let tg = gf - f32(g0);
+  let tb = bf - f32(b0);
+  let c00 = mix(sampleLutCorner(r0, g0, b0, sz), sampleLutCorner(r1, g0, b0, sz), tr);
+  let c10 = mix(sampleLutCorner(r0, g1, b0, sz), sampleLutCorner(r1, g1, b0, sz), tr);
+  let c01 = mix(sampleLutCorner(r0, g0, b1, sz), sampleLutCorner(r1, g0, b1, sz), tr);
+  let c11 = mix(sampleLutCorner(r0, g1, b1, sz), sampleLutCorner(r1, g1, b1, sz), tr);
+  let mapped = mix(mix(c00, c10, tg), mix(c01, c11, tg), tb);
+  ltOut[i] = packRgba(mix(c, mapped, clamp(ltU.strength, 0.0, 1.0)), aByte);
 }
 
 @compute @workgroup_size(16, 16)
@@ -1057,9 +1164,9 @@ fn tonalPostGrade(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   if (tgU.useCurve > 0.5) {
-    r = evalCurveLut(r);
-    g = evalCurveLut(g);
-    b = evalCurveLut(b);
+    r = evalCurveLutAt(evalCurveLutAt(r, 0u), 256u);
+    g = evalCurveLutAt(evalCurveLutAt(g, 0u), 512u);
+    b = evalCurveLutAt(evalCurveLutAt(b, 0u), 768u);
   }
 
   if (tgU.splitShSat > 0.005 || tgU.splitHiSat > 0.005) {
@@ -1294,6 +1401,8 @@ async function ensureDevice(): Promise<{ device: GpuDeviceLike; pipes: Record<st
       "studioRelight",
       "depthBokeh",
       "lensWarp",
+      "filmHalationBloom",
+      "applyLut3d",
     ]) {
       pipes[entry] = device.createComputePipeline({
         layout: "auto",
@@ -1355,7 +1464,20 @@ export async function runWebGpuFullGradeAndSharpen(
   const hasRelight = !bypass.has("relight") && (opts.relight_strength ?? 0) > 0.005;
   const hasColorMatch = !bypass.has("color_match") && Boolean(opts.color_match_profile) && (opts.color_match_strength ?? 0) > 0.005;
   const hasHsl = !bypass.has("hsl") && Boolean(opts.hsl_adjust && opts.hsl_adjust.length >= 24 && opts.hsl_adjust.some((v) => Math.abs(v) > 0.005));
-  const curveInfo = bypass.has("curve") ? { lut: new Float32Array(256), isIdentity: true } : buildToneCurveLut(opts.tone_curve);
+  const curveInfo = bypass.has("curve")
+    ? { lut: new Float32Array(256), isIdentity: true }
+    : buildToneCurveLut(opts.tone_curve);
+  const curveR = bypass.has("curve") ? { lut: new Float32Array(256), isIdentity: true } : buildToneCurveLut(opts.tone_curve_r);
+  const curveG = bypass.has("curve") ? { lut: new Float32Array(256), isIdentity: true } : buildToneCurveLut(opts.tone_curve_g);
+  const curveB = bypass.has("curve") ? { lut: new Float32Array(256), isIdentity: true } : buildToneCurveLut(opts.tone_curve_b);
+  const anyCurveActive = !curveInfo.isIdentity || !curveR.isIdentity || !curveG.isIdentity || !curveB.isIdentity;
+  const effHalation = bypass.has("halation") ? 0 : Math.max(0, Math.min(1, opts.halation ?? 0));
+  const effBloom = bypass.has("halation") ? 0 : Math.max(0, Math.min(1, opts.bloom ?? 0));
+  const hasHalationBloom = effHalation > 0.005 || effBloom > 0.005;
+  const hasLut3d =
+    !bypass.has("lut3d") &&
+    Boolean(opts.lut3d && opts.lut3d.size >= 2 && opts.lut3d.data.length === opts.lut3d.size ** 3 * 3) &&
+    (opts.lut_strength ?? 0) > 0.005;
   const effSplitShSat = bypass.has("split_tone") ? 0 : (opts.split_shadow_sat ?? 0);
   const effSplitHiSat = bypass.has("split_tone") ? 0 : (opts.split_highlight_sat ?? 0);
   const effVignette = bypass.has("vignette") ? 0 : (opts.vignette ?? 0);
@@ -1365,7 +1487,7 @@ export async function runWebGpuFullGradeAndSharpen(
     Math.abs(effVignette) > 0.005 ||
     effSplitShSat > 0.005 ||
     effSplitHiSat > 0.005 ||
-    !curveInfo.isIdentity;
+    anyCurveActive;
 
   const toDestroy: GpuBufferLike[] = [];
   const mkParams = (rad: number, p0 = 0, p1 = 0, p2 = 0, p3 = 0) => {
@@ -1458,7 +1580,7 @@ export async function runWebGpuFullGradeAndSharpen(
       fv[16] = Math.max(-1, Math.min(1, opts.vibrance ?? 0));
       fv[17] = Math.max(0, Math.min(1, opts.film_grain ?? 0)) * 0.04;
       fv[18] = Math.max(-1, Math.min(1, effVignette));
-      fv[19] = curveInfo.isIdentity ? 0 : 1;
+      fv[19] = anyCurveActive ? 1 : 0;
       fv[20] = opts.split_shadow_hue ?? 215;
       fv[21] = Math.max(0, Math.min(1, effSplitShSat));
       fv[22] = opts.split_highlight_hue ?? 38;
@@ -1664,10 +1786,47 @@ export async function runWebGpuFullGradeAndSharpen(
     }
 
     if (hasPostGrade && gUni) {
-      const postOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC);
-      const lutBuf = mkDataBuf(curveInfo.lut);
+      const postOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const packedLut = new Float32Array(1024);
+      const fillIdentity = (off: number) => {
+        for (let k = 0; k < 256; k++) packedLut[off + k] = k / 255;
+      };
+      if (curveInfo.isIdentity) fillIdentity(0); else packedLut.set(curveInfo.lut, 0);
+      if (curveR.isIdentity) fillIdentity(256); else packedLut.set(curveR.lut, 256);
+      if (curveG.isIdentity) fillIdentity(512); else packedLut.set(curveG.lut, 512);
+      if (curveB.isIdentity) fillIdentity(768); else packedLut.set(curveB.lut, 768);
+      const lutBuf = mkDataBuf(packedLut);
       dispatch("tonalPostGrade", [gUni, curBuf, postOut, lutBuf]);
       curBuf = postOut;
+    }
+
+    if (hasLut3d && opts.lut3d) {
+      const ltOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const ltData = mkDataBuf(new Float32Array(opts.lut3d.data));
+      const ab = new ArrayBuffer(16);
+      new Uint32Array(ab)[0] = w;
+      new Uint32Array(ab)[1] = h;
+      new Uint32Array(ab)[2] = opts.lut3d.size;
+      new Float32Array(ab)[3] = Math.max(0, Math.min(1, opts.lut_strength ?? 0));
+      const ltU = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(ltU, 0, new Uint8Array(ab));
+      toDestroy.push(ltU);
+      dispatch("applyLut3d", [ltU, curBuf, ltData, ltOut]);
+      curBuf = ltOut;
+    }
+
+    if (hasHalationBloom) {
+      const hbOut = mkStorage(USAGE_STORAGE | USAGE_COPY_SRC | USAGE_COPY_DST);
+      const ab = new ArrayBuffer(16);
+      new Uint32Array(ab)[0] = w;
+      new Uint32Array(ab)[1] = h;
+      new Float32Array(ab)[2] = effHalation;
+      new Float32Array(ab)[3] = effBloom;
+      const hbU = device.createBuffer({ size: 16, usage: USAGE_UNIFORM | USAGE_COPY_DST });
+      device.queue.writeBuffer(hbU, 0, new Uint8Array(ab));
+      toDestroy.push(hbU);
+      dispatch("filmHalationBloom", [hbU, curBuf, hbOut]);
+      curBuf = hbOut;
     }
 
     const readback = device.createBuffer({ size: fBytes, usage: USAGE_MAP_READ | USAGE_COPY_DST });

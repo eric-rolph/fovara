@@ -86,7 +86,7 @@ export async function inpaintCanvasBrowser(
   const mask = new Uint8Array(w * h);
   let maskedPixels = 0;
   for (let i = 0; i < w * h; i++) {
-    if (mRgba[i * 4] > 100 || mRgba[i * 4 + 3] > 100) {
+    if (mRgba[i * 4] > 100 && mRgba[i * 4 + 3] > 100) {
       mask[i] = 1;
       maskedPixels++;
     }
@@ -212,7 +212,7 @@ export async function applyProtectMaskBrowser(
   let touched = false;
   for (let i = 0; i < w * h; i++) {
     const i4 = i * 4;
-    const m = Math.max(mData[i4], mData[i4 + 3]) / 255;
+    const m = (mData[i4] / 255) * (mData[i4 + 3] / 255);
     if (m <= 0.01) continue;
     touched = true;
     const inv = 1 - m;
