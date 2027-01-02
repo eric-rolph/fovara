@@ -207,13 +207,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     ),
     "text": ModelSpec(
         id="text",
-        name="Text & UI 2x",
+        name="Monochrome Document & Text 2x",
         category="text",
         backend="spandrel",
         scale=2,
         arch="RealPLKSR",
-        description="Purpose-built 2x upscaler for screenshots, typography, PDFs, and scanned documents.",
-        best_for="Screenshots, UI mockups, slides, scanned text",
+        description="Purpose-built 2x upscaler for B&W scanned documents, PDFs, and monochrome book text (for colorful UI screenshots use Optical 1x/2x).",
+        best_for="B&W scans, PDFs, monochrome documents",
         license="CC-BY-SA-4.0",
         files=(
             ModelFile(

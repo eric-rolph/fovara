@@ -426,11 +426,23 @@ def test_12mp_optical_sharpen_production_latency():
 def test_autopilot_resolves_distinct_models_per_archetype():
     from fovara.engine.pipeline import resolve_auto_options
 
-    # 1. Text/UI screenshot -> text (2x)
+    # 1. Colorful Text/UI screenshot -> Zero-Halo Optical (never monochrome "text", no inpaint/deblur)
     ui = load_image(SAMPLES_DIR / "soft_ui_screenshot.jpg").rgb
     r_ui, m_ui = resolve_auto_options(ui, PipelineOptions(model_id="auto"))
     assert m_ui["auto_used"] is True
-    assert r_ui.model_id in ("text", "web_photo", "general", "balanced_2x")
+    assert r_ui.model_id == "none"
+    assert r_ui.inpaint_auto is False
+    assert r_ui.deblur_mode == "off"
+
+    # 1b. Pure B&W document scan -> detected as grayscale text_ui, no auto-inpaint
+    gray_doc = np.full((600, 800, 3), 0.96, dtype=np.float32)
+    for y in range(60, 540, 44):
+        cv2.putText(gray_doc, "Monochrome scanned report paragraph line", (40, y), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0.08, 0.08, 0.08), 2, cv2.LINE_AA)
+    d_gray = analyze_image(gray_doc)
+    assert d_gray.is_grayscale is True
+    assert d_gray.content_type == "text_ui"
+    assert d_gray.recommended_pipeline["model_id"] in ("text", "none")
+    assert d_gray.recommended_pipeline["inpaint_auto"] is False
 
     # 2. Painterly studio illustration sample routes cleanly via Autopilot; flat-cel fixture must route to art/general (4x)
     cel_sample = load_image(SAMPLES_DIR / "cel_illustration.png").rgb
@@ -466,6 +478,90 @@ def test_autopilot_resolves_distinct_models_per_archetype():
     r_man, m_man = resolve_auto_options(hires, PipelineOptions(model_id="general", scale_factor=2.0))
     assert m_man["auto_used"] is False
     assert r_man.model_id == "general" and r_man.scale_factor == 2.0
+
+
+def test_ui_screenshot_preserves_button_color_and_legible_text():
+    from PIL import ImageDraw, ImageFont
+    from fovara.engine.postprocess import apply_color_lock
+
+    W, H = 1200, 760
+    img = Image.new("RGB", (W, H), (248, 250, 252))
+    d = ImageDraw.Draw(img)
+    try:
+        f_lg = ImageFont.truetype("segoeui.ttf", 26)
+        f_md = ImageFont.truetype("segoeui.ttf", 18)
+        f_sm = ImageFont.truetype("segoeui.ttf", 15)
+    except Exception:
+        f_lg = f_md = f_sm = ImageFont.load_default()
+
+    d.rectangle([0, 0, W, 64], fill=(15, 23, 42))
+    d.text((28, 18), "Fovara Settings & Billing Overview", fill=(248, 250, 252), font=f_lg)
+    # Small colored buttons (< 2% total area)
+    d.rounded_rectangle([840, 16, 938, 48], radius=6, fill=(37, 99, 235))
+    d.text((855, 21), "Save", fill=(255, 255, 255), font=f_md)
+    d.rounded_rectangle([952, 16, 1050, 48], radius=6, fill=(22, 163, 74))
+    d.text((970, 21), "Publish", fill=(255, 255, 255), font=f_md)
+    d.rounded_rectangle([1064, 16, 1162, 48], radius=6, fill=(220, 38, 38))
+    d.text((1084, 21), "Delete", fill=(255, 255, 255), font=f_md)
+
+    y = 100
+    for line in [
+        "Account Workspace: Production Media Pipeline (Active)",
+        "Export Format: PNG-16 lossless with sRGB color profile preservation.",
+        "Small numbers & details: 1,284.50 USD | Ref #8841-B | v3.4.2-stable",
+    ]:
+        d.text((40, y), line, fill=(30, 41, 59), font=f_md)
+        y += 40
+        d.text((40, y), "Secondary note: verify button colors and small labels remain crisp and legible.", fill=(71, 85, 105), font=f_sm)
+        y += 46
+
+    for idx, (lbl, col) in enumerate([("LIVE", (16, 185, 129)), ("WARN", (245, 158, 11)), ("ERR", (239, 68, 68)), ("BETA", (139, 92, 246))]):
+        x0 = 40 + idx * 110
+        d.rounded_rectangle([x0, 390, x0 + 84, 420], radius=12, fill=col)
+        d.text((x0 + 18, 396), lbl, fill=(255, 255, 255), font=f_sm)
+
+    gt = np.asarray(img, dtype=np.float32) / 255.0
+    small = cv2.resize(gt, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(
+        ".jpg",
+        cv2.cvtColor((small * 255).astype(np.uint8), cv2.COLOR_RGB2BGR),
+        [int(cv2.IMWRITE_JPEG_QUALITY), 84],
+    )
+    assert ok
+    small_jpg = cv2.cvtColor(cv2.imdecode(buf, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+
+    diag = analyze_image(small_jpg)
+    rec = diag.recommended_pipeline
+    assert diag.is_grayscale is False
+    assert diag.content_type == "text_ui"
+    assert rec["model_id"] != "text"
+    assert rec["inpaint_auto"] is False
+    assert rec["deblur_mode"] == "off"
+
+    res = run_pipeline(small_jpg, PipelineOptions.from_dict(rec))
+    out = cv2.resize(res.rgb, (W, H), interpolation=cv2.INTER_AREA) if res.rgb.shape[:2] != (H, W) else res.rgb
+
+    sat_gt = gt.max(axis=2) - gt.min(axis=2)
+    btn_mask = sat_gt > 0.25
+    in_sat = float(sat_gt[btn_mask].mean())
+    sat_out = out.max(axis=2) - out.min(axis=2)
+    btn_chroma_pct = 100.0 * float(sat_out[btn_mask].mean()) / in_sat
+    btn_psnr = _psnr(out[btn_mask], gt[btn_mask])
+    text_psnr = _psnr(out[90:380], gt[90:380])
+    print(f"[BENCH] UI apply_rec: model={rec['model_id']} scale={rec['scale_factor']}x btn_chroma={btn_chroma_pct:.1f}% btn_PSNR={btn_psnr:.2f} dB text_PSNR={text_psnr:.2f} dB")
+    assert btn_chroma_pct >= 88.0, f"Button chroma dropped to {btn_chroma_pct:.1f}%"
+    assert btn_psnr >= 20.5, f"Button PSNR too low: {btn_psnr:.2f} dB"
+    assert text_psnr >= 24.5, f"Text PSNR too low: {text_psnr:.2f} dB"
+
+    # Per-pixel color_lock unit test: restore a 1% area colored button whose color was stripped in enhanced
+    ref = np.full((200, 200, 3), 0.96, dtype=np.float32)
+    ref[20:40, 20:40, :] = (0.86, 0.14, 0.16)  # 400 / 40,000 = 1% area vivid red button
+    stripped = ref.copy()
+    stripped[20:40, 20:40, :] = 0.36  # button turned grayscale
+    restored = apply_color_lock(stripped, ref, strength=0.9)
+    ref_btn_sat = float((ref[20:40, 20:40].max(axis=2) - ref[20:40, 20:40].min(axis=2)).mean())
+    res_btn_sat = float((restored[20:40, 20:40].max(axis=2) - restored[20:40, 20:40].min(axis=2)).mean())
+    assert res_btn_sat >= 0.85 * ref_btn_sat, f"Per-pixel color_lock failed to restore 1% button: {res_btn_sat:.3f} vs {ref_btn_sat:.3f}"
 
 
 def test_tonal_recovery_shadows_highlights_vibrance():

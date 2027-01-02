@@ -96,7 +96,9 @@ def _estimate_scratch_score(gray: np.ndarray) -> float:
 def _detect_grayscale(rgb: np.ndarray) -> bool:
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     max_chroma = np.maximum(np.maximum(np.abs(r - g), np.abs(g - b)), np.abs(r - b))
-    return bool(float(np.percentile(max_chroma, 98)) < 0.035)
+    mild_ratio = float(np.mean(max_chroma > 0.04))
+    vivid_ratio = float(np.mean(max_chroma > 0.14))
+    return bool(mild_ratio < 0.015 and vivid_ratio < 0.0008)
 
 
 def _classify_content(
@@ -128,13 +130,13 @@ def _classify_content(
     # Check if light/dark UI background dominates
     bg_dominant = float(np.mean(gray > 0.90)) > 0.45 or float(np.mean(gray < 0.12)) > 0.45
 
-    if is_gray and scratch_score > 14.0:
-        reasons.append("Monochrome scan with visible dust/scratch spikes detected")
-        return "scanned_vintage", reasons
-
     if is_gray and bg_dominant and flat_ratio > 0.65 and hard_edge_ratio > 0.015:
         reasons.append("High-contrast monochrome document or text scan detected")
         return "text_ui", reasons
+
+    if is_gray and scratch_score > 14.0:
+        reasons.append("Monochrome scan with visible dust/scratch spikes detected")
+        return "scanned_vintage", reasons
 
     if bg_dominant and flat_ratio > 0.62 and unique_ratio < 0.14 and hard_edge_ratio > 0.012:
         reasons.append("Flat UI background with crisp typography edges detected")
@@ -201,8 +203,15 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         return fallback
 
     if content_type == "text_ui":
-        rec_model = pick(["text", "balanced_2x", "general"])
-        rec_scale = 2
+        if not is_gray:
+            rec_model = "none"
+            rec_scale = 1 if (max(h, w) >= 960 and blockiness < 20.0) else 2
+        elif max(h, w) >= 1400 and blockiness < 20.0:
+            rec_model = "none"
+            rec_scale = 1
+        else:
+            rec_model = pick(["text", "none"])
+            rec_scale = 2
     elif content_type == "art_anime":
         rec_model = pick(["art", "general"])
         rec_scale = 4 if max(h, w) < 1600 else 1
@@ -226,32 +235,44 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
 
     # High-res photo routing: prefer optical 1x zero-halo sharpening (or NAFNet on confident motion blur)
     use_optical_1x = rec_model == "none" and rec_scale == 1
-    dejpeg = (not use_optical_1x) and blockiness >= 14.0 and is_model_installed("dejpeg")
+    is_color_ui = content_type == "text_ui" and not is_gray
+    dejpeg = (
+        ((not use_optical_1x) and blockiness >= 35.0 and is_model_installed("dejpeg"))
+        if content_type == "text_ui"
+        else ((not use_optical_1x) and blockiness >= 14.0 and is_model_installed("dejpeg"))
+    )
     denoise_strength = float(np.clip((noise_sigma - 3.5) / 14.0, 0.0, 0.85)) if rec_model == "general" else 0.0
     scunet_denoise = noise_sigma >= 8.5 and rec_model != "general" and is_model_installed("denoise")
     face_restore = len(faces) > 0 and content_type in ("photo", "web_photo", "scanned_vintage") and is_model_installed("face_restore")
-    inpaint_auto = scratch_score >= 16.0 and is_model_installed("inpaint_lama")
+    inpaint_auto = content_type == "scanned_vintage" and scratch_score >= 16.0 and is_model_installed("inpaint_lama")
     colorize = is_gray and content_type == "scanned_vintage" and is_model_installed("colorize")
 
     rec_ai_deblur = False
     rec_deblur_mode = "off"
     rec_deblur_radius = 1.4
     rec_deblur_angle = 0.0
-    if blur_profile["blur_type"] == "motion":
-        if use_optical_1x and float(blur_profile.get("confidence", 0.0)) >= 0.72 and is_model_installed("nafnet_deblur"):
-            rec_deblur_mode = "ai"
-            rec_ai_deblur = True
-        else:
-            rec_deblur_mode = "motion"
-            rec_deblur_radius = float(blur_profile["motion_length_px"])
-            rec_deblur_angle = float(blur_profile["motion_angle_deg"])
-    elif blur_profile["blur_type"] == "defocus":
-        rec_deblur_mode = "defocus"
-        rec_deblur_radius = float(blur_profile["defocus_radius"])
-    elif use_optical_1x:
-        rec_deblur_mode = "auto"
+    allow_auto_deblur = content_type not in ("text_ui", "art_anime") and sharpness < 55.0
+    if allow_auto_deblur:
+        if blur_profile["blur_type"] == "motion":
+            if use_optical_1x and float(blur_profile.get("confidence", 0.0)) >= 0.72 and is_model_installed("nafnet_deblur"):
+                rec_deblur_mode = "ai"
+                rec_ai_deblur = True
+            else:
+                rec_deblur_mode = "motion"
+                rec_deblur_radius = float(blur_profile["motion_length_px"])
+                rec_deblur_angle = float(blur_profile["motion_angle_deg"])
+        elif blur_profile["blur_type"] == "defocus":
+            rec_deblur_mode = "defocus"
+            rec_deblur_radius = float(blur_profile["defocus_radius"])
+        elif use_optical_1x:
+            rec_deblur_mode = "auto"
 
-    if use_optical_1x:
+    if is_color_ui:
+        reasons.insert(
+            0,
+            "Colorful UI / typography detected — Zero-Halo Optical sharpening preserves exact button colors and small words without AI hallucination",
+        )
+    elif use_optical_1x:
         reasons.insert(0, "High-resolution clean image — Optical Sharpen 1x preserves native detail with zero AI hallucination")
     if len(faces) > 0:
         reasons.append(f"Detected {len(faces)} face{'s' if len(faces) != 1 else ''} — face restoration recommended")
@@ -265,12 +286,25 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         reasons.append("Optional B&W colorization available")
     if rec_ai_deblur:
         reasons.append("Strong motion blur detected — NAFNet blind deblur recommended")
-    elif blur_profile["blur_type"] == "motion":
+    elif allow_auto_deblur and blur_profile["blur_type"] == "motion":
         reasons.append(
             f"Directional motion blur detected ({blur_profile['motion_angle_deg']:+.0f} deg, ~{blur_profile['motion_length_px']:.0f} px)"
         )
-    elif blur_profile["blur_type"] == "defocus":
+    elif allow_auto_deblur and blur_profile["blur_type"] == "defocus":
         reasons.append(f"Lens defocus softness detected (est. r={blur_profile['defocus_radius']:.1f})")
+
+    if is_color_ui:
+        rec_color_lock = 0.0 if rec_scale == 1 else 0.85
+        rec_sharpen = 0.32 if rec_scale == 1 else 0.38
+        rec_micro = 0.12 if rec_scale == 1 else 0.14
+        rec_clarity = 0.0
+        rec_halo = 0.94
+    else:
+        rec_color_lock = 0.0 if use_optical_1x else (0.45 if not is_gray and content_type in ("photo", "web_photo") else 0.0)
+        rec_sharpen = 0.45 if use_optical_1x else (0.18 if sharpness < 35.0 else 0.08)
+        rec_micro = 0.30 if use_optical_1x else 0.0
+        rec_clarity = 0.15 if use_optical_1x else 0.0
+        rec_halo = 0.94 if content_type == "text_ui" else (0.92 if use_optical_1x else 0.88)
 
     rec = {
         "model_id": rec_model,
@@ -284,16 +318,16 @@ def analyze_image(rgb: np.ndarray, has_alpha: bool = False) -> ImageDiagnostics:
         "scratch_sensitivity": 0.55,
         "colorize": colorize,
         "colorize_vibrance": 1.0,
-        "color_lock": 0.0 if use_optical_1x else (0.45 if not is_gray and content_type in ("photo", "web_photo") else 0.0),
+        "color_lock": rec_color_lock,
         "deblur_mode": rec_deblur_mode,
         "deblur_radius": rec_deblur_radius,
         "deblur_angle": rec_deblur_angle,
         "ai_deblur": rec_ai_deblur,
-        "sharpen_amount": 0.45 if use_optical_1x else (0.18 if sharpness < 35.0 else 0.08),
-        "micro_detail": 0.30 if use_optical_1x else 0.0,
-        "clarity": 0.15 if use_optical_1x else 0.0,
+        "sharpen_amount": rec_sharpen,
+        "micro_detail": rec_micro,
+        "clarity": rec_clarity,
         "edge_masking": 0.015,
-        "halo_guard": 0.92 if use_optical_1x else 0.88,
+        "halo_guard": rec_halo,
         "luminance_only": True,
     }
 

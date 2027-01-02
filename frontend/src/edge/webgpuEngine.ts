@@ -380,12 +380,12 @@ export const EDGE_MODELS: EdgeModelSpec[] = [
   },
   {
     id: "text",
-    name: "Text & UI 2x",
+    name: "Monochrome Document & Text 2x",
     category: "text",
     scale: 2,
     arch: "RealPLKSR (ONNX)",
-    description: "Sharpens screenshots, UI text, and scanned documents via Cloudflare streaming CORS proxy.",
-    best_for: "Screenshots, slides, typography",
+    description: "Purpose-built 2x upscaler for B&W scanned documents, PDFs, and monochrome book text (for colorful UI screenshots use Optical 1x/2x).",
+    best_for: "B&W scans, PDFs, monochrome documents",
     license: "CC-BY-SA-4.0",
     url: "/api/edge-model/text",
     approxBytes: 29_722_757,
@@ -540,8 +540,20 @@ const BUILTIN_EDGE_PRESETS: Preset[] = [
   {
     name: "Crisp Text & UI 2x",
     builtin: true,
-    description: "Purpose-built 2x sharpening for screenshots and UI mockups.",
-    options: { model_id: "text", scale_factor: 2, dejpeg: false, color_lock: 0.6, sharpen_amount: 0.12 },
+    description: "Zero-halo optical 2x sharpening with per-pixel chroma lock so UI button colors and small words stay exact.",
+    options: {
+      model_id: "none",
+      scale_factor: 2,
+      dejpeg: false,
+      deblur_mode: "off",
+      color_lock: 0.85,
+      sharpen_amount: 0.38,
+      micro_detail: 0.14,
+      clarity: 0,
+      edge_masking: 0.015,
+      halo_guard: 0.94,
+      luminance_only: true,
+    },
   },
   {
     name: "Subtle Photo 2x",
@@ -865,16 +877,22 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
   const rgba = ctx.getImageData(0, 0, pw, ph).data;
 
   const gray = new Float32Array(pw * ph);
-  let chromaHigh = 0;
+  let chromaMild = 0;
+  let chromaVivid = 0;
+  let opaqueTotal = 0;
   for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
     const r = rgba[i] / 255;
     const g = rgba[i + 1] / 255;
     const b = rgba[i + 2] / 255;
     gray[p] = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (rgba[i + 3] < 200) continue;
+    opaqueTotal++;
     const ch = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
-    if (ch > 0.035) chromaHigh++;
+    if (ch > 0.04) chromaMild++;
+    if (ch > 0.14) chromaVivid++;
   }
-  const isGrayscale = chromaHigh / Math.max(1, pw * ph) < 0.02;
+  const denom = Math.max(1, opaqueTotal);
+  const isGrayscale = chromaMild / denom < 0.015 && chromaVivid / denom < 0.0008;
 
   // 8x8 JPEG blockiness measured strictly across opaque pixel pairs on both X and Y axes
   let bSum = 0, bCnt = 0, iSum = 0, iCnt = 0;
@@ -1049,15 +1067,30 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
   let recModel = "general";
   let recScale = maxSideScale(w, h);
   let useOptical1x = false;
+  const isColorUi = contentType === "text_ui" && !isGrayscale;
 
-  if (Math.max(w, h) >= 1600 && blockiness < 20) {
+  if (contentType === "text_ui") {
+    if (isColorUi) {
+      recModel = "none";
+      recScale = Math.max(w, h) >= 960 && blockiness < 20 ? 1 : 2;
+      useOptical1x = recScale === 1;
+      reasons.unshift(
+        "Colorful UI / typography detected — Zero-Halo Optical sharpening preserves exact button colors and small words without AI hallucination"
+      );
+    } else if (Math.max(w, h) >= 1400 && blockiness < 20) {
+      recModel = "none";
+      recScale = 1;
+      useOptical1x = true;
+      reasons.unshift("High-resolution clean document — Optical Sharpen 1x preserves native text with zero AI hallucination");
+    } else {
+      recModel = "text";
+      recScale = 2;
+    }
+  } else if (Math.max(w, h) >= 1600 && blockiness < 20) {
     recModel = "none";
     recScale = 1;
     useOptical1x = true;
     reasons.unshift("High-resolution clean image — Optical Sharpen 1x preserves native detail with zero AI hallucination");
-  } else if (contentType === "text_ui") {
-    recModel = "text";
-    recScale = 2;
   } else if (contentType === "web_photo" && blockiness >= 22) {
     recModel = "web_photo";
     recScale = 4;
@@ -1069,13 +1102,19 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
     recScale = 2;
   }
 
-  if (blurType === "motion") {
+  const allowAutoDeblur = contentType !== "text_ui" && contentType !== "art_anime" && sharpnessScore < 55;
+  if (allowAutoDeblur && blurType === "motion") {
     reasons.push(`Directional motion blur detected (${blurProfile.motion_angle_deg >= 0 ? "+" : ""}${Math.round(blurProfile.motion_angle_deg)} deg, ~${Math.round(blurProfile.motion_length_px)} px)`);
-  } else if (blurType === "defocus") {
+  } else if (allowAutoDeblur && blurType === "defocus") {
     reasons.push(`Lens defocus softness detected (est. r=${blurProfile.defocus_radius.toFixed(1)})`);
   }
 
   const toneStats = estimateEdgeAutoTone(rgba, pw, ph);
+  const recColorLock = isColorUi ? (recScale === 1 ? 0 : 0.85) : useOptical1x || isGrayscale ? 0 : 0.45;
+  const recSharpen = isColorUi ? (recScale === 1 ? 0.32 : 0.38) : useOptical1x ? 0.45 : sharpnessScore < 35 ? 0.16 : 0.12;
+  const recMicro = isColorUi ? (recScale === 1 ? 0.12 : 0.14) : useOptical1x ? 0.3 : 0;
+  const recClarity = contentType === "text_ui" ? 0 : useOptical1x ? 0.15 : 0;
+  const recHalo = contentType === "text_ui" ? 0.94 : useOptical1x ? 0.92 : 0.88;
 
   return {
     width: w,
@@ -1098,15 +1137,21 @@ export async function analyzeEdgeImage(imageId: string): Promise<ImageDiagnostic
       model_id: recModel,
       scale_factor: recScale,
       dejpeg: false,
-      color_lock: useOptical1x || isGrayscale ? 0 : contentType === "text_ui" ? 0.6 : 0.4,
-      deblur_mode: useOptical1x ? (blurType === "motion" ? "motion" : blurType === "defocus" ? "defocus" : "auto") : "off",
+      denoise_strength: 0,
+      scunet_denoise: false,
+      face_restore: false,
+      inpaint_auto: false,
+      colorize: false,
+      ai_deblur: false,
+      color_lock: recColorLock,
+      deblur_mode: useOptical1x && allowAutoDeblur ? (blurType === "motion" ? "motion" : blurType === "defocus" ? "defocus" : "auto") : "off",
       deblur_radius: blurType === "motion" ? blurProfile.motion_length_px : blurProfile.defocus_radius,
       deblur_angle: blurProfile.motion_angle_deg,
-      sharpen_amount: useOptical1x ? 0.45 : sharpnessScore < 35 ? 0.16 : 0.12,
-      micro_detail: useOptical1x ? 0.3 : 0,
-      clarity: useOptical1x ? 0.15 : 0,
+      sharpen_amount: recSharpen,
+      micro_detail: recMicro,
+      clarity: recClarity,
       edge_masking: 0.015,
-      halo_guard: useOptical1x ? 0.92 : 0.88,
+      halo_guard: recHalo,
       luminance_only: true,
     },
     reasons,
@@ -1474,19 +1519,25 @@ async function applyPolishCanvasAsync(
   const bData = opts.color_lock > 0.01 ? baseline.getContext("2d")!.getImageData(0, 0, w, h).data : null;
 
   if (bData) {
-    const n = w * h;
-    let er = 0, eg = 0, eb = 0, br = 0, bg = 0, bb = 0;
+    // Per-pixel BT.709 YCbCr chroma lock preserves small colored UI buttons/accents while keeping crisp enhanced Y luminance
+    const s = Math.max(0, Math.min(1, opts.color_lock));
+    const krOverKg = 0.2126 / 0.7152;
+    const kbOverKg = 0.0722 / 0.7152;
     for (let i = 0; i < d.length; i += 4) {
-      er += d[i]; eg += d[i + 1]; eb += d[i + 2];
-      br += bData[i]; bg += bData[i + 1]; bb += bData[i + 2];
-    }
-    const shiftR = ((br - er) / n) * opts.color_lock;
-    const shiftG = ((bg - eg) / n) * opts.color_lock;
-    const shiftB = ((bb - eb) / n) * opts.color_lock;
-    for (let i = 0; i < d.length; i += 4) {
-      d[i] = Math.max(0, Math.min(255, Math.round(d[i] + shiftR)));
-      d[i + 1] = Math.max(0, Math.min(255, Math.round(d[i + 1] + shiftG)));
-      d[i + 2] = Math.max(0, Math.min(255, Math.round(d[i + 2] + shiftB)));
+      if (d[i + 3] === 0) continue;
+      const er = d[i], eg = d[i + 1], eb = d[i + 2];
+      const br = bData[i], bg = bData[i + 1], bb = bData[i + 2];
+      const ye = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
+      const cbe = eb - ye;
+      const cre = er - ye;
+      const yb = 0.2126 * br + 0.7152 * bg + 0.0722 * bb;
+      const cbb = bb - yb;
+      const crb = br - yb;
+      const cb = cbe * (1 - s) + cbb * s;
+      const cr = cre * (1 - s) + crb * s;
+      d[i] = Math.max(0, Math.min(255, Math.round(ye + cr)));
+      d[i + 1] = Math.max(0, Math.min(255, Math.round(ye - krOverKg * cr - kbOverKg * cb)));
+      d[i + 2] = Math.max(0, Math.min(255, Math.round(ye + cb)));
     }
   }
 

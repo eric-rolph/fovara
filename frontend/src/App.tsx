@@ -542,8 +542,13 @@ export default function App() {
 
   const applyRecommended = () => {
     if (!activeItem?.diagnostics) return;
-    setOptions((prev) => ({
-      ...prev,
+    commitOptions((prev) => ({
+      ...DEFAULT_OPTIONS,
+      crop: prev.crop,
+      rotate_deg: prev.rotate_deg,
+      straighten_deg: prev.straighten_deg,
+      flip_h: prev.flip_h,
+      flip_v: prev.flip_v,
       ...activeItem.diagnostics!.recommended_pipeline,
       target_width: null,
       target_height: null,

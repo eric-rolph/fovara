@@ -109,12 +109,12 @@ def resize_to_target(
 
 
 def apply_color_lock(enhanced: np.ndarray, reference: np.ndarray, strength: float = 0.0) -> np.ndarray:
-    """Match mean/std of CIE Lab color channels to the upscaled original to prevent hue/skin drift."""
+    """Lock per-pixel CIE Lab chroma to the Lanczos reference so small colored buttons/accents never wash out."""
     s = float(np.clip(strength, 0.0, 1.0))
     if s <= 0.01:
         return enhanced
     if reference.shape[:2] != enhanced.shape[:2]:
-        ref = cv2.resize(reference, (enhanced.shape[1], enhanced.shape[0]), interpolation=cv2.INTER_CUBIC)
+        ref = cv2.resize(reference, (enhanced.shape[1], enhanced.shape[0]), interpolation=cv2.INTER_LANCZOS4)
     else:
         ref = reference
 
@@ -122,11 +122,9 @@ def apply_color_lock(enhanced: np.ndarray, reference: np.ndarray, strength: floa
     lab_r = cv2.cvtColor(ref.astype(np.float32), cv2.COLOR_RGB2Lab)
 
     lab_m = lab_e.copy()
-    for ch in (1, 2):  # Match a/b chroma strongly, keep AI crispness on L
-        mu_e, sd_e = float(lab_e[:, :, ch].mean()), float(lab_e[:, :, ch].std()) + 1e-4
-        mu_r, sd_r = float(lab_r[:, :, ch].mean()), float(lab_r[:, :, ch].std()) + 1e-4
-        matched = (lab_e[:, :, ch] - mu_e) * np.clip(sd_r / sd_e, 0.65, 1.45) + mu_r
-        lab_m[:, :, ch] = lab_e[:, :, ch] * (1.0 - s) + matched * s
+    # Blend per-pixel a/b chroma directly from reference while keeping crisp AI/optical L* detail
+    lab_m[:, :, 1] = lab_e[:, :, 1] * (1.0 - s) + lab_r[:, :, 1] * s
+    lab_m[:, :, 2] = lab_e[:, :, 2] * (1.0 - s) + lab_r[:, :, 2] * s
 
     # Subtle L mean match only (no variance crushing)
     l_shift = float(lab_r[:, :, 0].mean() - lab_e[:, :, 0].mean())
